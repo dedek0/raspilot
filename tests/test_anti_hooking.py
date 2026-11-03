@@ -10,9 +10,12 @@ from checks.anti_hooking import (
     HOOK_BYPASS_SCRIPT,
     HOOK_DETECTION_SCRIPT,
     KILL_TRACE_SCRIPT,
+    POST_WINDOW_RECHECK_SECONDS,
+    PRE_RESUME_JAVA_TIMEOUT,
     PROC_FILTER_SCRIPT,
     STATIC_SIGNATURES,
     AntiHookingCheck,
+    _contains_token,
 )
 
 
@@ -564,6 +567,58 @@ class TestAppDetection:
             assert marker in HOOK_DETECTION_SCRIPT, f"hook ausente: {marker}"
         assert "Module.findExportByName" not in HOOK_DETECTION_SCRIPT
 
+    def test_detection_script_covers_new_probes(self):
+        """Sondas de dual-read, fds, map_files, dl_iterate e dirs existem."""
+        for marker in (
+            "native_dual_read_maps",
+            "pread64",
+            "readlinkat",
+            "map_files",
+            "dl_iterate_phdr",
+            "native_dl_iterate_phdr_maps_crosscheck",
+            "native_rwx_anonymous_map",
+            "getdents64",
+            "/data/adb/modules",
+            "/data/adb/lspd",
+            "/data/local/tmp",
+            "TracerPid",
+            "File.list",
+            "Os.listdir",
+        ):
+            assert marker in HOOK_DETECTION_SCRIPT, f"sonda ausente: {marker}"
+
+    def test_new_probe_payloads_are_bucketed(self):
+        """Sondas fortes viram strong; dl sem maps e tmp dir são fracos."""
+        check = AntiHookingCheck(mock.MagicMock())
+        session = FakeSession(detection_messages=[
+            _det("native_dual_read_maps", "read x pread divergem"),
+            _det("native_dl_iterate_phdr_maps_crosscheck", "maps + phdr"),
+            _det("module_dir_scan", "/data/adb/modules"),
+            _det("fd_scan", "/proc/self/map_files"),
+            _det("native_dl_iterate_phdr", "phdr isolado"),
+            _det("tmp_dir_scan", "/data/local/tmp"),
+        ])
+        with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_hook_detection_in_app(session)
+        assert res["detected"] is True
+        strong = " ".join(res["strong_signals"])
+        weak = " ".join(res["weak_signals"])
+        assert "native_dual_read_maps" in strong
+        assert "module_dir_scan" in strong
+        assert "fd_scan" in strong
+        assert "native_dl_iterate_phdr:" in weak
+        assert "tmp_dir_scan" in weak
+
+    def test_token_boundaries_and_target_package(self):
+        """Termos casam como token; o pacote do alvo é ignorado."""
+        assert _contains_token("/data/adb/modules/zygisk_lsposed", "lsposed") is True
+        assert _contains_token("bluewhale", "whale") is False
+        assert _contains_token(
+            "/data/app/com.example.xposed-1/base.apk", "xposed",
+            ignore="com.example.xposed",
+        ) is False
+        assert "withoutTargetPackage" in HOOK_DETECTION_SCRIPT
+
 
 class TestAttemptBypass:
     """Bypass dinâmico com sessão Frida falsa."""
@@ -686,6 +741,9 @@ class TestAttemptBypass:
             "getStackTrace", "strstr", "strcmp", "memcmp",
             "openat", "fopen", "access", "faccessat",
             "raspilot-hooking-bypass",
+            # Auto-destruição completa.
+            "_exit", "_Exit", "exit_group", "tgkill", "pthread_kill",
+            "killpg", "abort", "SIGTERM",
             # Compatibilidade Frida 16/17 (validada em dispositivo real):
             "raspilotFindExport",
         ):
@@ -693,7 +751,66 @@ class TestAttemptBypass:
         # A camada Java é instalada por um dos helpers de compatibilidade.
         assert ("raspilotPerformJava" in source
                 or "raspilotDeferJava" in source)
+        # Fase boot antes do resume + fallback pós-resume.
+        assert "instalou hooks Java boot" in source
         assert "Module.findExportByName" not in source
+
+    def test_bypass_attempts_pre_resume_boot_java(self):
+        """A fase Java boot roda antes do resume; o bundle pós-resume segue."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = FakeSession()
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        order = []
+        dm.resume_app.side_effect = lambda: order.append("resume")
+        check = AntiHookingCheck(dm)
+        with mock.patch.object(
+            check, "_shell_root",
+            return_value={"ok": True, "rc": 0, "stdout": "", "stderr": ""},
+        ), mock.patch.object(
+            check, "_shell",
+            return_value={"ok": True, "rc": 0, "stdout": "", "stderr": ""},
+        ), mock.patch(
+            "checks.anti_hooking.load_script_file",
+            side_effect=lambda session, path, on_message=None, **kw: (
+                order.append(kw.get("name") or path) or object()
+            ),
+        ), mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch("checks.anti_hooking.POST_WINDOW_RECHECK_SECONDS", 0.0):
+            res = check.attempt_bypass("com.example.app", window=1)
+        assert "raspilot-hook-bypass-boot" in order
+        assert order.index("raspilot-hook-bypass-boot") < order.index("resume")
+        assert res["boot_java_loaded"] is True
+
+    def test_boot_java_failure_falls_back_to_post_resume(self):
+        """Falha do boot não impede os hooks Java pós-resume."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = FakeSession()
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        calls = []
+
+        def fake_load(session, path, on_message=None, **kwargs):
+            name = kwargs.get("name") or path
+            calls.append(name)
+            if name == "raspilot-hook-bypass-boot":
+                raise RuntimeError("runtime ainda indisponível")
+            return object()
+
+        with mock.patch(
+            "checks.anti_hooking.load_script_file", side_effect=fake_load
+        ), mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch("checks.anti_hooking.POST_WINDOW_RECHECK_SECONDS", 0.0):
+            res = AntiHookingCheck(dm).attempt_bypass("com.example.app", window=1)
+        assert "raspilot-hook-bypass-java" in calls
+        assert res["boot_java_loaded"] is False
+        assert "runtime ainda indisponível" in res["boot_java_error"]
+        assert res["java_load_error"] is None
+
+    def test_post_window_grace_is_bounded(self):
+        """A janela de graça pós-teardown fica entre 3 e 5 segundos."""
+        assert 3.0 <= POST_WINDOW_RECHECK_SECONDS <= 5.0
+        assert 0.0 < PRE_RESUME_JAVA_TIMEOUT <= 5.0
 
     def test_proc_filter_script_exists(self):
         """O proc_filter.js cobre maps, TracerPid, portas Frida e comm."""

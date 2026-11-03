@@ -67,6 +67,180 @@
         sendEvent(kind, channel, method, detail);
     }
 
+    function findExport(moduleName, exportName) {
+        try {
+            if (typeof raspilotFindExport === 'function') {
+                return raspilotFindExport(moduleName, exportName);
+            }
+        } catch (error) {
+        }
+        try {
+            if (typeof Module !== 'undefined'
+                    && typeof Module.findGlobalExportByName === 'function') {
+                return Module.findGlobalExportByName(exportName);
+            }
+        } catch (error) {
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------
+    // Camada nativa: getifaddrs e /proc/net/route.
+    //
+    // Apps que não confiam só nas APIs Java também procuram a VPN na
+    // lista de interfaces e na rota default. A observação é a mesma dos
+    // demais canais; em bypass, o nome da interface em getifaddrs é
+    // trocado por um benigno de mesmo tamanho (deteccao nativa de rota
+    // fica observada, sem reescrever a tabela do kernel).
+    // ------------------------------------------------------------------
+    var VPN_IFACE = /^(tun|tap|ppp|wg|utun|ipsec)/i;
+
+    function isVpnInterface(name) {
+        try {
+            return !!name && VPN_IFACE.test(String(name));
+        } catch (error) {
+            return false;
+        }
+    }
+
+    function benignIfName(name) {
+        var value = String(name || '');
+        if (value.length >= 4) { return 'eth0'; }
+        if (value.length === 3) { return 'eth'; }
+        if (value.length >= 2) { return 'x'; }
+        return 'e';
+    }
+
+    function hookGetifaddrs() {
+        if (typeof Interceptor === 'undefined' || typeof Process === 'undefined') {
+            return;
+        }
+        var address = findExport('libc.so', 'getifaddrs');
+        if (address === null) { return; }
+        try {
+            Interceptor.attach(address, {
+                onEnter: function (args) {
+                    this._out = args[0];
+                },
+                onLeave: function (retval) {
+                    if (retval.toInt32() !== 0) { return; }
+                    try {
+                        var node = this._out.readPointer();
+                        var pointerSize = Process.pointerSize;
+                        for (var i = 0; i < 64 && !node.isNull(); i++) {
+                            var namePtr = node.add(pointerSize).readPointer();
+                            var name = namePtr.isNull()
+                                ? '' : namePtr.readCString();
+                            if (isVpnInterface(name)) {
+                                emitOnce('query', 'vpn', 'getifaddrs', name);
+                                if (MODE === 'bypass') {
+                                    var benign = benignIfName(name);
+                                    namePtr.writeUtf8String(benign);
+                                    emitOnce('mask', 'vpn', 'getifaddrs',
+                                        name + '->' + benign);
+                                }
+                            }
+                            node = node.readPointer();
+                        }
+                    } catch (error) {
+                    }
+                }
+            });
+        } catch (error) {
+            note('getifaddrs: ' + error);
+        }
+    }
+
+    function inspectRoute(text) {
+        var lines = String(text || '').split('\n');
+        for (var i = 1; i < lines.length; i++) {
+            var fields = lines[i].trim().split(/\s+/);
+            if (fields.length < 8) { continue; }
+            // iface destination gateway flags ...
+            if (fields[1] === '00000000' && isVpnInterface(fields[0])) {
+                emitOnce('query', 'vpn', '/proc/net/route', fields[0]);
+            }
+        }
+    }
+
+    function isRoutePath(path) {
+        try {
+            return String(path || '').indexOf('/proc/net/route') !== -1;
+        } catch (error) {
+            return false;
+        }
+    }
+
+    function hookRouteReads() {
+        if (typeof Interceptor === 'undefined') { return; }
+        var routeFds = {};
+
+        [
+            ['open', 0], ['open64', 0], ['openat', 1], ['openat64', 1]
+        ].forEach(function (item) {
+            try {
+                var address = findExport('libc.so', item[0]);
+                if (address === null) { return; }
+                Interceptor.attach(address, {
+                    onEnter: function (args) {
+                        this._route = false;
+                        try {
+                            this._route = isRoutePath(
+                                args[item[1]].readCString()
+                            );
+                        } catch (error) {
+                        }
+                    },
+                    onLeave: function (retval) {
+                        var fd = retval.toInt32();
+                        if (!this._route || fd < 0) { return; }
+                        routeFds[fd] = true;
+                    }
+                });
+            } catch (error) {
+            }
+        });
+
+        ['read', 'pread', 'pread64'].forEach(function (name) {
+            try {
+                var address = findExport('libc.so', name);
+                if (address === null) { return; }
+                Interceptor.attach(address, {
+                    onEnter: function (args) {
+                        this._fd = args[0].toInt32();
+                        this._tracked = routeFds[this._fd] === true;
+                        this._buf = args[1];
+                    },
+                    onLeave: function (retval) {
+                        if (!this._tracked) { return; }
+                        var size = retval.toInt32();
+                        if (size <= 0) { return; }
+                        try {
+                            inspectRoute(this._buf.readUtf8String(size));
+                        } catch (error) {
+                        }
+                    }
+                });
+            } catch (error) {
+            }
+        });
+
+        try {
+            var closeAddress = findExport('libc.so', 'close');
+            if (closeAddress !== null) {
+                Interceptor.attach(closeAddress, {
+                    onEnter: function (args) {
+                        delete routeFds[args[0].toInt32()];
+                    }
+                });
+            }
+        } catch (error) {
+        }
+    }
+
+    hookGetifaddrs();
+    hookRouteReads();
+
     if (typeof Java === 'undefined' || !Java.available) {
         note('Java bridge indisponivel; camada de proxy/VPN nao instalada');
         return;
@@ -120,6 +294,44 @@
                 };
         } catch (error) {
             note('System.getProperty: ' + error);
+        }
+
+        // Variáveis de ambiente são outra fonte usada por apps e por
+        // bibliotecas para descobrir proxy. Em bypass, só as chaves de
+        // proxy/VPN ficam invisíveis; o restante do ambiente é preservado.
+        try {
+            var SystemEnv = Java.use('java.lang.System');
+            var originalGetenv = SystemEnv.getenv.overload('java.lang.String');
+            SystemEnv.getenv.overload('java.lang.String').implementation =
+                function (key) {
+                    var lowered = String(key || '').toLowerCase();
+                    var isProxyEnv = lowered === 'http_proxy'
+                        || lowered === 'https_proxy'
+                        || lowered === 'all_proxy'
+                        || lowered === 'no_proxy'
+                        || lowered === 'http_proxy_user'
+                        || lowered === 'http_proxy_pass';
+                    if (!isProxyEnv) {
+                        return originalGetenv.call(this, key);
+                    }
+                    emitOnce('query', 'proxy', 'System.getenv', key);
+                    if (MODE === 'probe') {
+                        if (lowered === 'no_proxy') {
+                            return '';
+                        }
+                        var fake = 'http://' + PROBE_HOST + ':' + PROBE_PORT;
+                        emitOnce('spoof', 'proxy', 'System.getenv',
+                            key + '=' + fake);
+                        return fake;
+                    }
+                    if (MODE === 'bypass') {
+                        emitOnce('mask', 'proxy', 'System.getenv', key);
+                        return null;
+                    }
+                    return originalGetenv.call(this, key);
+                };
+        } catch (error) {
+            note('System.getenv: ' + error);
         }
 
         try {

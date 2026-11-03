@@ -153,6 +153,22 @@ PIN_WEAK_STATIC_TOKENS = (
     "network security config",
 )
 
+# Lacunas de cobertura que o bypass universal NÃO fecha. Ficam explícitas
+# no resultado (inclusive quando o bypass tem sucesso) para que o relatório
+# não transforme "hook instalado" em "todo caminho de pinning foi testado".
+SSL_COVERAGE_GAPS = (
+    "Flutter: a BoringSSL estática só é coberta por símbolos exportados; "
+    "builds sem SSL_get_verify_result/SNI exportados ficam parciais",
+    "Cronet/QUIC/Chromium: módulos com BoringSSL embutido só entram após "
+    "carregamento tardio e se expuserem símbolos de verificação",
+    "WebView: a classe concreta do WebViewClient só é hookada após o setter "
+    "ou a varredura de instâncias; páginas em processo isolado não são cobertas",
+    "Pin/verificação implementados em código nativo próprio do app (fora de "
+    "BoringSSL/OpenSSL) não são cobertos",
+    "Sem sinal de resposta HTTP/página WebView concluída, a evidência é de "
+    "hook pin-específico exercitado, não de um fluxo de app completo",
+)
+
 
 def _is_pin_evidence_log(log: str) -> bool:
     """Indica se uma linha de log prova um hook pin-específico exercitado.
@@ -284,6 +300,19 @@ def _now_iso() -> str:
         Ex: ``'2026-10-14T18:00:00+00:00'``.
     """
     return datetime.now(timezone.utc).isoformat()
+
+
+def _coverage_gaps(app_signals: Optional[List[str]] = None) -> List[str]:
+    """Lacunas explícitas do bypass, ajustadas ao que foi observado.
+
+    O sinal de atividade do app (página/HTTP concluída) remove a lacuna
+    correspondente; as demais (Flutter/Cronet/QUIC/WebView isolada)
+    continuam sempre visíveis.
+    """
+    gaps = list(SSL_COVERAGE_GAPS)
+    if app_signals:
+        gaps = [gap for gap in gaps if not gap.startswith("Sem sinal")]
+    return gaps
 
 
 class SSLPinningCheck:
@@ -452,6 +481,7 @@ class SSLPinningCheck:
         tls_hosts: List[str] = []
         pin_hosts: List[str] = []
         pin_kinds: List[str] = []
+        app_signals: List[str] = []
         session = None
         script = None
         java_script = None
@@ -491,6 +521,17 @@ class SSLPinningCheck:
                         if host not in tls_hosts:
                             tls_hosts.append(host)
                         _remember_host(host)
+                    return
+                if ptype == "ssl-app-signal":
+                    # Sinal de atividade do app (página WebView concluída
+                    # / resposta HTTP). Corrobora o fluxo, mas NÃO é
+                    # evidência de pin: um app HTTPS sem pinning também
+                    # produz este sinal.
+                    host = str(payload.get("host", "") or "")
+                    kind = str(payload.get("kind", "") or "app-signal")
+                    entry = f"{kind}: {host}" if host else kind
+                    if entry not in app_signals:
+                        app_signals.append(entry)
                     return
                 if ptype == "app-kill":
                     # Quem matou o processo (kill_trace.js) — diagnóstico.
@@ -657,6 +698,9 @@ class SSLPinningCheck:
                 "bypass_logs": bypass_logs,
                 "effective_logs": [],
                 "app_alive_at_end": app_alive,
+                "app_signals": list(app_signals),
+                "app_signal_observed": bool(app_signals),
+                "coverage_gaps": _coverage_gaps(app_signals),
                 "death_cause": death_cause,
                 "logcat": logcat,
                 "logcat_evidence": format_evidence(logcat),
@@ -859,6 +903,9 @@ class SSLPinningCheck:
             "effective_logs": effective,
             "evidence_strength": evidence_strength,
             "app_alive_at_end": alive,
+            "app_signals": list(app_signals),
+            "app_signal_observed": bool(app_signals),
+            "coverage_gaps": _coverage_gaps(app_signals),
             "death_cause": death_cause,
             "logcat": logcat,
             "logcat_evidence": format_evidence(logcat),
@@ -1037,6 +1084,12 @@ class SSLPinningCheck:
                     "pin_bypassed": pin_bypassed,
                     "intercepted_hosts": intercepted,
                     "bypass_successful": bypass_successful,
+                    "app_signals": list(probe.get("app_signals") or []),
+                    "app_signal_observed": bool(probe.get("app_signal_observed")),
+                    "coverage_gaps": list(
+                        probe.get("coverage_gaps")
+                        or _coverage_gaps(probe.get("app_signals") or [])
+                    ),
                     "evidence": [],
                     "bypass_details": probe,
                     "bypass_skipped_reason": reason,
@@ -1132,6 +1185,12 @@ class SSLPinningCheck:
             "tls_observed": tls_observed,
             "tls_host_seen": list(bypass.get("tls_host_seen") or []),
             "pin_bypassed": list(bypass.get("pin_bypassed") or []),
+            "app_signals": list(bypass.get("app_signals") or []),
+            "app_signal_observed": bool(bypass.get("app_signal_observed")),
+            "coverage_gaps": list(
+                bypass.get("coverage_gaps")
+                or _coverage_gaps(bypass.get("app_signals") or [])
+            ),
             # Sem bypass avaliado o resultado é desconhecido, e não
             # "resistiu ao bypass": o pinning detectado continua valendo.
             "bypass_successful": (

@@ -5,13 +5,18 @@ from __future__ import annotations
 from unittest import mock
 
 from checks.combined import (
+    POST_WINDOW_RECHECK_SECONDS,
+    PRE_RESUME_JAVA_TIMEOUT,
     _frida_detection,
     _hooking_detection,
+    _static_verdict_classes,
+    _verdict_replacements,
     run_combined_bypass,
     run_combined_observation,
 )
 from checks.anti_frida import DETECTION_SCRIPT as FRIDA_DETECTION_SCRIPT
 from checks.anti_hooking import HOOK_DETECTION_SCRIPT
+from verdict_hook import VERDICT_HOOK_SCRIPT
 
 
 class _Script:
@@ -186,12 +191,15 @@ def test_combined_bypass_loads_java_layers_in_one_script():
     dm.baseline = None
     with mock.patch("checks.combined.OBSERVATION_POLL_INTERVAL", 0.0):
         run_combined_bypass(dm, "com.example.app", 1, mode="bypass")
-    # uma única compilação da bridge
+    # uma fase boot antes do resume + o bundle Java pós-resume. O bundle
+    # do bypass é compilado uma única vez (não um script por camada).
     java_sources = _java_sources(dm.spawn_app.return_value)
-    assert len(java_sources) == 1
+    bundles = [src for src in java_sources if "CertificatePinner" in src]
+    assert len(bundles) == 1
     # e as três camadas Java presentes no mesmo script
-    assert "CertificatePinner" in java_sources[0]
-    assert "kill-trace" in java_sources[0]
+    assert "CertificatePinner" in bundles[0]
+    assert "kill-trace" in bundles[0]
+    assert any("instalou hooks Java boot" in src for src in java_sources)
 
 
 def test_combined_bypass_includes_the_verdict_hook_in_the_bundle():
@@ -205,10 +213,11 @@ def test_combined_bypass_includes_the_verdict_hook_in_the_bundle():
     with mock.patch("checks.combined.OBSERVATION_POLL_INTERVAL", 0.0):
         run_combined_bypass(dm, "com.example.app", 1, mode="bypass")
     java_sources = _java_sources(dm.spawn_app.return_value)
-    assert len(java_sources) == 1
-    assert "VERDICT_METHODS" in java_sources[0]
+    bundles = [src for src in java_sources if "CertificatePinner" in src]
+    assert len(bundles) == 1
+    assert "VERDICT_METHODS" in bundles[0]
     # o catálogo do host substitui os placeholders do script
-    assert "__RASPILOT_VERDICT_METHODS__" not in java_sources[0]
+    assert "__RASPILOT_VERDICT_METHODS__" not in bundles[0]
 
 
 def test_combined_java_layers_chain_file_and_exec_hooks():
@@ -331,3 +340,150 @@ def test_hooking_death_without_hook_signal_is_not_attributed():
     assert result["detected"] is False
     assert result["death_classification"] == "unattributed_death"
     assert not any("frida_agent_crash" in item for item in result["detection_methods_found"])
+
+
+def test_static_profile_supplies_verdict_class_candidates():
+    """As classes do perfil estático substituem prefixos genéricos de vendor."""
+    profile = {
+        "available": True,
+        "vectors": {
+            "hooking": {
+                "findings": [
+                    {"class": "Lcom/example/app/SecurityCheck;", "owner": "app"},
+                    {"class": "Lcom/example/app/ThreatReporter;", "owner": "app"},
+                    {"class": "Landroidx/core/app/ActivityCompat;", "owner": "library"},
+                ]
+            }
+        }
+    }
+    classes = _static_verdict_classes(profile)
+    assert "com.example.app.SecurityCheck" in classes
+    assert "com.example.app.ThreatReporter" in classes
+    assert not any(name.startswith("androidx.") for name in classes)
+    replacements = _verdict_replacements(profile)
+    serialized = replacements["__RASPILOT_VENDOR_CLASSES__"]
+    assert "com.example.app.SecurityCheck" in serialized
+
+
+def test_combined_bypass_passes_static_classes_to_verdict_hook():
+    """O bypass combinado entrega os candidatos estáticos ao verdict_hook.js."""
+    dm = mock.MagicMock()
+    dm.spawn_app.return_value = _Session()
+    dm.last_spawn_pid = 42
+    dm.is_app_alive.return_value = True
+    dm.logcat_since.return_value = []
+    dm.baseline = None
+    profile = {
+        "available": True,
+        "vectors": {
+            "hooking": {
+                "findings": [
+                    {"class": "Lcom/example/app/SecurityCheck;", "owner": "app"},
+                ]
+            }
+        }
+    }
+    captured = {}
+
+    def fake_bundle(session, paths, **kwargs):
+        captured.update(kwargs)
+        return object()
+
+    with mock.patch(
+        "checks.combined.load_java_bundle_files", side_effect=fake_bundle
+    ), mock.patch(
+        "checks.combined.wait_for_java_ready", return_value=True
+    ), mock.patch("checks.combined.OBSERVATION_POLL_INTERVAL", 0.0), \
+         mock.patch("checks.combined.POST_WINDOW_RECHECK_SECONDS", 0.0):
+        run_combined_bypass(
+            dm, "com.example.app", 1, mode="bypass",
+            static_profile=profile,
+        )
+    classes = captured["replacements"]["__RASPILOT_VENDOR_CLASSES__"]
+    assert "com.example.app.SecurityCheck" in classes
+
+
+def test_combined_bypass_boot_java_runs_before_resume():
+    """A fase Java boot é carregada antes do resume; o bundle vem depois."""
+    dm = mock.MagicMock()
+    dm.spawn_app.return_value = _Session()
+    dm.last_spawn_pid = 42
+    dm.is_app_alive.return_value = True
+    dm.logcat_since.return_value = []
+    dm.baseline = None
+    order = []
+    dm.resume_app.side_effect = lambda: order.append("resume")
+
+    def fake_load_file(session, path, **kwargs):
+        order.append(kwargs.get("name") or path)
+        return object()
+
+    def fake_bundle(session, paths, **kwargs):
+        order.append(kwargs.get("name") or "bundle")
+        return object()
+
+    with mock.patch(
+        "checks.combined.load_script_file", side_effect=fake_load_file
+    ), mock.patch(
+        "checks.combined.load_java_bundle_files", side_effect=fake_bundle
+    ), mock.patch(
+        "checks.combined.wait_for_java_ready", return_value=True
+    ), mock.patch("checks.combined.OBSERVATION_POLL_INTERVAL", 0.0), \
+         mock.patch("checks.combined.POST_WINDOW_RECHECK_SECONDS", 0.0):
+        hooking, _ = run_combined_bypass(
+            dm, "com.example.app", 1, mode="bypass"
+        )
+    assert "raspilot-combined-bypass-boot" in order
+    assert order.index("raspilot-combined-bypass-boot") < order.index("resume")
+    assert order.index("resume") < order.index("raspilot-combined-bypass-java")
+    assert hooking["boot_java_loaded"] is True
+
+
+def test_combined_grace_and_pre_resume_timeouts_are_bounded():
+    """A graça pós-teardown e o boot Java têm limites razoáveis."""
+    assert 3.0 <= POST_WINDOW_RECHECK_SECONDS <= 5.0
+    assert 0.0 < PRE_RESUME_JAVA_TIMEOUT <= 5.0
+
+
+def test_verdict_hook_has_late_sweep_and_loader_hook():
+    """O veredito cobre classes carregadas depois da primeira varredura."""
+    source = open(VERDICT_HOOK_SCRIPT, encoding="utf-8").read()
+    for marker in (
+        "MAX_SWEEP_ROUNDS", "scheduleLateSweeps", "hookLateClassLoading",
+        "ClassLoader.loadClass", "lateClassCount", "handledClasses",
+    ):
+        assert marker in source, f"recurso ausente: {marker}"
+
+
+def test_combined_observation_ignores_weak_frida_scan_signals():
+    """Varredura genérica de fd/dl não vira detecção no caminho combinado."""
+    dm = mock.MagicMock()
+    dm.is_app_alive.return_value = True
+    dm.logcat_since.return_value = []
+    dm.baseline = None
+    session = _Session(messages=[
+        {"type": "send", "payload": {
+            "type": "frida-detection",
+            "method": "native_fd_symlink_scan",
+            "detail": "/proc/self/fd/1 -> /system/framework/oat.odex",
+        }},
+        {"type": "send", "payload": {
+            "type": "frida-detection",
+            "method": "native_dl_iterate_phdr",
+            "detail": "dl_iterate_phdr sem maps",
+        }},
+        {"type": "send", "payload": {
+            "type": "frida-detection",
+            "method": "native_memcmp",
+            "detail": "needle=frida",
+        }},
+    ])
+    with mock.patch("checks.combined.OBSERVATION_POLL_INTERVAL", 0.0):
+        frida, _ = run_combined_observation(
+            dm, session, 42, "com.example.app", 1, 0,
+            on_resume=lambda: None,
+        )
+    found = " ".join(frida["detection_methods_found"])
+    assert "native_memcmp" in found
+    assert "native_fd_symlink_scan" not in found
+    assert "native_dl_iterate_phdr:" not in found

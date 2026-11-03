@@ -134,6 +134,7 @@
     </thead>
     <tbody>
       {% for name, s in summary.items() %}
+      {% set cls = 'na' if s.status in ('N/A', 'SKIP') else ('falhou' if s.status == 'FALHOU' else s.status | lower) %}
       <tr>
         <td><strong>{{ name }}</strong></td>
         <td>
@@ -144,16 +145,16 @@
           <span class="verdict-badge verdict-{{ s.bypass.status }}">{{ s.bypass.label }}</span>
           {% if s.bypass.detail %}<div class="evidence">{{ s.bypass.detail }}</div>{% endif %}
         </td>
-        <td><span class="badge {{ 'falhou' if s.status == 'FALHOU' else s.status | lower }}">{{ s.status }}</span></td>
+        <td><span class="badge {{ cls }}">{{ s.status }}</span></td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
   <div class="summary-grid">
     {% for name, s in summary.items() %}
-    {% set cls = s.status | lower %}
-    <div class="summary-card {{ 'falhou' if s.status == 'FALHOU' else cls }}">
-      <h3>{{ name }} <span class="badge {{ 'falhou' if s.status == 'FALHOU' else cls }}">{{ s.status }}</span></h3>
+    {% set cls = 'na' if s.status in ('N/A', 'SKIP') else ('falhou' if s.status == 'FALHOU' else s.status | lower) %}
+    <div class="summary-card {{ cls }}">
+      <h3>{{ name }} <span class="badge {{ cls }}">{{ s.status }}</span></h3>
       <div>
         <span class="verdict-badge verdict-{{ s.detection.status }}">Detecção: {{ s.detection.label }}</span>
         <span class="verdict-badge verdict-{{ s.bypass.status }}">Bypass: {{ s.bypass.label }}</span>

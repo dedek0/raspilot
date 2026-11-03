@@ -43,30 +43,65 @@ _UNRESOLVED_PLACEHOLDER = re.compile(r"__RASPILOT_[A-Z0-9_]+__")
 # Conteúdo da bridge Java cacheado por caminho absoluto.
 _BRIDGE_CACHE: Dict[str, str] = {}
 
-# Runtime JavaScript padrão usado pelo Frida nos scripts do RASPilot.
-# Definido uma vez pela CLI (``--js-runtime``) e aplicável a todos os
-# carregamentos, sem precisar propagar o parâmetro por cada check.
-_JS_RUNTIME: Optional[str] = None
+# Cargas em andamento após estouro de ``load_timeout``. Enquanto uma
+# carga estiver viva, a mesma sessão não aceita um novo script: o
+# ``script.load()`` atrasado poderia instalar hooks no meio do próximo
+# check. O descarte é limitado; se o load não terminar a tempo, o script
+# é marcado como envenenado e não é descarregado tardiamente (isso
+# mutaria uma sessão possivelmente já reutilizada).
+PENDING_LOAD_DISCARD_TIMEOUT = 2.0
+_PENDING_LOADS: Dict[int, dict] = {}
+_PENDING_LOCK = threading.Lock()
+_POISONED_SCRIPTS: set = set()
+
+
+def _pending_for_session(session: object) -> Optional[dict]:
+    """Retorna a carga pendente viva da sessão, se houver."""
+    with _PENDING_LOCK:
+        for record in _PENDING_LOADS.values():
+            if record.get("session") is session:
+                return record
+    return None
+
+
+def pending_loads() -> List[dict]:
+    """Cópia dos registros de carga ainda pendentes (diagnóstico/testes)."""
+    with _PENDING_LOCK:
+        return [dict(record) for record in _PENDING_LOADS.values()]
+
+
+def is_poisoned(script: object) -> bool:
+    """``True`` se o script estourou o timeout e não foi descarregado."""
+    return id(script) in _POISONED_SCRIPTS
+
+
+# Runtime JavaScript usado pelo Frida nos scripts do RASPilot.
+#
+# O valor é mantido por thread, não em uma variável global: duas sessões
+# MCP/CLI com ``--js-runtime`` diferentes podem executar em paralelo em
+# threads do mesmo processo, e uma não pode alterar o runtime da outra.
+# ``load_script`` também aceita ``runtime=`` explícito, que tem
+# precedência sobre o valor da thread.
+_JS_RUNTIME_LOCAL = threading.local()
 
 
 def set_js_runtime(runtime: Optional[str]) -> None:
-    """Define o runtime JavaScript padrão dos próximos scripts.
+    """Define o runtime JavaScript dos próximos scripts desta thread.
 
     Args:
         runtime: ``"qjs"``, ``"v8"`` ou ``None`` para usar o padrão do
             Frida.
     """
-    global _JS_RUNTIME
-    _JS_RUNTIME = runtime
+    _JS_RUNTIME_LOCAL.value = runtime
 
 
 def js_runtime() -> Optional[str]:
-    """Retorna o runtime JavaScript padrão configurado.
+    """Retorna o runtime JavaScript configurado para a thread atual.
 
     Returns:
         ``"qjs"``, ``"v8"`` ou ``None``.
     """
-    return _JS_RUNTIME
+    return getattr(_JS_RUNTIME_LOCAL, "value", None)
 
 try:
     import frida_tools
@@ -482,9 +517,15 @@ def load_script(
     kwargs: Dict[str, object] = {}
     if name:
         kwargs["name"] = name
-    effective_runtime = runtime or _JS_RUNTIME
+    effective_runtime = runtime or js_runtime()
     if effective_runtime:
         kwargs["runtime"] = effective_runtime
+    pending = _pending_for_session(session)
+    if pending is not None:
+        raise TimeoutError(
+            "a sessão ainda tem um script com load pendente"
+            + (f" ({pending.get('name')})" if pending.get("name") else "")
+        )
     started = time.monotonic()
     script = session.create_script(prepared, **kwargs)
     if on_message is not None:
@@ -494,27 +535,60 @@ def load_script(
         script.load()
     else:
         errors: List[BaseException] = []
+        key = id(script)
+        record = {
+            "script": script,
+            "session": session,
+            "name": name,
+            "finished": False,
+            "poisoned": False,
+            "timed_out": False,
+        }
 
         def _do_load() -> None:
             try:
                 script.load()
             except BaseException as exc:  # noqa: BLE001 - repassado ao chamador
                 errors.append(exc)
+            finally:
+                record["finished"] = True
+                if record.get("poisoned"):
+                    with _PENDING_LOCK:
+                        _PENDING_LOADS.pop(key, None)
 
-        loader = threading.Thread(target=_do_load, name="raspilot-script-load", daemon=True)
+        loader = threading.Thread(
+            target=_do_load, name="raspilot-script-load", daemon=True
+        )
+        record["loader"] = loader
+        with _PENDING_LOCK:
+            _PENDING_LOADS[key] = record
         loader.start()
         loader.join(load_timeout)
         if loader.is_alive():
-            # O load ainda está em curso. Descarregar em paralelo corrompe a
-            # sessão: o script é destruído no meio da execução e os hooks
-            # instalados até ali desaparecem. Aguarda a conclusão e só então
-            # descarta, em background, para não bloquear o pipeline.
+            # O load ainda está em curso. Descarregar em paralelo corrompe
+            # a sessão: o script é destruído no meio da execução. O
+            # descarte é feito em background com limite; se o load não
+            # terminar nesse limite, o script fica marcado como
+            # envenenado e NÃO é descarregado depois (a sessão pode já
+            # estar em uso pelo próximo check).
+            record["timed_out"] = True
+            record["poisoned"] = True
+
             def _discard() -> None:
-                loader.join()
-                try:
-                    script.unload()
-                except Exception:
-                    logger.debug("Descarte do script com timeout falhou", exc_info=True)
+                loader.join(PENDING_LOAD_DISCARD_TIMEOUT)
+                if loader.is_alive():
+                    _POISONED_SCRIPTS.add(key)
+                    logger.warning(
+                        "script.load()%s não terminou em %.1fs; script "
+                        "marcado como envenenado e não será descarregado",
+                        f" ({name})" if name else "",
+                        PENDING_LOAD_DISCARD_TIMEOUT,
+                    )
+                    return
+                record["poisoned"] = False
+                with _PENDING_LOCK:
+                    _PENDING_LOADS.pop(key, None)
+                safe_unload(script, timeout=PENDING_LOAD_DISCARD_TIMEOUT)
 
             threading.Thread(
                 target=_discard, name="raspilot-script-discard", daemon=True
@@ -523,6 +597,8 @@ def load_script(
                 f"script.load() excedeu {load_timeout}s"
                 + (f" ({name})" if name else "")
             )
+        with _PENDING_LOCK:
+            _PENDING_LOADS.pop(key, None)
         if errors:
             raise errors[0]
 

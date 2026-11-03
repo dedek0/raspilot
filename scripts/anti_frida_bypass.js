@@ -384,17 +384,79 @@ function hookConnectPorts() {
 }
 
 // ----------------------------------------------------------------------
-// 2) Java — File.exists() em paths Frida
+// 2) Java — Class.forName/ClassLoader.loadClass de classes do Frida
+// ----------------------------------------------------------------------
+function previousImplementation(target) {
+    try {
+        return target.implementation || null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function notFoundException(className) {
+    try {
+        return Java.use('java.lang.ClassNotFoundException').$new('' + className);
+    } catch (e) {
+        return new Error('' + className);
+    }
+}
+
+function hookClassLookups() {
+    // A sobrecarga de três argumentos preserva o caller (ART) e cobre a
+    // delegação da de um argumento; ClassLoader cobre a variante de
+    // packers. A exceção lançada é a mesma que o app veria sem Frida.
+    try {
+        var ClassCl = Java.use('java.lang.Class');
+        var forName3 = ClassCl.forName.overload(
+            'java.lang.String', 'boolean', 'java.lang.ClassLoader'
+        );
+        var prevForName3 = previousImplementation(forName3);
+        forName3.implementation = function (name, initialize, loader) {
+            if (looksLikeFrida(name)) {
+                report('Class.forName(' + name + ') -> ClassNotFoundException');
+                throw notFoundException(name);
+            }
+            if (prevForName3) { return prevForName3.call(this, name, initialize, loader); }
+            return forName3.call(this, name, initialize, loader);
+        };
+        report('Class.forName hookado');
+    } catch (e) {
+        report('falha ao hookar Class.forName: ' + e);
+    }
+
+    try {
+        var ClassLoader = Java.use('java.lang.ClassLoader');
+        var loadClass = ClassLoader.loadClass.overload('java.lang.String');
+        var prevLoadClass = previousImplementation(loadClass);
+        loadClass.implementation = function (name) {
+            if (looksLikeFrida(name)) {
+                report('ClassLoader.loadClass(' + name + ') -> ClassNotFoundException');
+                throw notFoundException(name);
+            }
+            if (prevLoadClass) { return prevLoadClass.call(this, name); }
+            return loadClass.call(this, name);
+        };
+        report('ClassLoader.loadClass hookado');
+    } catch (e) {
+        report('falha ao hookar ClassLoader.loadClass: ' + e);
+    }
+}
+
+// ----------------------------------------------------------------------
+// 3) Java — File.exists() em paths Frida
 // ----------------------------------------------------------------------
 function hookFileExists() {
     try {
         var File = Java.use('java.io.File');
+        var prevExists = previousImplementation(File.exists);
         File.exists.implementation = function () {
             var path = '' + this.getAbsolutePath();
             if (looksLikeFrida(path) || FRIDA_PATHS.indexOf(path) !== -1) {
                 report('File.exists(' + path + ') -> false');
                 return false;
             }
+            if (prevExists) { return prevExists.call(this); }
             return this.exists();
         };
         report('File.exists hookado');
@@ -409,20 +471,26 @@ function hookFileExists() {
 function hookRuntimeExec() {
     try {
         var Runtime = Java.use('java.lang.Runtime');
-        Runtime.exec.overload('java.lang.String').implementation = function (cmd) {
+        var execString = Runtime.exec.overload('java.lang.String');
+        var execArray = Runtime.exec.overload('[Ljava.lang.String;');
+        var prevExecString = previousImplementation(execString);
+        var prevExecArray = previousImplementation(execArray);
+        execString.implementation = function (cmd) {
             if (looksLikeFrida(cmd)) {
                 report('Runtime.exec(' + cmd + ') bloqueado');
                 throw Java.use('java.io.IOException').$new('Command blocked by RASPilot');
             }
+            if (prevExecString) { return prevExecString.call(this, cmd); }
             return this.exec(cmd);
         };
-        Runtime.exec.overload('[Ljava.lang.String;').implementation = function (cmdArr) {
+        execArray.implementation = function (cmdArr) {
             var joined = '';
             try { joined = cmdArr.join(' '); } catch (e) { joined = '' + cmdArr; }
             if (looksLikeFrida(joined)) {
                 report('Runtime.exec[](' + joined + ') bloqueado');
                 throw Java.use('java.io.IOException').$new('Command blocked by RASPilot');
             }
+            if (prevExecArray) { return prevExecArray.call(this, cmdArr); }
             return this.exec(cmdArr);
         };
         report('Runtime.exec hookado');
@@ -432,6 +500,7 @@ function hookRuntimeExec() {
 
     try {
         var ProcessBuilder = Java.use('java.lang.ProcessBuilder');
+        var prevStart = previousImplementation(ProcessBuilder.start);
         ProcessBuilder.start.implementation = function () {
             var cmd = this.command();
             var joined = '';
@@ -440,6 +509,7 @@ function hookRuntimeExec() {
                 report('ProcessBuilder.start(' + joined + ') bloqueado');
                 throw Java.use('java.io.IOException').$new('Command blocked by RASPilot');
             }
+            if (prevStart) { return prevStart.call(this); }
             return this.start();
         };
         report('ProcessBuilder.start hookado');
@@ -510,17 +580,25 @@ function hookThreadNames() {
 // Os sinais são neutralizados apenas quando o alvo é o próprio processo:
 // kill para outros processos continua intacto.
 var SELF_SIGNALS = {
+    2: 'SIGINT',
+    3: 'SIGQUIT',
     4: 'SIGILL',
     5: 'SIGTRAP',
     6: 'SIGABRT',
     7: 'SIGBUS',
     8: 'SIGFPE',
     9: 'SIGKILL',
+    10: 'SIGUSR1',
     11: 'SIGSEGV',
+    12: 'SIGUSR2',
     13: 'SIGPIPE',
+    14: 'SIGALRM',
+    15: 'SIGTERM',
     19: 'SIGSTOP',
     24: 'SIGXCPU',
     25: 'SIGXFSZ',
+    26: 'SIGVTALRM',
+    27: 'SIGPROF',
     31: 'SIGSYS'
 };
 
@@ -674,14 +752,41 @@ var RASPILOT_JAVA_ONLY = (typeof __RASPILOT_JAVA_ONLY__ !== 'undefined')
     : false;
 
 function installJavaLayer() {
-    var attachJava = function () {
-        raspilotDeferJava(function () {
-            hookFileExists();
-            hookRuntimeExec();
-            hookThreadNames();
-        }, 'anti-frida-bypass');
+    // Fase "boot": antes do resume a bridge pode ou não estar pronta. Se
+    // Java.available for verdadeiro, instala já os hooks das classes do
+    // boot class loader (Class/File/Runtime/ClassLoader) sem esperar o
+    // agendamento. Caso contrário, o agendamento normal (defer) assume —
+    // é o fallback seguro e não deixa a instalação pendente.
+    var bootInstalled = false;
+    try {
+        if (typeof Java !== 'undefined' && Java.available &&
+                typeof Java.performNow === 'function') {
+            Java.performNow(function () {
+                hookClassLookups();
+                hookFileExists();
+                hookRuntimeExec();
+            });
+            bootInstalled = true;
+            report('anti_frida_bypass.js instalou hooks Java boot');
+        }
+    } catch (e) {
+        report('fase Java boot indisponível, usando pós-resume: ' + e);
+    }
+
+    var installFull = function () {
+        hookClassLookups();
+        hookFileExists();
+        hookRuntimeExec();
+        hookThreadNames();
     };
-    attachJava();
+    if (typeof raspilotDeferJava === 'function') {
+        raspilotDeferJava(installFull, 'anti-frida-bypass');
+    } else if (typeof raspilotPerformJava === 'function') {
+        raspilotPerformJava(installFull);
+    } else if (typeof Java !== 'undefined' && Java.available) {
+        Java.perform(function () { installFull(); });
+    }
+    return bootInstalled;
 }
 
 function main() {

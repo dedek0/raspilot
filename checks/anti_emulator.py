@@ -120,6 +120,13 @@ EMULATOR_MODELS = (
     "android sdk built for x86_64",
 )
 
+# Marcadores de hardware de emulador vistos em /proc/cpuinfo e nos nomes
+# de dispositivos de entrada (/sys/class/input/*/name).
+EMULATOR_HARDWARE_MARKERS = ("goldfish", "ranchu", "qemu", "vbox86")
+EMULATOR_INPUT_MARKERS = (
+    "goldfish", "ranchu", "qemu", "emulator", "virtual", "aosp on",
+)
+
 # ----------------------------------------------------------------------
 # Detecção estática no APK
 # ----------------------------------------------------------------------
@@ -377,10 +384,14 @@ class AntiEmulatorCheck:
         evidence: List[str] = []
         prop_names = list(QEMU_PROPS.keys()) + [
             "ro.hardware",
+            "ro.hardware.egl",
+            "ro.build.characteristics",
             "ro.product.model",
             "ro.product.manufacturer",
             "ro.build.fingerprint",
             "ro.product.device",
+            "ro.product.cpu.abi",
+            "ro.product.cpu.abilist",
         ]
         values: Dict[str, str] = {}
         errors: List[str] = []
@@ -402,6 +413,30 @@ class AntiEmulatorCheck:
         hardware = values.get("ro.hardware", "").lower()
         if hardware in QEMU_HARDWARE:
             evidence.append(f"ro.hardware={hardware}")
+
+        hardware_egl = values.get("ro.hardware.egl", "").lower()
+        if hardware_egl == "emulation":
+            evidence.append(f"ro.hardware.egl={hardware_egl}")
+
+        characteristics = values.get("ro.build.characteristics", "").lower()
+        characteristics_tokens = [
+            token.strip() for token in characteristics.split(",") if token.strip()
+        ]
+        if "emulator" in characteristics_tokens:
+            evidence.append(f"ro.build.characteristics={characteristics}")
+
+        # Cross-check: a ABI primária (Build.CPU_ABI é derivado de
+        # ro.product.cpu.abi) deve ser o primeiro item de abilist. Uma
+        # inconsistência entre as duas propriedades denuncia spoof.
+        abi = values.get("ro.product.cpu.abi", "").strip()
+        abi_list = values.get("ro.product.cpu.abilist", "").strip()
+        if abi and abi_list:
+            first_abi = abi_list.split(",")[0].strip()
+            if first_abi and first_abi != abi:
+                evidence.append(
+                    f"inconsistência Build.CPU_ABI={abi} vs "
+                    f"ro.product.cpu.abilist[0]={first_abi}"
+                )
 
         model = values.get("ro.product.model", "")
         if model.lower() in EMULATOR_MODELS:
@@ -454,6 +489,27 @@ class AntiEmulatorCheck:
             else:
                 errors.append(f"{path}: {error}")
 
+        # Nomes de dispositivos de entrada de emulador. Uma sonda em
+        # lote cobre todos os /sys/class/input/*/name.
+        res = self.dm.run_shell(
+            'for f in /sys/class/input/*/name; do cat "$f" 2>/dev/null; done',
+            timeout=10,
+        )
+        error = _probe_error(res)
+        if error:
+            errors.append(f"input names: {error}")
+        else:
+            succeeded += 1
+            for line in (res["stdout"] or "").splitlines():
+                name = line.strip()
+                if not name:
+                    continue
+                lower = name.lower()
+                if any(marker in lower for marker in EMULATOR_INPUT_MARKERS):
+                    entry = f"input: {name}"
+                    if entry not in found:
+                        found.append(entry)
+
         detected = bool(found)
         result = {
             "detected": detected,
@@ -490,16 +546,61 @@ class AntiEmulatorCheck:
         if chromebook:
             evidence.append("chromebook detectado — x86 descartado como emulador")
 
+        # /proc/cpuinfo de AVD/QEMU anuncia goldfish/ranchu mesmo quando
+        # a ABI não é x86 (por exemplo, AVD arm64).
+        cpuinfo = self._shell("cat /proc/cpuinfo 2>/dev/null", timeout=10)
+        cpuinfo_error = _probe_error(cpuinfo)
+        cpuinfo_lower = (cpuinfo["stdout"] or "").lower() if cpuinfo["ok"] else ""
+        cpuinfo_markers = [
+            marker for marker in EMULATOR_HARDWARE_MARKERS
+            if marker in cpuinfo_lower
+        ]
+        if cpuinfo_markers:
+            evidence.append(
+                f"/proc/cpuinfo hardware de emulador: {', '.join(cpuinfo_markers)}"
+            )
+
+        # Cross-check Build.CPU_ABI (ro.product.cpu.abi) contra a lista
+        # de ABIs suportadas: a primária deve abrir a lista.
+        abi_prop = self._getprop("ro.product.cpu.abi").strip()
+        abi_list = self._getprop("ro.product.cpu.abilist").strip()
+        abi_mismatch = False
+        if abi_prop and abi_list:
+            first_abi = abi_list.split(",")[0].strip()
+            if first_abi and first_abi != abi_prop:
+                abi_mismatch = True
+                evidence.append(
+                    f"inconsistência Build.CPU_ABI={abi_prop} vs "
+                    f"ro.product.cpu.abilist[0]={first_abi}"
+                )
+
+        detected = bool(is_x86 or cpuinfo_markers or abi_mismatch)
         result = {
-            "detected": is_x86,
+            "detected": detected,
             "is_x86": is_x86,
+            "abi": abi,
+            "abi_mismatch": abi_mismatch,
+            "cpuinfo_markers": cpuinfo_markers,
             "evidence": evidence,
             "details": (
                 f"ABI {abi} sem Chromebook — forte indício de emulador" if is_x86
-                else f"ABI {abi} compatível com dispositivo físico"
+                else (
+                    "Hardware de emulador em /proc/cpuinfo"
+                    if cpuinfo_markers
+                    else (
+                        "Build.CPU_ABI inconsistente com ro.product.cpu.abilist"
+                        if abi_mismatch
+                        else f"ABI {abi} compatível com dispositivo físico"
+                    )
+                )
             ),
         }
-        logger.debug("check_cpu_architecture: abi=%s detected=%s", abi, is_x86)
+        if cpuinfo_error and not detected:
+            result["error"] = cpuinfo_error
+        logger.debug(
+            "check_cpu_architecture: abi=%s detected=%s markers=%s",
+            abi, detected, cpuinfo_markers,
+        )
         return result
 
     def check_sensors(self) -> dict:
@@ -800,9 +901,16 @@ class AntiEmulatorCheck:
         else:
             emulator_type = None
 
+        # cpuinfo/hardware e inconsistência de ABI são decisivos: nenhum
+        # dispositivo físico anuncia goldfish/ranchu nem tem
+        # Build.CPU_ABI fora da própria abilist.
+        hardware_signal = bool(
+            cpu.get("cpuinfo_markers") or cpu.get("abi_mismatch")
+        )
         strong = bool(
             props.get("detected") or files.get("detected")
             or geny.get("detected") or third.get("detected")
+            or hardware_signal
         )
         is_emulator = bool(
             strong or (cpu.get("detected") and checks["sensors"].get("detected"))

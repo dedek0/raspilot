@@ -44,7 +44,11 @@ from sessions import (
 DEFAULT_TIMEOUT = 30.0
 MAX_TIMEOUT = 6 * 3600.0
 VALID_STAGES = ("static", "detect", "bypass", "full")
+VALID_MODES = ("detect", "bypass", "stealth")
 VALID_REPORT_FORMATS = ("json", "summary", "html", "paths")
+# Variantes públicas aceitas pelo repack (as demais são controles
+# internos do tester e não devem vir de um cliente MCP).
+VALID_REPACK_VARIANTS = ("asset", "dex", "resource", "manifest", "gadget")
 
 # Códigos próprios da camada de ferramentas (somam-se aos de sessions).
 TOOL_ERROR_CODES = (
@@ -208,6 +212,60 @@ class RaspilotTools:
         return str(serial)
 
     @staticmethod
+    def _validate_mode(mode: Optional[str]) -> Optional[str]:
+        """Valida ``mode`` quando informado (``None`` = padrão)."""
+        if mode is None:
+            return None
+        if mode not in VALID_MODES:
+            raise ToolError(
+                f"mode inválido: {mode!r}",
+                code="invalid_argument",
+                details={"valid": list(VALID_MODES)},
+            )
+        return mode
+
+    @staticmethod
+    def _validate_variants(
+        variants: Optional[Iterable[str]],
+    ) -> Optional[List[str]]:
+        """Normaliza e valida as variantes do repack."""
+        if variants is None:
+            return None
+        values = [str(item) for item in variants]
+        unknown = [item for item in values if item not in VALID_REPACK_VARIANTS]
+        if unknown:
+            raise ToolError(
+                "variantes de repack desconhecidas: " + ", ".join(unknown),
+                code="invalid_argument",
+                details={"valid": list(VALID_REPACK_VARIANTS)},
+            )
+        if not values:
+            raise ToolError(
+                "informe ao menos uma variante de repack",
+                code="invalid_argument",
+                details={"valid": list(VALID_REPACK_VARIANTS)},
+            )
+        return values
+
+    @staticmethod
+    def _state_device(state: SessionState) -> str:
+        """Resolve o device da sessão: ``state.device`` → ``config``.
+
+        Raises:
+            ToolDeviceRequired: quando a sessão não tem serial em nenhum
+                dos dois lugares (seleção implícita é proibida).
+        """
+        serial = (state.device or {}).get("serial")
+        if not serial or str(serial) == "unknown":
+            serial = (state.config or {}).get("device_id")
+        if not serial or str(serial) == "unknown":
+            raise ToolDeviceRequired(
+                "a sessão não tem device associado; crie a sessão com "
+                "um device explícito antes de executar ações"
+            )
+        return str(serial)
+
+    @staticmethod
     def _require_known_checks(names: Optional[Iterable[str]]) -> Optional[List[str]]:
         if names is None:
             return None
@@ -260,6 +318,7 @@ class RaspilotTools:
                 code="invalid_argument",
             )
         _clamp_timeout(timeout, DEFAULT_TIMEOUT)
+        mode = self._validate_mode(mode)
         serial = self._resolve_device(device_id)
         config = RunConfig(
             package=str(package_name),
@@ -333,8 +392,12 @@ class RaspilotTools:
                 code="invalid_argument",
                 details={"known": list(KNOWN_CHECKS)},
             )
+        mode = self._validate_mode(mode)
         state = self._state(session_id)
-        service = self._service(self._config_from_state(state), resume=True)
+        serial = self._state_device(state)
+        config = self._config_from_state(state)
+        config.device_id = serial
+        service = self._service(config, resume=True)
         limit = _clamp_timeout(timeout, self.run_timeout)
         future = self._executor.submit(service.run_check, check, mode)
         try:
@@ -403,7 +466,7 @@ class RaspilotTools:
         Não executa o pipeline: se o relatório não existe, o cliente
         precisa rodar ``--stage report``/``generate_report`` antes.
         """
-        _clamp_timeout(timeout, DEFAULT_TIMEOUT)
+        limit = _clamp_timeout(timeout, DEFAULT_TIMEOUT)
         session_id = _require_session_id(session_id)
         if format not in VALID_REPORT_FORMATS:
             raise ToolError(
@@ -431,6 +494,23 @@ class RaspilotTools:
                 f"relatório {format!r} ainda não foi gerado para a sessão",
                 details={"session_id": session_id, "expected": key},
             )
+
+        def _read() -> Any:
+            if format == "html":
+                return Path(path).read_text(encoding="utf-8")
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle)
+
+        # O timeout da ferramenta também limita a leitura do relatório
+        # (um HTML grande em storage lento não pode bloquear o cliente).
+        future = self._executor.submit(_read)
+        try:
+            content = future.result(timeout=limit)
+        except FutureTimeout as exc:
+            raise ToolTimeout(
+                f"leitura do relatório {format!r} da sessão {session_id} "
+                f"excedeu {limit:g}s"
+            ) from exc
         payload: Dict[str, Any] = {
             "session_id": session_id,
             "status": state.status,
@@ -438,10 +518,9 @@ class RaspilotTools:
             "path": path,
         }
         if format == "html":
-            payload["html"] = Path(path).read_text(encoding="utf-8")
+            payload["html"] = content
         else:
-            with open(path, encoding="utf-8") as handle:
-                payload["document"] = json.load(handle)
+            payload["document"] = content
         return payload
 
     def obter_resumo(self, session_id: str) -> dict:
@@ -471,10 +550,12 @@ class RaspilotTools:
         teste, respeitando ``timeout``.
         """
         session_id = _require_session_id(session_id)
+        variants = self._validate_variants(variants)
         state = self._state(session_id)
-        service = self._service(
-            self._config_from_state(state), resume=True
-        )
+        serial = self._state_device(state)
+        config = self._config_from_state(state)
+        config.device_id = serial
+        service = self._service(config, resume=True)
         if not confirmation:
             try:
                 return service.request_repack(
@@ -503,8 +584,11 @@ class RaspilotTools:
         config_data.setdefault("package", state.package)
         config_data.setdefault("state_dir", str(self.store.root))
         config_data["session_id"] = state.session_id
-        if state.device and state.device.get("serial"):
-            config_data.setdefault("device_id", state.device["serial"])
+        serial = (state.device or {}).get("serial")
+        if not serial or str(serial) == "unknown":
+            serial = (state.config or {}).get("device_id")
+        if serial and str(serial) != "unknown":
+            config_data.setdefault("device_id", str(serial))
         known = set(RunConfig.__dataclass_fields__)
         return RunConfig(
             **{key: value for key, value in config_data.items() if key in known}

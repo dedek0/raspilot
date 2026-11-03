@@ -16,8 +16,9 @@ import threading
 import time
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
-from checks.anti_frida import DETECTION_SCRIPT
+from checks.anti_frida import DETECTION_SCRIPT, FRIDA_WEAK_METHODS
 from checks.anti_hooking import HOOK_DETECTION_SCRIPT, WEAK_DETECTION_METHODS
+from checks.static import vector_view
 from checks.stealth import (  # noqa: E402
     PROC_FILTER_SCRIPT,
     load_stealth,
@@ -40,6 +41,7 @@ from script_loader import (
 from verdict_hook import (
     VERDICT_HOOK_SCRIPT,
     build_replacements as build_verdict_replacements,
+    vendor_class_names,
 )
 
 if TYPE_CHECKING:  # evita import circular em tempo de importação
@@ -61,7 +63,7 @@ FRIDA_CATEGORIES = ("frida",)
 HOOK_CATEGORIES = ("hooking",)
 
 # Espera após o teardown para capturar kills assíncronos de RASP.
-POST_WINDOW_RECHECK_SECONDS = 3.0
+POST_WINDOW_RECHECK_SECONDS = 4.0
 
 
 def _signal_entries(logcat: dict, categories, limit: int = 4) -> List[str]:
@@ -82,6 +84,12 @@ def _is_actual_kill(message: str) -> bool:
 # curto descarta o script no meio da execução, removendo os hooks já
 # instalados e produzindo um veredito falso.
 DEFAULT_JAVA_TIMEOUT = 30.0
+
+# A fase Java "boot" (Class.forName/File/Runtime/ClassLoader) é tentada
+# antes do resume com timeout curto. O bundle Java completo continua
+# sendo carregado depois do resume — a falha do boot nunca interrompe o
+# bypass.
+PRE_RESUME_JAVA_TIMEOUT = 3.0
 
 
 def _iife(source: str) -> str:
@@ -108,6 +116,66 @@ def _replacements(
 def _baseline(dm: "DeviceManager") -> Optional[dict]:
     value = getattr(dm, "baseline", None)
     return value if isinstance(value, dict) else None
+
+
+def _js_string_list(values) -> str:
+    """Serializa strings como array JavaScript seguro."""
+    items = []
+    for value in values:
+        escaped = str(value).replace("\\", "\\\\").replace("'", "\\'")
+        items.append("'" + escaped + "'")
+    return "[" + ", ".join(items) + "]"
+
+
+def _dalvik_to_java_name(value: str) -> str:
+    """Converte ``Lcom/example/Cls;`` no nome Java ``com.example.Cls``."""
+    name = str(value or "").strip()
+    if name.startswith("L") and name.endswith(";"):
+        name = name[1:-1]
+    return name.replace("/", ".")
+
+
+def _static_verdict_classes(
+    static_profile: Optional[dict], limit: int = 80
+) -> List[str]:
+    """Extrai classes candidatas do perfil estático (vetor hooking).
+
+    Antes o script de veredito só recebia tokens de prefixo de pacote do
+    catálogo de vendors. O perfil do APK conhece as classes reais que o
+    app usa para checar hooks e para comunicar o veredito; usá-las torna o
+    gancho direcionado ao binário auditado, e não a um catálogo genérico.
+    """
+    view = vector_view(static_profile, "hooking")
+    if not isinstance(view, dict):
+        return []
+    found: List[str] = []
+    for item in view.get("findings") or []:
+        if not isinstance(item, dict):
+            continue
+        name = _dalvik_to_java_name(item.get("class") or "")
+        if not name or "." not in name:
+            continue
+        if name.startswith((
+            "android.", "androidx.", "java.", "javax.", "dalvik.",
+            "libcore.", "com.android.", "kotlin.", "kotlinx.",
+        )):
+            continue
+        if name not in found:
+            found.append(name)
+        if len(found) >= limit:
+            break
+    return found
+
+
+def _verdict_replacements(static_profile: Optional[dict]) -> Dict[str, str]:
+    """Placeholders do verdict_hook.js com candidatos do perfil estático."""
+    replacements = dict(build_verdict_replacements())
+    candidates = _static_verdict_classes(static_profile)
+    for name in vendor_class_names():
+        if name not in candidates:
+            candidates.append(name)
+    replacements["__RASPILOT_VENDOR_CLASSES__"] = _js_string_list(candidates)
+    return replacements
 
 
 def _agent_terminated(logcat: dict) -> bool:
@@ -491,7 +559,15 @@ def run_combined_observation(
             payload = message.get("payload", {})
             ptype = payload.get("type")
             if ptype == "frida-detection":
-                entry = f"{payload.get('method', '?')}: {payload.get('detail', '')}"
+                method = payload.get("method", "?")
+                detail = payload.get("detail", "")
+                entry = f"{method}: {detail}"
+                if method in FRIDA_WEAK_METHODS or (
+                    method == "native_dir_scan"
+                    and "/data/local/tmp" in str(detail)
+                ):
+                    logger.debug("Sinal fraco de Frida ignorado: %s", entry)
+                    return
                 if entry not in frida_found:
                     frida_found.append(entry)
                 return
@@ -733,6 +809,7 @@ def run_combined_bypass(
     mode: str = "bypass",
     no_java: bool = False,
     java_timeout: float = DEFAULT_JAVA_TIMEOUT,
+    static_profile: Optional[dict] = None,
 ) -> Tuple[dict, dict]:
     """Executa os bypasses de anti-hooking e SSL em um único spawn.
 
@@ -743,6 +820,9 @@ def run_combined_bypass(
         mode: ``bypass`` ou ``stealth``.
         no_java: Se True, apenas a camada nativa é carregada.
         java_timeout: Tempo máximo de carga dos scripts Java, em segundos.
+        static_profile: Perfil estático do APK (opcional). As classes do
+            vetor ``hooking`` viram candidatas do gancho de veredito, no
+            lugar de apenas prefixos de pacote do catálogo genérico.
 
     Returns:
         Tupla ``(hooking_result, ssl_result)`` no formato de
@@ -755,6 +835,7 @@ def run_combined_bypass(
     hosts: List[str] = []
     java_ready = threading.Event()
     hook_java_error: Optional[str] = None
+    boot_java_error: Optional[str] = None
     ssl_java_error: Optional[str] = None
     combined_error: Optional[str] = None
     stealth_loaded: List[tuple] = []
@@ -762,6 +843,7 @@ def run_combined_bypass(
     native_hook = None
     native_ssl = None
     proc_script = None
+    boot_java = None
     java_hook = None
     died_after: Optional[int] = None
     pid: Optional[int] = None
@@ -901,6 +983,26 @@ def run_combined_bypass(
                 ),
                 with_java_bridge=False, load_timeout=3.0,
             )
+        # Fase Java boot antes do resume. Só o anti-hook usa as classes do
+        # boot class loader; SSL/veredito continuam no bundle pós-resume.
+        # Timeout curto e fallback: uma falha aqui não deixa o spawn
+        # suspenso nem impede a fase Java normal.
+        if not no_java:
+            try:
+                boot_java = load_script_file(
+                    session, HOOK_BYPASS_SCRIPT, on_message=on_message,
+                    replacements=_replacements(
+                        dm, java_only=True, package_name=package_name
+                    ),
+                    with_java_bridge=True,
+                    name="raspilot-combined-bypass-boot",
+                    load_timeout=PRE_RESUME_JAVA_TIMEOUT,
+                )
+            except Exception as exc:
+                boot_java_error = str(exc)
+                logger.debug(
+                    "Fase Java boot do bypass combinado indisponível: %s", exc
+                )
         dm.resume_app()
         resumed = True
         pid = dm.last_spawn_pid or dm.get_app_pid(package_name)
@@ -936,7 +1038,7 @@ def run_combined_bypass(
                         **_replacements(
                     dm, java_only=True, package_name=package_name
                 ),
-                        **build_verdict_replacements(),
+                        **_verdict_replacements(static_profile),
                     },
                     load_timeout=java_timeout,
                 )
@@ -970,7 +1072,7 @@ def run_combined_bypass(
                 dm.resume_app()
             except Exception:
                 logger.debug("Falha no resume de emergência do bypass", exc_info=True)
-        for script in (native_hook, native_ssl, proc_script, java_hook):
+        for script in (native_hook, native_ssl, proc_script, boot_java, java_hook):
             safe_unload(script)
         unload_stealth(stealth_loaded)
         if session is not None:
@@ -1082,6 +1184,8 @@ def run_combined_bypass(
         "logcat": logcat,
         "logcat_evidence": format_evidence(logcat),
         "java_load_error": hook_java_error,
+        "boot_java_loaded": boot_java is not None,
+        "boot_java_error": boot_java_error,
         "neutralized_actions": neutralized_actions,
         "stealth_used": bool(stealth_loaded),
         "error": hook_error,

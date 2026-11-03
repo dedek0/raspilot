@@ -830,6 +830,56 @@ class TestSpawnIsolation:
                 dm.spawn_app("com.app")
         assert calls == [False, True]
 
+    def test_spawn_retries_once_after_forced_health_refresh(self):
+        """Uma falha de spawn tenta de novo após revalidar o servidor."""
+        dm = DeviceManager()
+        fake_device = mock.MagicMock()
+        attempts = {"count": 0}
+
+        def flaky_spawn(_args):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("servidor caiu")
+            return 99
+
+        fake_device.spawn.side_effect = flaky_spawn
+        calls = []
+
+        def fake_refresh(force=False):
+            calls.append(force)
+            return True
+
+        with mock.patch.object(dm, "_require_frida"), \
+             mock.patch.object(dm, "_refresh_frida_health", side_effect=fake_refresh), \
+             mock.patch.object(dm, "_frida_device", return_value=fake_device), \
+             mock.patch.object(dm, "run_shell", return_value={
+                 "ok": True, "rc": 0, "stdout": "", "stderr": ""
+             }), \
+             mock.patch("device_manager.time.sleep"):
+            session = dm.spawn_app("com.app")
+
+        assert session is fake_device.attach.return_value
+        assert attempts["count"] == 2
+        assert calls == [False, True]
+        fake_device.attach.assert_called_with(99)
+
+    def test_resume_app_returns_false_and_keeps_pending_on_failure(self):
+        """Resume falho não limpa a pendência; o chamador pode tentar de novo."""
+        dm = DeviceManager()
+        device = mock.MagicMock()
+        device.resume.side_effect = [RuntimeError("processo sumiu"), None]
+        dm._pending_resume = (device, 123)
+
+        assert dm.resume_app() is False
+        assert dm._pending_resume == (device, 123)
+
+        assert dm.resume_app() is True
+        assert dm._pending_resume is None
+
+    def test_resume_app_without_pending_is_success(self):
+        dm = DeviceManager()
+        assert dm.resume_app() is True
+
 
 class TestSimulateInteraction:
     """Simulação de interação do usuário para exercitar checagens."""

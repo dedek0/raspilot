@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import glob
 import os
+import threading
+import time
 from unittest import mock
+
+import pytest
 
 import script_loader
 
@@ -226,3 +230,107 @@ class TestScriptReplacements:
         assert 'var pkg = "";' in rendered
         assert "var port = 27999;" in rendered
         assert "var javaOnly = false;" in rendered
+
+
+class _BlockingScript:
+    def __init__(self, gate):
+        self.gate = gate
+        self.unloaded = False
+        self.unload_calls = 0
+
+    def on(self, _event, _cb):
+        return None
+
+    def load(self):
+        self.gate.wait(10)
+
+    def unload(self):
+        self.unload_calls += 1
+        self.unloaded = True
+
+
+class _ScriptSession:
+    def __init__(self, script):
+        self.script = script
+
+    def create_script(self, _source, **_kwargs):
+        return self.script
+
+
+class TestJsRuntimeIsolation:
+    """O runtime é por thread; duas sessões não compartilham o global."""
+
+    def test_runtime_is_thread_local(self):
+        barrier = threading.Barrier(2)
+        seen = {}
+
+        def worker(runtime, key):
+            script_loader.set_js_runtime(runtime)
+            barrier.wait(timeout=5)
+            session = mock.MagicMock()
+            session.create_script.return_value = mock.MagicMock()
+            script_loader.load_script(session, "send(1);", name=key)
+            seen[key] = session.create_script.call_args.kwargs.get("runtime")
+
+        threads = [
+            threading.Thread(target=worker, args=("qjs", "qjs")),
+            threading.Thread(target=worker, args=("v8", "v8")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert seen == {"qjs": "qjs", "v8": "v8"}
+
+
+class TestLoadTimeoutDiscard:
+    """``load_script`` com timeout não descarrega tardiamente a sessão."""
+
+    def test_late_load_is_poisoned_not_unloaded(self, monkeypatch):
+        monkeypatch.setattr(script_loader, "PENDING_LOAD_DISCARD_TIMEOUT", 0.05)
+        gate = threading.Event()
+        script = _BlockingScript(gate)
+        session = _ScriptSession(script)
+
+        with pytest.raises(TimeoutError):
+            script_loader.load_script(
+                session, "send(1);", name="lento", load_timeout=0.02
+            )
+        # A sessão não aceita outro script enquanto a carga está viva.
+        with pytest.raises(TimeoutError, match="pendente"):
+            script_loader.load_script(session, "send(2);")
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not script_loader.is_poisoned(
+            script
+        ):
+            time.sleep(0.01)
+        assert script_loader.is_poisoned(script) is True
+        assert script.unload_calls == 0
+
+        gate.set()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and script_loader.pending_loads():
+            time.sleep(0.01)
+        # Mesmo depois de terminar, o script envenenado não é
+        # descarregado (a sessão pode já estar em uso).
+        assert script.unload_calls == 0
+
+    def test_bounded_discard_unloads_when_load_finishes(self, monkeypatch):
+        monkeypatch.setattr(script_loader, "PENDING_LOAD_DISCARD_TIMEOUT", 1.0)
+        gate = threading.Event()
+        script = _BlockingScript(gate)
+        session = _ScriptSession(script)
+
+        with pytest.raises(TimeoutError):
+            script_loader.load_script(
+                session, "send(1);", name="lento", load_timeout=0.01
+            )
+        threading.Timer(0.05, gate.set).start()
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not script.unloaded:
+            time.sleep(0.01)
+        assert script.unloaded is True
+        assert script_loader.is_poisoned(script) is False
+        assert script_loader.pending_loads() == []

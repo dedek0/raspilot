@@ -67,6 +67,14 @@ FRIDA_THREAD_NAMES = ("gum-js-loop", "pool-frida", "frida-agent")
 # corroboração quando há outra thread de assinatura Frida no processo.
 FRIDA_THREAD_WEAK_NAMES = ("gmain",)
 
+# Sondas genéricas que não provam reação do app: abrir /proc/self/fd ou
+# chamar dl_iterate_phdr sem uma comparação/artefato é uso comum. Ficam
+# fora do veredito para não transformar qualquer varredura em detecção.
+FRIDA_WEAK_METHODS = (
+    "native_fd_symlink_scan",
+    "native_dl_iterate_phdr",
+)
+
 # Strings que um app anti-frida costuma procurar.
 FRIDA_KEYWORDS = ("frida", "gum-js-loop", "gadget", "libfrida")
 
@@ -77,7 +85,18 @@ FRIDA_LOG_CATEGORIES = ("frida",)
 
 # Espera após o teardown para capturar kills assíncronos de RASP (o alvo
 # costuma encerrar alguns segundos depois da injeção/remoção dos hooks).
-POST_WINDOW_RECHECK_SECONDS = 3.0
+# RASP real costuma reagir de forma assíncrona; 3s era curto e deixava
+# kills tardios passarem como "app vivo". O valor é pequeno o suficiente
+# para não alongar a auditoria e é usado também pelo anti-hooking e pelo
+# fluxo combinado.
+POST_WINDOW_RECHECK_SECONDS = 4.0
+
+# A fase Java "boot" (classes do boot class loader: Class.forName, File,
+# Runtime, ClassLoader) é tentada antes do resume com timeout curto. Se a
+# bridge/runtime ainda não estiver pronta, o fluxo cai na fase Java normal
+# pós-resume — o fallback nunca deixa o spawn suspenso nem estoura o
+# start timeout do ActivityManager.
+PRE_RESUME_JAVA_TIMEOUT = 3.0
 
 
 def _logcat_frida_signals(logcat: dict, limit: int = 4) -> List[str]:
@@ -252,6 +271,217 @@ function bytesContainFrida(buffer) {
     return false;
 }
 
+// ----------------------------------------------------------------------
+// Native — sondas de /proc, leituras posicionais e artefatos por fd
+// ----------------------------------------------------------------------
+//
+// As sondas abaixo cobrem as técnicas que não procuram a string "frida"
+// diretamente: comparação entre caminhos de leitura de /proc, enumeração
+// de fds/map_files, readlink de artefatos, scan de diretórios de
+// instalação, Netlink SOCK_DIAG e leitura posicional (pread/FileChannel).
+//
+// O estado é compartilhado entre os hooks e sempre indexado por fd/arquivo
+// do PRÓPRIO processo. Nenhum path do app é tratado como artefato: o
+// package name é removido antes do casamento.
+
+// Marcadores que só aparecem em alvos de readlink/fd (memfd e loaders).
+var FD_MARKERS = ['memfd', 'libloader64_v8', 'libloader32_v7', 'lloader'];
+
+function looksLikeFdArtifact(str) {
+    try {
+        if (str === null || str === undefined) { return false; }
+        var lower = withoutTargetPackage(('' + str).toLowerCase());
+        if (looksLikeFrida(lower)) { return true; }
+        for (var i = 0; i < FD_MARKERS.length; i++) {
+            if (containsToken(lower, FD_MARKERS[i])) { return true; }
+        }
+    } catch (e) { /* best-effort */ }
+    return false;
+}
+
+function isOwnProcPath(path, suffix) {
+    try {
+        var p = '' + path;
+        if (p === '/proc/self/' + suffix) { return true; }
+        return p === '/proc/' + Process.id + '/' + suffix;
+    } catch (e) { return false; }
+}
+
+// Classifica o path de /proc/self (ou do próprio pid) que o app consulta.
+function procPathKind(path) {
+    try {
+        var p = '' + path;
+        while (p.length > 1 && p.charAt(p.length - 1) === '/') {
+            p = p.substring(0, p.length - 1);
+        }
+        if (isOwnProcPath(p, 'maps')) { return 'maps'; }
+        if (isOwnProcPath(p, 'status')) { return 'status'; }
+        var fdDirs = [
+            '/proc/self/fd', '/proc/self/map_files',
+            '/proc/' + Process.id + '/fd', '/proc/' + Process.id + '/map_files'
+        ];
+        for (var i = 0; i < fdDirs.length; i++) {
+            if (p === fdDirs[i] || p.indexOf(fdDirs[i] + '/') === 0) {
+                return 'fdscan';
+            }
+        }
+        if (p === '/data/adb/modules' || p === '/data/adb/lspd') {
+            return 'module_dir';
+        }
+        if (p === '/data/local/tmp') { return 'tmp_dir'; }
+    } catch (e) { /* best-effort */ }
+    return null;
+}
+
+var MAPS_FDS = {};
+var STATUS_FDS = {};
+var MAPS_FPS = {};
+var STATUS_FPS = {};
+var SENSITIVE_DIR_FDS = {};
+var MAPS_STREAM = { seen: false, marker: false };
+var MAPS_POSITIONAL = { seen: false, marker: false };
+var MAPS_READ_SEEN = false;
+var DUAL_READ_REPORTED = false;
+var MAPS_CONTENT_REPORTED = false;
+var REPORTED_PATHS = {};
+
+function reportOnce(key, method, detail) {
+    if (REPORTED_PATHS[key]) { return; }
+    REPORTED_PATHS[key] = true;
+    reportDetection(method, detail);
+}
+
+function trackProcFd(path, fd) {
+    try {
+        if (fd < 0) { return; }
+        var kind = procPathKind(path);
+        if (kind === 'maps') { MAPS_FDS[fd] = true; }
+        else if (kind === 'status') { STATUS_FDS[fd] = true; }
+        else if (kind === 'module_dir' || kind === 'tmp_dir') {
+            SENSITIVE_DIR_FDS[fd] = kind;
+        } else if (kind === 'fdscan') {
+            reportOnce('fd-open:' + path, 'native_fd_symlink_scan',
+                'abriu ' + path);
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+function trackProcFp(path, fp) {
+    try {
+        if (path === null || path === undefined) { return; }
+        var kind = procPathKind(path);
+        var key = '' + fp;
+        if (kind === 'maps') { MAPS_FPS[key] = true; }
+        else if (kind === 'status') { STATUS_FPS[key] = true; }
+        else if (kind === 'module_dir' || kind === 'tmp_dir') {
+            reportOnce('dir-fopen:' + path, 'native_dir_scan', 'abriu ' + path);
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+function bufferHasFridaSample(buffer, size) {
+    try {
+        if (buffer === null || buffer === undefined || size <= 0) { return false; }
+        var length = Math.min(size, 8192);
+        return bytesContainFrida(buffer.readByteArray(length));
+    } catch (e) { return false; }
+}
+
+// Procura uma região executável anônima/legível-escrita-executável no
+// conteúdo real do maps. Só é reportada junto de um artefato observado na
+// mesma amostra: JIT legítimo também cria regiões RWX, então a região
+// sozinha é ambígua.
+function hasRwxAnonymousRegion(text) {
+    try {
+        var lines = ('' + text).split('\\n');
+        for (var i = 0; i < lines.length; i++) {
+            var parts = lines[i].split(/\\s+/);
+            if (parts.length < 2) { continue; }
+            var perms = parts[1];
+            if (perms.indexOf('x') === -1) { continue; }
+            var path = parts.length >= 6 ? parts.slice(5).join(' ') : '';
+            if (path === '' || path.charAt(0) === '[') { return true; }
+        }
+    } catch (e) { /* best-effort */ }
+    return false;
+}
+
+function recordMapsSample(channel, buffer, size) {
+    var state = channel === 'stream' ? MAPS_STREAM : MAPS_POSITIONAL;
+    var marker = bufferHasFridaSample(buffer, size);
+    state.seen = true;
+    state.marker = state.marker || marker;
+    MAPS_READ_SEEN = true;
+
+    if (marker && !MAPS_CONTENT_REPORTED) {
+        MAPS_CONTENT_REPORTED = true;
+        var text = '';
+        try { text = buffer.readUtf8String(Math.min(size, 8192)) || ''; }
+        catch (e) { text = ''; }
+        reportDetection('native_maps_content',
+            'conteúdo de /proc/self/maps contém artefato de instrumentação');
+        if (hasRwxAnonymousRegion(text)) {
+            reportDetection('native_rwx_anonymous_map',
+                'região executável anônima/RWX vista junto de artefato no maps');
+        }
+    }
+
+    if (!DUAL_READ_REPORTED && MAPS_STREAM.seen && MAPS_POSITIONAL.seen &&
+            MAPS_STREAM.marker !== MAPS_POSITIONAL.marker) {
+        DUAL_READ_REPORTED = true;
+        reportDetection('native_dual_read_maps',
+            'leitura por read/fgets=' +
+            (MAPS_STREAM.marker ? 'com artefato' : 'sem artefato') +
+            ' e pread/FileChannel=' +
+            (MAPS_POSITIONAL.marker ? 'com artefato' : 'sem artefato') +
+            ' divergem (filtro em apenas um caminho)');
+    }
+}
+
+function recordStatusSample(channel, buffer, size) {
+    try {
+        if (buffer === null || buffer === undefined || size <= 0) { return; }
+        var text = buffer.readUtf8String(Math.min(size, 4096)) || '';
+        var match = /TracerPid:\\s*([0-9]+)/.exec(text);
+        if (match !== null && parseInt(match[1], 10) > 0) {
+            reportDetection(
+                channel === 'positional'
+                    ? 'native_pread_tracerpid'
+                    : 'native_read_tracerpid',
+                'TracerPid=' + match[1] + ' via ' + channel
+            );
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+function noteReadlink(path, buffer, size) {
+    try {
+        var target = '';
+        if (size > 0 && buffer !== null && buffer !== undefined) {
+            target = buffer.readUtf8String(size) || '';
+        }
+        if (procPathKind(path) === 'fdscan') {
+            reportOnce('readlink:' + path, 'native_fd_symlink_scan',
+                path + (target ? ' -> ' + target : ''));
+        }
+        if (target && looksLikeFdArtifact(target)) {
+            reportOnce('readlink-artifact:' + target,
+                'native_fd_symlink_artifact', target);
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+function noteSensitiveDirFd(fd, label) {
+    try {
+        var kind = SENSITIVE_DIR_FDS[fd];
+        if (kind === undefined) { return; }
+        reportOnce('getdents:' + kind + ':' + label, 'native_dir_scan',
+            'getdents64 em ' + (kind === 'module_dir'
+                ? '/data/adb/modules ou /data/adb/lspd'
+                : '/data/local/tmp'));
+    } catch (e) { /* best-effort */ }
+}
+
 // Native: strstr/strcmp em libc buscando 'frida' (técnica clássica).
 if (!RASPILOT_JAVA_ONLY) {
 ['strstr', 'strcmp'].forEach(function (name) {
@@ -307,19 +537,51 @@ try {
     }
 } catch (e) { reportHookError('instalação de connect falhou: ' + e); }
 
-// Native: open/openat de paths contendo 'frida'.
+// Native: open/openat de paths contendo 'frida' e rastreio dos fds de
+// /proc que as sondas de conteúdo precisam seguir (maps/status/dirs).
 ['open', 'openat', 'openat64'].forEach(function (name) {
     try {
         var addr = raspilotFindExport('libc.so', name);
         if (addr === null) { return; }
         Interceptor.attach(addr, {
             onEnter: function (args) {
+                this._path = '';
                 try {
                     var pathPtr = (name === 'open') ? args[0] : args[1];
-                    var path = pathPtr.readCString();
-                    if (looksLikeFrida(path)) {
-                        reportDetection('native_' + name, path);
+                    this._path = pathPtr.readCString();
+                    if (looksLikeFrida(this._path)) {
+                        reportDetection('native_' + name, this._path);
                     }
+                } catch (e) { /* best-effort */ }
+            },
+            onLeave: function (retval) {
+                try { trackProcFd(this._path, retval.toInt32()); }
+                catch (e) { /* best-effort */ }
+            }
+        });
+    } catch (e) { reportHookError('instalação de ' + name + ' falhou: ' + e); }
+});
+
+// fopen/fopen64: o app pode ler /proc/self/maps com fgets em vez de
+// read — o caminho de fluxo só é comparável ao pread se o FILE* for
+// rastreado.
+['fopen', 'fopen64'].forEach(function (name) {
+    try {
+        var addr = raspilotFindExport('libc.so', name);
+        if (addr === null) { return; }
+        Interceptor.attach(addr, {
+            onEnter: function (args) {
+                this._path = '';
+                try {
+                    this._path = args[0].readCString();
+                    if (looksLikeFrida(this._path)) {
+                        reportDetection('native_' + name, this._path);
+                    }
+                } catch (e) { /* best-effort */ }
+            },
+            onLeave: function (retval) {
+                try {
+                    if (!retval.isNull()) { trackProcFp(this._path, retval); }
                 } catch (e) { /* best-effort */ }
             }
         });
@@ -345,7 +607,188 @@ try {
     } catch (e) { reportHookError('instalação de ' + name + ' falhou: ' + e); }
 });
 
-// Native: memcmp — o app compara blocos de memória procurando o nome
+// Native: leitura de maps/status. O app pode usar read/fgets (fluxo) ou
+// pread/pread64 (FileChannel/RandomAccessFile). O conteúdo é inspecionado
+// apenas para os fds do próprio processo previamente rastreados, então o
+// custo fora desse caso é uma consulta de tabela.
+try {
+    var readAddr = raspilotFindExport('libc.so', 'read');
+    if (readAddr !== null) {
+        Interceptor.attach(readAddr, {
+            onEnter: function (args) {
+                this._fd = args[0].toInt32();
+                this._buf = args[1];
+                this._maps = MAPS_FDS[this._fd] === true;
+                this._status = STATUS_FDS[this._fd] === true;
+            },
+            onLeave: function (retval) {
+                var n = retval.toInt32();
+                if (n <= 0) { return; }
+                try {
+                    if (this._maps) { recordMapsSample('stream', this._buf, n); }
+                    else if (this._status) { recordStatusSample('stream', this._buf, n); }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de read falhou: ' + e); }
+
+['pread', 'pread64'].forEach(function (name) {
+    try {
+        var addr = raspilotFindExport('libc.so', name);
+        if (addr === null) { return; }
+        Interceptor.attach(addr, {
+            onEnter: function (args) {
+                this._fd = args[0].toInt32();
+                this._buf = args[1];
+                this._maps = MAPS_FDS[this._fd] === true;
+                this._status = STATUS_FDS[this._fd] === true;
+            },
+            onLeave: function (retval) {
+                var n = retval.toInt32();
+                if (n <= 0) { return; }
+                try {
+                    if (this._maps) { recordMapsSample('positional', this._buf, n); }
+                    else if (this._status) { recordStatusSample('positional', this._buf, n); }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    } catch (e) { reportHookError('instalação de ' + name + ' falhou: ' + e); }
+});
+
+try {
+    var fgetsAddr = raspilotFindExport('libc.so', 'fgets');
+    if (fgetsAddr !== null) {
+        Interceptor.attach(fgetsAddr, {
+            onEnter: function (args) {
+                this._buf = args[0];
+                var key = '' + args[2];
+                this._maps = MAPS_FPS[key] === true;
+                this._status = STATUS_FPS[key] === true;
+            },
+            onLeave: function (retval) {
+                if (retval.isNull()) { return; }
+                try {
+                    if (this._maps) {
+                        var line = this._buf.readCString() || '';
+                        recordMapsSample('stream', this._buf, line.length);
+                    } else if (this._status) {
+                        var st = this._buf.readCString() || '';
+                        recordStatusSample('stream', this._buf, st.length);
+                    }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de fgets falhou: ' + e); }
+
+// Native: enumeração de diretórios de instalação de hooking/root. O
+// getdents64 não carrega o path, então o fd vem do open/openat rastreado.
+try {
+    var getdentsAddr = raspilotFindExport('libc.so', 'getdents64');
+    if (getdentsAddr !== null) {
+        Interceptor.attach(getdentsAddr, {
+            onEnter: function (args) { this._fd = args[0].toInt32(); },
+            onLeave: function (retval) {
+                if (retval.toInt32() > 0) { noteSensitiveDirFd(this._fd, 'fd'); }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de getdents64 falhou: ' + e); }
+
+try {
+    var opendirAddr = raspilotFindExport('libc.so', 'opendir');
+    if (opendirAddr !== null) {
+        Interceptor.attach(opendirAddr, {
+            onEnter: function (args) {
+                try {
+                    var path = args[0].readCString();
+                    var kind = procPathKind(path);
+                    if (kind === 'module_dir' || kind === 'tmp_dir') {
+                        reportOnce('opendir:' + path, 'native_dir_scan',
+                            'opendir em ' + path);
+                    } else if (kind === 'fdscan') {
+                        reportOnce('opendir-fd:' + path,
+                            'native_fd_symlink_scan', 'opendir em ' + path);
+                    }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de opendir falhou: ' + e); }
+
+// Native: readlink/readlinkat de /proc/self/fd e /proc/self/map_files.
+// O alvo é inspecionado por memfd/loader/agente: um app que faz isso está
+// procurando artefatos de instrumentação, não lendo um fd comum.
+['readlink', 'readlinkat'].forEach(function (name) {
+    try {
+        var addr = raspilotFindExport('libc.so', name);
+        if (addr === null) { return; }
+        var pathIndex = (name === 'readlinkat') ? 1 : 0;
+        var bufIndex = (name === 'readlinkat') ? 2 : 1;
+        Interceptor.attach(addr, {
+            onEnter: function (args) {
+                this._path = '';
+                this._buf = args[bufIndex];
+                try { this._path = args[pathIndex].readCString(); }
+                catch (e) { /* best-effort */ }
+            },
+            onLeave: function (retval) {
+                try { noteReadlink(this._path, this._buf, retval.toInt32()); }
+                catch (e) { /* best-effort */ }
+            }
+        });
+    } catch (e) { reportHookError('instalação de ' + name + ' falhou: ' + e); }
+});
+
+// Native: dl_iterate_phdr. Sozinho tem uso legítimo; quando o app já leu
+// /proc/self/maps, o par é a comparação clássica entre a lista de módulos
+// do linker e o maps (um hook que só filtra um dos dois aparece aqui).
+try {
+    var dlAddr = raspilotFindExport('libc.so', 'dl_iterate_phdr');
+    if (dlAddr === null) {
+        dlAddr = raspilotFindExport('libdl.so', 'dl_iterate_phdr');
+    }
+    if (dlAddr !== null) {
+        Interceptor.attach(dlAddr, {
+            onEnter: function (args) {
+                try {
+                    if (MAPS_READ_SEEN) {
+                        reportOnce('dl-crosscheck', 'native_dl_iterate_phdr_maps_crosscheck',
+                            'dl_iterate_phdr após leitura de /proc/self/maps');
+                    } else {
+                        reportOnce('dl-only', 'native_dl_iterate_phdr',
+                            'dl_iterate_phdr sem leitura de maps observada');
+                    }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de dl_iterate_phdr falhou: ' + e); }
+
+// Native: socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG) — caminho usado
+// por port-scans de rede local que não passam por connect(). É específico
+// o bastante: NETLINK_ROUTE/ROUTE não é confundido com SOCK_DIAG.
+try {
+    var socketAddr = raspilotFindExport('libc.so', 'socket');
+    if (socketAddr !== null) {
+        Interceptor.attach(socketAddr, {
+            onEnter: function (args) {
+                try {
+                    var domain = args[0].toInt32();
+                    var type = args[1].toInt32() & 0xff;
+                    var protocol = args[2].toInt32();
+                    if (domain === 16 && type === 3 && protocol === 4) {
+                        reportDetection('native_netlink_sock_diag',
+                            'socket NETLINK_SOCK_DIAG (port scan local)');
+                    }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de socket falhou: ' + e); }
+
+
 // de um artefato de instrumentação. É uma técnica comum justamente
 // por não deixar string literal no binário.
 //
@@ -439,9 +882,120 @@ function installJavaHooks() {
             return this.start();
         };
     } catch (e) { /* Java indisponível */ }
-}
 
-// A instalação é adiada: o carregamento do script precisa retornar antes
+    // File.list/listFiles — enumeração Java de /data/adb/modules,
+    // /data/local/tmp e /data/adb/lspd, ou de qualquer diretório em que
+    // apareça o nome de um artefato. A lista original é preservada: a
+    // observação nunca altera o que o app enxerga.
+    try {
+        var FileList = Java.use('java.io.File');
+        var prevList = previousImplementation(FileList.list.overload());
+        FileList.list.overload().implementation = function () {
+            var out = prevList ? prevList.call(this) : this.list();
+            try {
+                var path = '' + this.getAbsolutePath();
+                var kind = procPathKind(path);
+                if (kind === 'module_dir' || kind === 'tmp_dir') {
+                    reportDetection('File.list', path);
+                }
+                if (out !== null && out !== undefined) {
+                    for (var i = 0; i < out.length; i++) {
+                        var entry = '' + out[i];
+                        if (looksLikeFrida(entry)) {
+                            reportDetection('File.list_marker', path + '/' + entry);
+                        }
+                    }
+                }
+            } catch (e) { /* best-effort */ }
+            return out;
+        };
+    } catch (e) { /* Java indisponível */ }
+
+    try {
+        var FileListFiles = Java.use('java.io.File');
+        var prevListFiles = previousImplementation(FileListFiles.listFiles.overload());
+        FileListFiles.listFiles.overload().implementation = function () {
+            var out = prevListFiles ? prevListFiles.call(this) : this.listFiles();
+            try {
+                var path = '' + this.getAbsolutePath();
+                var kind = procPathKind(path);
+                if (kind === 'module_dir' || kind === 'tmp_dir') {
+                    reportDetection('File.listFiles', path);
+                }
+                if (out !== null && out !== undefined) {
+                    for (var i = 0; i < out.length; i++) {
+                        var name = '' + out[i].getName();
+                        if (looksLikeFrida(name)) {
+                            reportDetection('File.listFiles_marker', path + '/' + name);
+                        }
+                    }
+                }
+            } catch (e) { /* best-effort */ }
+            return out;
+        };
+    } catch (e) { /* Java indisponível */ }
+
+    // Os.listdir: equivalente de baixo nível usado por alguns SDKs.
+    try {
+        var Os = Java.use('android.system.Os');
+        var listdir = Os.listdir.overload('java.lang.String');
+        var prevListdir = previousImplementation(listdir);
+        listdir.implementation = function (path) {
+            var out = prevListdir ? prevListdir.call(this, path) : this.listdir(path);
+            try {
+                var kind = procPathKind(path);
+                if (kind === 'module_dir' || kind === 'tmp_dir') {
+                    reportDetection('Os.listdir', '' + path);
+                }
+                if (out !== null && out !== undefined) {
+                    for (var i = 0; i < out.length; i++) {
+                        if (looksLikeFrida('' + out[i])) {
+                            reportDetection('Os.listdir_marker',
+                                '' + path + '/' + out[i]);
+                        }
+                    }
+                }
+            } catch (e) { /* best-effort */ }
+            return out;
+        };
+    } catch (e) { /* Os.listdir indisponível */ }
+
+    // Class.forName/ClassLoader.loadClass — o app procura classes do Frida
+    // pelo nome. A sobrecarga de um argumento de Class.forName não é
+    // substituída (ART perderia o caller); a de três argumentos cobre a
+    // delegação e o ClassLoader cobre a variante usada por packers.
+    try {
+        var ClassCl = Java.use('java.lang.Class');
+        var forName3 = ClassCl.forName.overload(
+            'java.lang.String', 'boolean', 'java.lang.ClassLoader'
+        );
+        var prevForName3 = previousImplementation(forName3);
+        forName3.implementation = function (name, initialize, loader) {
+            try {
+                if (looksLikeFrida(name)) {
+                    reportDetection('Class.forName', '' + name);
+                }
+            } catch (e) { /* best-effort */ }
+            if (prevForName3) { return prevForName3.call(this, name, initialize, loader); }
+            return forName3.call(this, name, initialize, loader);
+        };
+    } catch (e) { /* Java indisponível */ }
+
+    try {
+        var ClassLoader = Java.use('java.lang.ClassLoader');
+        var loadClass = ClassLoader.loadClass.overload('java.lang.String');
+        var prevLoadClass = previousImplementation(loadClass);
+        loadClass.implementation = function (name) {
+            try {
+                if (looksLikeFrida(name)) {
+                    reportDetection('ClassLoader.loadClass', '' + name);
+                }
+            } catch (e) { /* best-effort */ }
+            if (prevLoadClass) { return prevLoadClass.call(this, name); }
+            return loadClass.call(this, name);
+        };
+    } catch (e) { /* Java indisponível */ }
+}
 // que o agente limite o tempo de carga do script.
 // Na fase nativa a bridge Java não existe, então os hooks Java ficam
 // de fora.
@@ -863,6 +1417,12 @@ class AntiFridaCheck:
                     method = payload.get("method", "?")
                     detail = payload.get("detail", "")
                     entry = f"{method}: {detail}"
+                    if method in FRIDA_WEAK_METHODS or (
+                        method == "native_dir_scan"
+                        and "/data/local/tmp" in str(detail)
+                    ):
+                        logger.debug("Sinal fraco de Frida ignorado: %s", entry)
+                        return
                     if entry not in found:
                         found.append(entry)
                         logger.info("App executou detecção de Frida -> %s", entry)
@@ -1273,8 +1833,10 @@ class AntiFridaCheck:
         resumed = False
         error: Optional[str] = None
         java_load_error: Optional[str] = None
+        boot_java_error: Optional[str] = None
         kill_script = None
         java_bypass_script = None
+        boot_java_script = None
         logcat_mark = None
         try:
             marker = getattr(self.dm, "logcat_mark", None)
@@ -1330,6 +1892,26 @@ class AntiFridaCheck:
             # falharam. Uma camada ausente não pode ser confundida com
             # "app sobreviveu porque a evasão funcionou".
             stealth_missing = list(getattr(stealth_loaded, "missing", []) or [])
+            # Fase Java "boot" antes do resume: tenta instalar os hooks das
+            # classes do boot class loader (File/Runtime/ClassLoader) caso a
+            # bridge já esteja disponível. Timeout curto e falha silenciosa:
+            # a fase Java pós-resume continua sendo o caminho normal.
+            if not self.no_java:
+                try:
+                    boot_java_script = load_script_file(
+                        session,
+                        ANTI_FRIDA_BYPASS_SCRIPT,
+                        on_message=on_message,
+                        replacements=self._script_replacements(java_only=True),
+                        with_java_bridge=True,
+                        name="raspilot-frida-bypass-boot",
+                        load_timeout=PRE_RESUME_JAVA_TIMEOUT,
+                    )
+                except Exception as exc:
+                    boot_java_error = str(exc)
+                    logger.debug(
+                        "Fase Java boot do bypass anti-Frida indisponível: %s", exc
+                    )
             self.dm.resume_app()
             resumed = True
             if not self.no_java:
@@ -1390,6 +1972,7 @@ class AntiFridaCheck:
             except Exception:
                 logger.debug("Falha ao descarregar kill_trace", exc_info=True)
             safe_unload(java_bypass_script)
+            safe_unload(boot_java_script)
             unload_stealth(stealth_loaded)
             safe_detach(session)
 
@@ -1499,6 +2082,8 @@ class AntiFridaCheck:
             "detection_signals": detection_signals,
             "script_errors": script_errors,
             "java_load_error": java_load_error,
+            "boot_java_loaded": boot_java_script is not None,
+            "boot_java_error": boot_java_error,
             "logcat": logcat,
             "details": reason,
             "timestamp": _now_iso(),

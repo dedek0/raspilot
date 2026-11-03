@@ -53,6 +53,13 @@ SU_PATHS = [
     "/data/local/xbin/su",
 ]
 
+# Variantes de `su` que aparecem em Magisk/KernelSU/APatch recentes. A
+# lista canônica acima é mantida separada para não quebrar consumidores
+# que dependem dos 7 paths históricos.
+EXTRA_SU_PATHS = [
+    "/debug_ramdisk/su",
+]
+
 # Packages de apps gerenciadores de root conhecidos.
 ROOT_APP_PACKAGES = [
     "com.topjohnwu.magisk",
@@ -77,6 +84,36 @@ ALT_ROOT_SOLUTION_MARKERS = [
     ("which ksud 2>/dev/null", "which ksud"),
     ("ls /data/adb/ksud 2>/dev/null", "/data/adb/ksud"),
 ]
+
+# Sondas agrupadas por solução: uma invocação de shell cobre diretório e
+# binário característicos, reduzindo idas ao device sem perder a
+# atribuição da evidência (cada grupo tem um rótulo próprio).
+ALT_ROOT_SOLUTION_GROUPS = [
+    ("APatch", [
+        ("ls /data/adb/ap 2>/dev/null", "/data/adb/ap (APatch)"),
+        ("ls /data/adb/ap/bin/apd 2>/dev/null", "/data/adb/ap/bin/apd (APatch)"),
+        ("which apd 2>/dev/null", "which apd (APatch)"),
+    ]),
+    ("KernelSU", [
+        ("ls /data/adb/ksu 2>/dev/null", "/data/adb/ksu (KernelSU)"),
+        ("ls /data/adb/ksu/bin/ksud 2>/dev/null", "/data/adb/ksu/bin/ksud (KernelSU)"),
+        ("ls /data/adb/ksud 2>/dev/null", "/data/adb/ksud"),
+        ("which ksud 2>/dev/null", "which ksud (KernelSU)"),
+    ]),
+    ("Magisk modules", [
+        ("ls /data/adb/modules 2>/dev/null", "/data/adb/modules (módulos)"),
+    ]),
+]
+
+# Linhas de /proc/1/mountinfo que denunciam overlay/magic mount de um
+# gerenciador de root. Um overlay comum (sem caminho de módulo) não conta.
+MOUNT_ROOT_MARKERS = (
+    "magisk",
+    "/data/adb",
+    "kernelsu",
+    "ksu",
+    "apatch",
+)
 
 # Paths de busybox comuns em ROMs rooteadas.
 BUSYBOX_PATHS = [
@@ -108,6 +145,8 @@ STRONG_ROOT_MARKERS = (
     "kernelsu",
     "ksud",
     "/data/adb",
+    "/proc/1/mountinfo",
+    "debug_ramdisk",
     "daemonsu",
     "rootbeer",
 )
@@ -301,6 +340,10 @@ class AntiRootCheck:
     def check_su_binaries(self) -> dict:
         """Verifica a existência dos binários ``su`` em paths conhecidos.
 
+        Inclui variantes recentes (``/debug_ramdisk/su``) além dos 7
+        paths canônicos. Todas as sondas vão em uma única invocação de
+        shell.
+
         Returns:
             Dict com ``detected`` (bool), ``evidence`` (lista de paths
             encontrados) e ``details`` (str legível). Em falha de shell:
@@ -308,11 +351,12 @@ class AntiRootCheck:
         """
         found: List[str] = []
         errors: List[str] = []
+        paths = SU_PATHS + EXTRA_SU_PATHS
         # Uma única invocação cobre todos os paths, mantendo cada sonda
         # como comando independente para que uma falha pontual não
         # derrube as demais.
         command = "; ".join(
-            f"ls -l {path} 2>/dev/null" for path in SU_PATHS
+            f"ls -l {path} 2>/dev/null" for path in paths
         ) + "; true"
         res = self._shell(command, timeout=15)
         error = _probe_error(res)
@@ -324,7 +368,7 @@ class AntiRootCheck:
                 "error": error,
             }
         output = res["stdout"] or ""
-        for path in SU_PATHS:
+        for path in paths:
             if path in output:
                 found.append(path)
         if res["stderr"]:
@@ -471,24 +515,33 @@ class AntiRootCheck:
         """Detecta apps gerenciadores de root instalados.
 
         Compara a lista de packages do dispositivo com
-        ``ROOT_APP_PACKAGES``.
+        ``ROOT_APP_PACKAGES``. A consulta ``pm list packages -u`` inclui
+        gerenciadores desabilitados/ocultos, que a listagem padrão
+        omite.
 
         Returns:
             Dict com ``detected``, ``evidence`` (packages encontrados)
             e ``details``.
         """
         res = self._shell("pm list packages 2>/dev/null")
-        if not res["ok"]:
+        hidden = self._shell("pm list packages -u 2>/dev/null")
+        if not res["ok"] and not hidden["ok"]:
+            stderr = res["stderr"] or hidden["stderr"]
             return {
                 "detected": False,
                 "evidence": [],
                 "details": "Não foi possível listar packages",
-                "error": res["stderr"] or f"rc={res['rc']}",
+                "error": stderr or f"rc={res['rc']}",
             }
 
+        lines: List[str] = []
+        if res["ok"]:
+            lines.extend(res["stdout"].splitlines())
+        if hidden["ok"]:
+            lines.extend(hidden["stdout"].splitlines())
         installed = {
             line.replace("package:", "").strip()
-            for line in res["stdout"].splitlines()
+            for line in lines
             if line.strip()
         }
         found = [pkg for pkg in ROOT_APP_PACKAGES if pkg in installed]
@@ -505,40 +558,112 @@ class AntiRootCheck:
         logger.debug("check_dangerous_apps: detected=%s evidence=%s", detected, found)
         return result
 
+    @staticmethod
+    def _mount_anomaly_lines(output: str) -> List[str]:
+        """Extrai linhas de ``/proc/1/mountinfo`` com overlay/magic mount.
+
+        Um overlay legítimo (sem caminho de módulo de root) não é
+        evidência. A linha precisa combinar ``overlay``/``magic`` com um
+        marcador de gerenciador de root (Magisk, KernelSU, APatch,
+        ``/data/adb``).
+        """
+        found: List[str] = []
+        for raw in str(output or "").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            lower = line.lower()
+            has_overlay = "overlay" in lower
+            has_magic = "magic" in lower and "mount" in lower
+            has_root_marker = any(
+                marker in lower for marker in MOUNT_ROOT_MARKERS
+            )
+            if (has_magic or (has_overlay and has_root_marker)):
+                found.append(line)
+        return found
+
+    def _mount_anomalies(self) -> dict:
+        """Sonda ``/proc/1/mountinfo`` (resultado memorizado por instância)."""
+        cached = getattr(self, "_mount_anomalies_cache", None)
+        if isinstance(cached, dict):
+            return cached
+
+        res = self._shell("cat /proc/1/mountinfo 2>/dev/null", timeout=10)
+        error = _probe_error(res)
+        if error:
+            result = {
+                "detected": False,
+                "evidence": [],
+                "details": "Não foi possível ler /proc/1/mountinfo",
+                "error": error,
+            }
+        else:
+            lines = self._mount_anomaly_lines(res["stdout"] or "")
+            result = {
+                "detected": bool(lines),
+                "evidence": lines,
+                "details": (
+                    f"overlay/magic mount de root: {'; '.join(lines[:3])}"
+                    if lines
+                    else "Nenhum overlay/magic mount de root em /proc/1/mountinfo"
+                ),
+            }
+        self._mount_anomalies_cache = result
+        return result
+
+    def check_mount_anomalies(self) -> dict:
+        """Detecta overlay/magic mount de gerenciadores de root."""
+        result = dict(self._mount_anomalies())
+        logger.debug("check_mount_anomalies: detected=%s", result["detected"])
+        return result
+
     def check_rw_system(self) -> dict:
-        """Verifica se ``/system`` está montado como gravável (rw).
+        """Verifica ``/system`` rw e overlays/magic mounts de root.
+
+        O vetor de mount cobre tanto ``/system`` gravável quanto
+        indicadores de overlay/magic mount em ``/proc/1/mountinfo``.
 
         Returns:
-            Dict com ``detected`` (True se ``rw``), ``evidence`` e ``details``.
+            Dict com ``detected``, ``evidence`` e ``details``.
         """
         res = self._shell("mount 2>/dev/null | grep ' /system '")
         error = _probe_error(res)
-        if error:
+        anomalies = self._mount_anomalies()
+        anomaly_error = anomalies.get("error")
+        if error and anomaly_error:
             return {
                 "detected": False,
                 "evidence": [],
                 "details": "Não foi possível ler a tabela de montagem",
                 "error": error,
             }
-        if not res["stdout"]:
-            # Sem entrada de /system no mount (systemless/sem grep) — não é detecção.
-            return {
-                "detected": False,
-                "evidence": [],
-                "details": "/system não listado como rw no output de mount",
-            }
-        line = res["stdout"].splitlines()[0]
-        # Toybox pode imprimir "rw,..." ou o formato "(rw,...)".
-        is_rw = re.search(r"(?:^|[\s(])rw(?:[,)\s]|$)", line) is not None
-        evidence = [line] if is_rw else []
+
+        evidence: List[str] = []
+        is_rw = False
+        if not error and res["stdout"]:
+            line = res["stdout"].splitlines()[0]
+            # Toybox pode imprimir "rw,..." ou o formato "(rw,...)".
+            is_rw = re.search(r"(?:^|[\s(])rw(?:[,)\s]|$)", line) is not None
+            if is_rw:
+                evidence.append(line)
+
+        evidence.extend(anomalies.get("evidence") or [])
+        detected = bool(evidence)
+        if detected:
+            details = f"Montagem suspeita: {'; '.join(evidence[:3])}"
+        elif not error:
+            details = "/system montado ro e sem overlay/magic mount de root"
+        else:
+            details = anomalies.get("details") or (
+                "/system não listado como rw no output de mount"
+            )
         result = {
-            "detected": is_rw,
+            "detected": detected,
             "evidence": evidence,
-            "details": (
-                f"/system montado rw: {line}" if is_rw else "/system montado ro (leitura)"
-            ),
+            "details": details,
+            "mount_anomalies": anomalies,
         }
-        logger.debug("check_rw_system: detected=%s", is_rw)
+        logger.debug("check_rw_system: detected=%s", detected)
         return result
 
     def check_busybox(self) -> dict:
@@ -583,12 +708,12 @@ class AntiRootCheck:
         return result
 
     def check_alt_root_solutions(self) -> dict:
-        """Detecta soluções de root modernas (APatch e KernelSU).
+        """Detecta soluções de root modernas (APatch, KernelSU e módulos).
 
-        Procura diretórios e binários característicos de cada solução.
-        As probes são elevadas via ``su`` quando disponível, pois
-        ``/data/adb/ap`` e ``/data/adb/ksu`` são acessíveis apenas por
-        root.
+        Procura diretórios, binários e módulos característicos de cada
+        solução. As sondas são agrupadas por solução e elevadas via
+        ``su`` quando disponível, pois ``/data/adb`` é acessível apenas
+        por root.
 
         Returns:
             Dict com ``detected``, ``evidence`` e ``details``.
@@ -596,24 +721,51 @@ class AntiRootCheck:
         evidence: List[str] = []
         errors: List[str] = []
         succeeded = 0
-        for command, label in ALT_ROOT_SOLUTION_MARKERS:
-            res = self._shell_root(command, timeout=10)
+        for group_label, probes in ALT_ROOT_SOLUTION_GROUPS:
+            command = "; ".join(item[0] for item in probes) + "; true"
+            res = self._shell_root(command, timeout=15)
             error = _probe_error(res)
             if error:
-                errors.append(error)
+                errors.append(f"{group_label}: {error}")
                 continue
             succeeded += 1
-            if res["stdout"]:
-                evidence.append(label)
+            output = (res["stdout"] or "").strip()
+            if not output:
+                continue
+            if group_label == "Magisk modules":
+                lines = [line.strip() for line in output.splitlines() if line.strip()]
+                detail = (
+                    f"/data/adb/modules (módulos: {', '.join(lines[:5])})"
+                    if lines else "/data/adb/modules (módulos)"
+                )
+                if detail not in evidence:
+                    evidence.append(detail)
+                continue
+
+            # Um grupo com saída já prova a solução; o rótulo específico
+            # do diretório/binário presente mantém a evidência acionável.
+            lower_output = output.lower()
+            matched = []
+            for command, label in probes:
+                parts = command.split()
+                path = parts[1] if len(parts) > 1 else ""
+                token = path.rstrip("/").rsplit("/", 1)[-1].lower()
+                if len(token) >= 3 and token in lower_output and label not in matched:
+                    matched.append(label)
+            if not matched:
+                matched = [probes[0][1]] if probes else [group_label]
+            for label in matched:
+                if label not in evidence:
+                    evidence.append(label)
 
         detected = bool(evidence)
         result = {
             "detected": detected,
             "evidence": evidence,
             "details": (
-                f"APatch/KernelSU detectado: {'; '.join(evidence)}"
+                f"APatch/KernelSU/módulos detectado(s): {'; '.join(evidence)}"
                 if detected
-                else "Nenhuma evidência de APatch ou KernelSU"
+                else "Nenhuma evidência de APatch, KernelSU ou módulos em /data/adb"
             ),
         }
         if not detected and succeeded == 0:

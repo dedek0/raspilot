@@ -16,7 +16,9 @@
  *
  * Implementado via rastreio compartilhado de fds, streams FILE e DIR em
  * open/openat/open64/fopen/fdopen/opendir/dup/fcntl e filtro do conteúdo
- * em read/pread/readv/preadv/fgets/readdir. Módulo de leitura (não
+ * em read/pread/readv/preadv/fgets/readdir. read/pread usam um gate
+ * CModule (arm64/x64) que chama o JS só para fds rastreados; sem CModule
+ * ou em ABI 32-bit há um fast-path JS equivalente. Módulo de leitura (não
  * bloqueia paths comuns); o bloqueio de paths de frameworks fica no
  * anti_hooking_bypass.js. É observatório no host: reporta cada
  * neutralização via type 'raspilot-hooking-bypass' (vira evidência de
@@ -29,6 +31,13 @@
  */
 
 'use strict';
+
+// Package do alvo, quando fornecido. Caminhos do próprio app podem conter
+// palavras do catálogo (ex.: um package chamado "...frida..."); elas não
+// são artefatos de instrumentação e não devem ser filtradas.
+var RASPILOT_TARGET_PACKAGE = (typeof __RASPILOT_PACKAGE_QUOTED__ !== 'undefined')
+    ? __RASPILOT_PACKAGE_QUOTED__
+    : '';
 
 // Tabelas compartilhadas entre a camada libc e a camada syscall. Manter
 // uma única tabela evita que um fd aberto por syscall(openat) fique
@@ -108,6 +117,11 @@ function matchesHookFramework(str) {
     try {
         if (str === null || str === undefined) { return false; }
         var lower = ('' + str).toLowerCase();
+        if (RASPILOT_TARGET_PACKAGE) {
+            lower = lower.split(
+                String(RASPILOT_TARGET_PACKAGE).toLowerCase()
+            ).join('');
+        }
         for (var i = 0; i < HOOK_KEYWORDS.length; i++) {
             if (containsToken(lower, HOOK_KEYWORDS[i])) { return true; }
         }
@@ -389,12 +403,31 @@ function lookupFd(fd) {
     return fdKind[fd] || null;
 }
 
+// Gate nativo opcional (CModule). O read(2)/pread(2) do processo é o
+// caminho mais quente; um callback JS por chamada (mesmo com fast-path)
+// custa caro em apps que fazem I/O intenso. O gate compilado consulta
+// uma tabela nativa de fds e só chama o JS quando o fd é de /proc.
+var nativeReadGate = null;
+var nativeGateModules = [];
+
+function nativeTrack(fd, on) {
+    if (nativeReadGate === null) { return; }
+    try {
+        nativeReadGate.setTracked(fd, on ? 1 : 0);
+    } catch (e) { /* best-effort */ }
+}
+
 function trackFd(fd, kind) {
-    if (fd >= 0 && kind !== null && kind !== undefined) { fdKind[fd] = kind; }
+    if (fd >= 0 && kind !== null && kind !== undefined) {
+        fdKind[fd] = kind;
+        nativeTrack(fd, true);
+    }
 }
 
 function untrackFd(fd) {
-    if (fdKind[fd] !== undefined) { delete fdKind[fd]; }
+    if (fdKind[fd] === undefined) { return; }
+    delete fdKind[fd];
+    nativeTrack(fd, false);
 }
 
 function hookProcOpenFamily() {
@@ -575,50 +608,188 @@ function hookFdAliases() {
     } catch (e) { /* best-effort */ }
 }
 
-// read() é o caminho mais quente do processo inteiro. O callback mantém
-// apenas duas leituras de tabela no enter e retorna imediatamente quando
-// o fd não é de /proc; nenhum parse de string acontece nesse caso. A
-// alternativa (CModule/trampoline nativo) exigiria compilar por ABI e
-// manter um callback JS de qualquer forma para os fds rastreados, então
-// a versão mínima em JS é mantida e documentada aqui.
-function hookProcReads() {
+// Código C do gate. Usa a instrução de syscall diretamente (não a libc
+// syscall()) para não passar pelo gancho de syscall do próprio filtro e
+// preserva errno no retorno de erro.
+function nativeGateSource() {
+    return [
+        '#define MAX_FD 65536',
+        'static unsigned char tracked[MAX_FD];',
+        'extern int *__errno(void);',
+        'extern void raspilot_filter_read(int fd, void *buf, long n);',
+        'extern void raspilot_filter_pread(int fd, void *buf, long n, long off);',
+        '',
+        '#if defined(__aarch64__)',
+        'static long raspilot_sys_read(int fd, void *buf, unsigned long count) {',
+        '    register long x8 __asm__("x8") = 63;',
+        '    register long x0 __asm__("x0") = (long) fd;',
+        '    register long x1 __asm__("x1") = (long) buf;',
+        '    register long x2 __asm__("x2") = (long) count;',
+        '    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");',
+        '    return x0;',
+        '}',
+        'static long raspilot_sys_pread(int fd, void *buf, unsigned long count, long offset) {',
+        '    register long x8 __asm__("x8") = 67;',
+        '    register long x0 __asm__("x0") = (long) fd;',
+        '    register long x1 __asm__("x1") = (long) buf;',
+        '    register long x2 __asm__("x2") = (long) count;',
+        '    register long x3 __asm__("x3") = offset;',
+        '    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");',
+        '    return x0;',
+        '}',
+        '#elif defined(__x86_64__)',
+        'static long raspilot_sys_read(int fd, void *buf, unsigned long count) {',
+        '    long ret;',
+        '    __asm__ volatile("syscall" : "=a"(ret) : "a"(0L), "D"(fd), "S"(buf), "d"(count) : "rcx", "r11", "memory");',
+        '    return ret;',
+        '}',
+        'static long raspilot_sys_pread(int fd, void *buf, unsigned long count, long offset) {',
+        '    long ret;',
+        '    register long r10 __asm__("r10") = offset;',
+        '    __asm__ volatile("syscall" : "=a"(ret) : "a"(17L), "D"(fd), "S"(buf), "d"(count), "r"(r10) : "rcx", "r11", "memory");',
+        '    return ret;',
+        '}',
+        '#else',
+        '#error unsupported architecture',
+        '#endif',
+        '',
+        'static long raspilot_finish(long ret) {',
+        '    if (ret < 0 && ret >= -4095) {',
+        '        *__errno() = (int) (-ret);',
+        '        return -1;',
+        '    }',
+        '    return ret;',
+        '}',
+        'void raspilot_set_tracked(int fd, int on) {',
+        '    if (fd >= 0 && fd < MAX_FD) { tracked[fd] = on ? 1 : 0; }',
+        '}',
+        'long raspilot_read_gate(int fd, void *buf, unsigned long count) {',
+        '    if (fd >= 0 && fd < MAX_FD && tracked[fd]) {',
+        '        long n = raspilot_finish(raspilot_sys_read(fd, buf, count));',
+        '        if (n > 0) { raspilot_filter_read(fd, buf, n); }',
+        '        return n;',
+        '    }',
+        '    return raspilot_finish(raspilot_sys_read(fd, buf, count));',
+        '}',
+        'long raspilot_pread_gate(int fd, void *buf, unsigned long count, long offset) {',
+        '    if (fd >= 0 && fd < MAX_FD && tracked[fd]) {',
+        '        long n = raspilot_finish(raspilot_sys_pread(fd, buf, count, offset));',
+        '        if (n > 0) { raspilot_filter_pread(fd, buf, n, offset); }',
+        '        return n;',
+        '    }',
+        '    return raspilot_finish(raspilot_sys_pread(fd, buf, count, offset));',
+        '}'
+    ].join('\n');
+}
+
+// Instala o gate nativo somente em 64-bit (arm64/x64), onde o layout de
+// long/off_t é estável. Em qualquer falha de compilação/replace o
+// chamador cai no fast-path JS, que continua cobrindo todos os fds.
+function installNativeReadGate() {
+    if (nativeReadGate !== null) { return nativeReadGate; }
+    if (typeof CModule === 'undefined') { return null; }
+    if (Process.arch !== 'arm64' && Process.arch !== 'x64') { return null; }
     try {
         var readAddr = raspilotFindExport('libc.so', 'read');
-        if (readAddr !== null) {
-            Interceptor.attach(readAddr, {
-                onEnter: function (args) {
-                    this._fd = args[0].toInt32();
-                    this._kind = fdKind[this._fd] || null;
-                    if (this._kind === null) { return; }
-                    this._buf = args[1];
-                },
-                onLeave: function (retval) {
-                    if (this._kind === null) { return; }
-                    filterBuffer(this._kind, this._buf, retval.toInt32(), 'read()');
-                }
-            });
+        var preadAddr = raspilotFindExport('libc.so', 'pread64');
+        if (preadAddr === null) {
+            preadAddr = raspilotFindExport('libc.so', 'pread');
         }
-    } catch (e) { /* best-effort */ }
+        var errnoAddr = raspilotFindExport('libc.so', '__errno');
+        if (readAddr === null || errnoAddr === null) { return null; }
+
+        var filterRead = new NativeCallback(function (fd, buf, n) {
+            var kind = fdKind[fd];
+            if (kind) { filterBuffer(kind, buf, n, 'read()'); }
+        }, 'void', ['int', 'pointer', 'long']);
+        var filterPread = new NativeCallback(function (fd, buf, n, offset) {
+            var kind = fdKind[fd];
+            if (kind) { filterBuffer(kind, buf, n, 'pread()'); }
+        }, 'void', ['int', 'pointer', 'long', 'long']);
+
+        var cm = new CModule(nativeGateSource(), {
+            '__errno': errnoAddr,
+            'raspilot_filter_read': filterRead,
+            'raspilot_filter_pread': filterPread
+        });
+        var setTracked = new NativeFunction(
+            cm.raspilot_set_tracked, 'void', ['int', 'int']
+        );
+        nativeGateModules.push(cm);
+        nativeGateModules.push(filterRead, filterPread);
+
+        // Semeia a tabela nativa com fds já rastreados antes do gate.
+        for (var key in fdKind) {
+            if (Object.prototype.hasOwnProperty.call(fdKind, key)) {
+                setTracked(parseInt(key, 10), 1);
+            }
+        }
+
+        Interceptor.replace(readAddr, cm.raspilot_read_gate);
+        nativeReadGate = { setTracked: setTracked, read: true, pread: false };
+        if (preadAddr !== null &&
+                preadAddr.toString() !== readAddr.toString()) {
+            try {
+                Interceptor.replace(preadAddr, cm.raspilot_pread_gate);
+                nativeReadGate.pread = true;
+            } catch (e) { /* fallback JS cobre pread */ }
+        }
+        return nativeReadGate;
+    } catch (e) {
+        nativeReadGate = null;
+        return null;
+    }
+}
+
+// read() é o caminho mais quente do processo inteiro. Com o gate nativo,
+// o JS só é chamado para fds de /proc; sem ele (runtime sem CModule ou
+// ABI 32-bit), o fast-path JS mantém apenas duas leituras de tabela no
+// enter e retorna imediatamente quando o fd não é de /proc — nenhum parse
+// de string, nenhum try/catch e nenhuma alocação nesse caso.
+function hookProcReads() {
+    var gate = installNativeReadGate();
+
+    if (gate === null || !gate.read) {
+        try {
+            var readAddr = raspilotFindExport('libc.so', 'read');
+            if (readAddr !== null) {
+                Interceptor.attach(readAddr, {
+                    onEnter: function (args) {
+                        this._fd = args[0].toInt32();
+                        this._kind = fdKind[this._fd] || null;
+                        if (this._kind === null) { return; }
+                        this._buf = args[1];
+                    },
+                    onLeave: function (retval) {
+                        if (this._kind === null) { return; }
+                        filterBuffer(this._kind, this._buf, retval.toInt32(), 'read()');
+                    }
+                });
+            }
+        } catch (e) { /* best-effort */ }
+    }
 
     // pread/pread64: mesma semântica de read, mas com offset explícito.
-    ['pread', 'pread64'].forEach(function (name) {
-        try {
-            var addr = raspilotFindExport('libc.so', name);
-            if (addr === null) { return; }
-            Interceptor.attach(addr, {
-                onEnter: function (args) {
-                    var fd = args[0].toInt32();
-                    this._kind = fdKind[fd] || null;
-                    if (this._kind === null) { return; }
-                    this._buf = args[1];
-                },
-                onLeave: function (retval) {
-                    if (this._kind === null) { return; }
-                    filterBuffer(this._kind, this._buf, retval.toInt32(), name + '()');
-                }
-            });
-        } catch (e) { /* best-effort */ }
-    });
+    if (gate === null || !gate.pread) {
+        ['pread', 'pread64'].forEach(function (name) {
+            try {
+                var addr = raspilotFindExport('libc.so', name);
+                if (addr === null) { return; }
+                Interceptor.attach(addr, {
+                    onEnter: function (args) {
+                        var fd = args[0].toInt32();
+                        this._kind = fdKind[fd] || null;
+                        if (this._kind === null) { return; }
+                        this._buf = args[1];
+                    },
+                    onLeave: function (retval) {
+                        if (this._kind === null) { return; }
+                        filterBuffer(this._kind, this._buf, retval.toInt32(), name + '()');
+                    }
+                });
+            } catch (e) { /* best-effort */ }
+        });
+    }
 
     // readv/preadv: filtra cada iovec separadamente, preservando o
     // comprimento de cada buffer. Fragmentos que cruzam um registro podem

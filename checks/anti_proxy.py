@@ -43,6 +43,7 @@ from logcat_analyzer import (
     format_evidence,
     get_logcat_mark,
     has_high_confidence,
+    high_categories_for,
 )
 from script_loader import load_script_file, safe_detach, safe_unload
 
@@ -124,6 +125,7 @@ PROXY_THREAT_PATTERNS = (
 MODULE_COVERAGE = {
     "covered": [
         "System.getProperty (proxy.* / useSystemProxies)",
+        "System.getenv (http_proxy/https_proxy/ALL_PROXY)",
         "ProxySelector.select/getDefault",
         "android.net.Proxy.getDefaultHost/Port",
         "LinkProperties.getHttpProxy/getHttpProxyPort",
@@ -131,11 +133,12 @@ MODULE_COVERAGE = {
         "Settings.Global/Secure (http_proxy)",
         "NetworkInterface.getNetworkInterfaces (tun/ppp/tap)",
         "VpnService.prepare",
+        "getifaddrs nativo (tun/ppp/tap/wg)",
+        "/proc/net/route (default via tun/ppp/tap/wg)",
     ],
     "not_covered": [
-        "leitura nativa de /proc/net/route",
-        "getifaddrs/if_nameindex nativos",
-        "verificações em código nativo do app",
+        "dumps de rota via netlink fora de getifaddrs",
+        "checagens em código nativo do app fora das APIs libc observadas",
     ],
 }
 
@@ -439,6 +442,7 @@ class AntiProxyCheck:
             "query_only": indicated and not reaction,
             "death_cause": logcat.get("death"),
             "death_classification": death,
+            "death_vector": self._death_vector(logcat, death),
             "logcat": logcat,
             "logcat_evidence": format_evidence(logcat),
             "details": (
@@ -545,6 +549,7 @@ class AntiProxyCheck:
             })[:10],
             "death_cause": logcat.get("death"),
             "death_classification": death,
+            "death_vector": self._death_vector(logcat, death),
             "logcat": logcat,
             "evidence_strength": "masked" if masked else (
                 "observed" if exposed else "none"
@@ -579,6 +584,7 @@ class AntiProxyCheck:
             "observation_status": "error",
             "reaction_observed": False,
             "query_only": False,
+            "death_vector": None,
             "method": method,
         }
 
@@ -830,6 +836,7 @@ class AntiProxyCheck:
             "query_only": indicated and not reaction,
             "death_cause": logcat.get("death"),
             "death_classification": death,
+            "death_vector": self._death_vector(logcat, death),
             "baseline": baseline,
             "logcat": logcat,
             "logcat_evidence": format_evidence(logcat),
@@ -915,6 +922,7 @@ class AntiProxyCheck:
             "detection_signals": strong,
             "death_cause": phase.get("death_cause"),
             "death_classification": phase.get("death_classification"),
+            "death_vector": phase.get("death_vector"),
             "logcat": phase.get("logcat"),
             "evidence_strength": "masked" if masked else (
                 "observed" if exposed else "none"
@@ -968,6 +976,34 @@ class AntiProxyCheck:
                 if line not in lines:
                     lines.append(line)
         return lines[:10]
+
+    def _death_vector(
+        self, logcat: dict, death: Optional[str]
+    ) -> Optional[str]:
+        """Classifica a morte reativa por vetor: ``proxy``, ``vpn`` ou ambos.
+
+        Só uma morte atribuível à reação de proxy/VPN tem vetor. Um crash
+        genérico (``unclassified_death``) ou uma queda da instrumentação
+        continua sem vetor, para não creditar a morte à proteção errada.
+        """
+        if death not in ("rasp_kill", "rasp_reaction"):
+            return None
+        categories = high_categories_for(
+            logcat or {}, allowed_categories=("proxy", "vpn")
+        )
+        found = [name for name in ("proxy", "vpn") if name in categories]
+        if not found:
+            # Logs antigos/dublês podem preencher só as linhas de ameaça.
+            text = " ".join(
+                self._threat_lines(logcat or {})
+            ).lower()
+            if "vpn" in text:
+                found.append("vpn")
+            if "proxy" in text:
+                found.append("proxy")
+        if not found:
+            return None
+        return "+".join(found)
 
     def _classify_death(
         self, logcat: dict, baseline: Optional[dict], app_alive: Optional[bool]
@@ -1200,6 +1236,7 @@ class AntiProxyCheck:
             "vpn_detected": vpn_detected,
             "reaction_observed": reaction_observed,
             "query_only": bool(app_detection.get("query_only")),
+            "death_vector": app_detection.get("death_vector"),
             "bypass_successful": bypass_successful,
             "bypass_method": bypass_method if bypass_details else None,
             "bypass_skipped_reason": bypass_skipped_reason,

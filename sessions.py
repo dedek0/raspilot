@@ -71,6 +71,11 @@ SECRET_CONFIG_KEYS = ("tamper_key_pass", "tamper_store_pass")
 # o heartbeat é a única evidência: passado esse teto, também é órfão.
 RUNNING_STALE_SECONDS = 900.0
 ACTION_TTL_SECONDS = 900.0
+# Sessões ``pending`` recém-criadas por outro processo não podem ser
+# removidas pela retenção antes deste intervalo. Caso contrário, um
+# ``prune()`` disparado por um runner poderia apagar uma sessão que
+# acabou de ser criada por um cliente MCP.
+PENDING_GRACE_SECONDS = 300.0
 
 # Status possíveis de uma sessão. ``interrupted`` é atribuído quando o
 # processo dono do ``running`` morreu (queda/restart) e ninguém fechou a
@@ -113,6 +118,17 @@ STAGE_ORDER = {
     "detect": 2,
     "bypass": 3,
     "full": 4,
+}
+
+# Tradução do status do relatório para o ``outcome`` estável do status
+# MCP/CLI. Sem isso, um check reportado como SKIP apareceria como "ok"
+# apenas porque não tinha ``skipped``/``error`` no resultado bruto.
+_OUTCOME_BY_STATUS = {
+    "OK": "ok",
+    "FALHOU": "failed",
+    "SKIP": "skipped",
+    "N/A": "not_applicable",
+    "ERROR": "error",
 }
 
 
@@ -346,11 +362,31 @@ class SessionStore:
         return self.root / value
 
     def path(self, state: SessionState, *parts: str) -> Path:
-        return self.session_dir(state.session_id).joinpath(*parts)
+        """Caminho dentro da sessão, ancorado em ``state.directory``.
+
+        ``session_id`` não é usado para montar o caminho: se um diretório
+        de sessão for copiado/renomeado (ou o ``session.json`` apontar
+        para outro ID), gravar pelo ID original escreveria na sessão
+        errada. ``load()`` recusa a divergência de ID; este método ainda
+        usa o diretório carregado como fonte da verdade.
+        """
+        directory = Path(state.directory) if state.directory else self.session_dir(
+            state.session_id
+        )
+        return directory.joinpath(*parts)
 
     # -- sidecars pequenos ---------------------------------------------
     def _sidecar_path(self, session_id: str, name: str) -> Path:
         return self.session_dir(session_id) / name
+
+    def _sidecar_in(self, directory: Path | str, name: str) -> Path:
+        """Sidecar dentro do diretório efetivamente carregado."""
+        return Path(directory) / name
+
+    def _state_sidecar(self, state: SessionState, name: str) -> Path:
+        return self._sidecar_in(
+            state.directory or self.session_dir(state.session_id), name
+        )
 
     def _write_meta(self, state: SessionState) -> None:
         pending = state.pending_action or {}
@@ -377,7 +413,7 @@ class SessionStore:
             ),
         }
         _atomic_write(
-            self._sidecar_path(state.session_id, META_FILE),
+            self._state_sidecar(state, META_FILE),
             json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
             mode=0o600,
         )
@@ -391,13 +427,13 @@ class SessionStore:
             "progress": dict(state.progress or {}),
         }
         _atomic_write(
-            self._sidecar_path(state.session_id, PROGRESS_FILE),
+            self._state_sidecar(state, PROGRESS_FILE),
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
             mode=0o600,
         )
 
-    def _write_secrets(self, session_id: str, payload: dict) -> None:
-        path = self._sidecar_path(session_id, SECRETS_FILE)
+    def _write_secrets(self, state: SessionState, payload: dict) -> None:
+        path = self._state_sidecar(state, SECRETS_FILE)
         existing: dict = {}
         if path.is_file():
             with contextlib.suppress(OSError, ValueError):
@@ -421,9 +457,9 @@ class SessionStore:
             return {}
         return data if isinstance(data, dict) else {}
 
-    def _write_cancel(self, session_id: str, value: bool) -> None:
+    def _write_cancel(self, state: SessionState, value: bool) -> None:
         _atomic_write(
-            self._sidecar_path(session_id, CANCEL_FILE),
+            self._state_sidecar(state, CANCEL_FILE),
             json.dumps(
                 {"cancel_requested": bool(value), "updated_at": _now()},
                 ensure_ascii=False,
@@ -433,8 +469,8 @@ class SessionStore:
             mode=0o600,
         )
 
-    def _read_cancel(self, session_id: str) -> Optional[bool]:
-        path = self._sidecar_path(session_id, CANCEL_FILE)
+    def _read_cancel_at(self, directory: Path | str) -> Optional[bool]:
+        path = self._sidecar_in(directory, CANCEL_FILE)
         if not path.is_file():
             return None
         try:
@@ -443,17 +479,33 @@ class SessionStore:
             return None
         return bool((data or {}).get("cancel_requested"))
 
+    def _read_cancel(self, session_id: str) -> Optional[bool]:
+        return self._read_cancel_at(self.session_dir(session_id))
+
     def _write_pending(
-        self, session_id: str, pending: Optional[dict]
+        self, state: SessionState, pending: Optional[dict]
     ) -> None:
         _atomic_write(
-            self._sidecar_path(session_id, PENDING_FILE),
+            self._state_sidecar(state, PENDING_FILE),
             json.dumps(pending, ensure_ascii=False, indent=2) + "\n",
             mode=0o600,
         )
 
+    def _read_pending_at(self, directory: Path | str) -> Optional[dict]:
+        path = self._sidecar_in(directory, PENDING_FILE)
+        if not path.is_file():
+            return None
+        try:
+            data = _read_json(path)
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
     def _read_pending(self, session_id: str) -> Optional[dict]:
-        path = self._sidecar_path(session_id, PENDING_FILE)
+        return self._read_pending_at(self.session_dir(session_id))
+
+    def _read_progress_at(self, directory: Path | str) -> Optional[dict]:
+        path = self._sidecar_in(directory, PROGRESS_FILE)
         if not path.is_file():
             return None
         try:
@@ -464,14 +516,7 @@ class SessionStore:
 
     def read_progress(self, session_id: str) -> Optional[dict]:
         """Lê o sidecar ``progress.json`` (ou ``None`` se ausente/inválido)."""
-        path = self._sidecar_path(session_id, PROGRESS_FILE)
-        if not path.is_file():
-            return None
-        try:
-            data = _read_json(path)
-        except (OSError, ValueError):
-            return None
-        return data if isinstance(data, dict) else None
+        return self._read_progress_at(self.session_dir(session_id))
 
     @contextlib.contextmanager
     def _session_lock(self, session_id: str) -> Iterator[None]:
@@ -564,16 +609,25 @@ class SessionStore:
                 f"sessão {session_id} usa schema {version}; "
                 f"esta versão suporta até {SESSION_SCHEMA}"
             )
+        stored_id = str(data.get("session_id") or "")
+        if stored_id and stored_id != session_id:
+            # Copiar/renomear um diretório não pode fazer a sessão nova
+            # escrever na original. O ID é parte do caminho e do contrato
+            # de recursos; divergência é estado inválido, não sinônimo.
+            raise SessionError(
+                f"session.json em {session_id} declara o ID {stored_id!r}; "
+                "o diretório e o ID da sessão precisam coincidir"
+            )
         state = SessionState.from_dict(data, directory=str(directory.resolve()))
         # Sidecars de controle têm precedência: um save do runner não pode
         # apagar um cancelamento ou uma ação pendente gravada por outro
         # processo. Sessões antigas (sem sidecar) continuam válidas.
-        stored_cancel = self._read_cancel(session_id)
+        stored_cancel = self._read_cancel_at(directory)
         if stored_cancel is not None:
             state.cancel_requested = stored_cancel
-        pending_path = self._sidecar_path(session_id, PENDING_FILE)
+        pending_path = self._sidecar_in(directory, PENDING_FILE)
         if pending_path.is_file():
-            state.pending_action = self._read_pending(session_id)
+            state.pending_action = self._read_pending_at(directory)
         if reconcile:
             self.reconcile(state)
         return state
@@ -618,6 +672,11 @@ class SessionStore:
             "error": f"execução interrompida: {reason}",
             "code": "interrupted",
             "timestamp": _now(),
+            **(
+                {"run_id": progress.get("run_id")}
+                if progress.get("run_id")
+                else {}
+            ),
         })
         self.save(state)
         logger.warning(
@@ -645,18 +704,23 @@ class SessionStore:
             if meta_path.is_file():
                 try:
                     data = _read_json(meta_path)
+                    meta_id = str(data.get("session_id") or "")
+                    if meta_id and meta_id != child.name:
+                        raise ValueError(
+                            f"meta.json declara {meta_id!r} em {child.name!r}"
+                        )
                     state = SessionState.from_dict(
                         data, directory=str(child.resolve())
                     )
-                    progress = self.read_progress(child.name)
+                    progress = self._read_progress_at(child)
                     if progress and isinstance(progress.get("progress"), dict):
                         state.progress = progress["progress"]
-                    stored_cancel = self._read_cancel(child.name)
+                    stored_cancel = self._read_cancel_at(child)
                     if stored_cancel is not None:
                         state.cancel_requested = stored_cancel
                     pending_path = child / PENDING_FILE
                     if pending_path.is_file():
-                        state.pending_action = self._read_pending(child.name)
+                        state.pending_action = self._read_pending_at(child)
                     if state.status == "running":
                         # Reconciliar pode regravar o estado; nesse caso é
                         # preciso a cópia completa, não só o meta.json.
@@ -718,7 +782,7 @@ class SessionStore:
             mode=0o600,
         )
         if secrets_payload:
-            self._write_secrets(state.session_id, secrets_payload)
+            self._write_secrets(state, secrets_payload)
         self._write_meta(state)
         self._write_progress(state)
 
@@ -768,7 +832,7 @@ class SessionStore:
         }
         with self._session_lock(state.session_id):
             state.pending_action = pending
-            self._write_pending(state.session_id, pending)
+            self._write_pending(state, pending)
             self.save(state)
         # O plaintext só existe na resposta ao solicitante, nunca no disco.
         response = {
@@ -785,7 +849,7 @@ class SessionStore:
         if state.pending_action is not None:
             with self._session_lock(state.session_id):
                 state.pending_action = None
-                self._write_pending(state.session_id, None)
+                self._write_pending(state, None)
                 self.save(state)
 
     def confirm_action(
@@ -853,7 +917,7 @@ class SessionStore:
             expires = _parse_iso(pending.get("expires_at"))
             if expires is not None and datetime.now(timezone.utc) > expires:
                 fresh.pending_action = None
-                self._write_pending(state.session_id, None)
+                self._write_pending(state, None)
                 self.save(fresh)
                 state.pending_action = None
                 raise SessionConfirmationError(
@@ -862,7 +926,7 @@ class SessionStore:
                 )
             confirmed = dict(pending.get("payload") or {})
             fresh.pending_action = None
-            self._write_pending(state.session_id, None)
+            self._write_pending(state, None)
             self.save(fresh)
             state.pending_action = None
             return confirmed
@@ -879,7 +943,7 @@ class SessionStore:
         state.progress = dict(state.progress or {})
         state.progress["cancel_requested_at"] = _now()
         state.progress["updated_at"] = _now()
-        self._write_cancel(state.session_id, True)
+        self._write_cancel(state, True)
         return True
 
     # -- leitura agregada (CLI/MCP) -------------------------------------
@@ -909,6 +973,16 @@ class SessionStore:
                 name,
                 {"outcome": "skipped", "skip_reason": reason, "error": None},
             )
+        progress = dict(state.progress or {})
+        raw_errors = list(state.errors or [])
+        # Erros são escopados por execução: um erro antigo não pode
+        # definir o ``error_code`` de uma execução posterior bem-sucedida.
+        # Sessões legadas (sem ``run_id``) continuam expondo o histórico.
+        run_id = progress.get("run_id")
+        if run_id:
+            raw_errors = [
+                item for item in raw_errors if item.get("run_id") == run_id
+            ]
         errors = [
             {
                 "check": item.get("check"),
@@ -916,12 +990,14 @@ class SessionStore:
                 "code": item.get("code") or "check_error",
                 "timestamp": item.get("timestamp"),
             }
-            for item in (state.errors or [])
+            for item in raw_errors
         ]
         if state.status == "cancelled":
             error_code = "cancelled"
         elif state.status == "interrupted":
             error_code = "interrupted"
+        elif state.status == "succeeded":
+            error_code = None
         elif errors:
             error_code = errors[-1]["code"]
         elif state.status == "failed":
@@ -964,7 +1040,11 @@ class SessionStore:
                 payload["summary"] = summary
                 for name, item in summary.items():
                     if name in checks and isinstance(item, dict):
-                        checks[name]["status"] = item.get("status")
+                        status = item.get("status")
+                        checks[name]["status"] = status
+                        mapped = _OUTCOME_BY_STATUS.get(str(status or ""))
+                        if mapped:
+                            checks[name]["outcome"] = mapped
         return payload
 
     def pending_action_payload(
@@ -993,6 +1073,13 @@ class SessionStore:
         for state in states[limit:]:
             if state.status == "running":
                 continue
+            if state.status == "pending":
+                # Outro processo pode ter criado a sessão agora e ainda
+                # não ter gravado ``running``. A retenção não pode
+                # apagá-la no intervalo entre a criação e o start.
+                age = _age_seconds(state.updated_at)
+                if age is None or age < PENDING_GRACE_SECONDS:
+                    continue
             shutil.rmtree(state.directory, ignore_errors=True)
             removed.append(state.session_id)
         if removed:

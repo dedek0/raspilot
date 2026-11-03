@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import zipfile
 
-from checks.anti_proxy import AntiProxyCheck
+from checks.anti_proxy import MODULE_COVERAGE, PROXY_SCRIPT, AntiProxyCheck
 from reporter import Reporter
 
 
@@ -528,3 +529,98 @@ class TestDeathClassification:
             logcat, {"available": True, "alive_at_end": True}, False
         )
         assert res == "unclassified_death"
+        assert check._death_vector(logcat, res) is None
+
+
+class TestNativeAndEnvCoverage:
+    """Detecção nativa e por variáveis de ambiente, além das APIs Java."""
+
+    def test_script_covers_getenv_getifaddrs_and_route(self):
+        assert os.path.isfile(PROXY_SCRIPT)
+        with open(PROXY_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        for marker in (
+            "System.getenv",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "getifaddrs",
+            "/proc/net/route",
+            "isVpnInterface",
+            "tun",
+            "ppp",
+        ):
+            assert marker in source, f"cobertura nativa ausente: {marker}"
+
+    def test_module_coverage_lists_native_detection(self):
+        covered = " ".join(MODULE_COVERAGE["covered"]).lower()
+        gaps = " ".join(MODULE_COVERAGE["not_covered"]).lower()
+        assert "getifaddrs" in covered
+        assert "/proc/net/route" in covered
+        assert "getenv" in covered
+        # A leitura da rota deixou de ser lacuna; netlink continua sendo.
+        assert "leitura nativa de /proc/net/route" not in gaps
+        assert "getifaddrs/if_nameindex" not in gaps
+        assert "netlink" in gaps
+
+    def test_native_query_only_is_indication_not_protection(self):
+        """getifaddrs/rota observados sem reação não confirmam proteção."""
+        detection = {
+            "detected": False,
+            "indicated": True,
+            "query_only": True,
+            "detection_methods_found": ["getifaddrs: tun0"],
+            "strong_signals": ["getifaddrs: tun0"],
+            "weak_signals": [],
+            "channels": {"vpn": ["getifaddrs: tun0"]},
+            "app_alive_at_end": True,
+            "observed": True,
+            "observation_status": "ok",
+        }
+        check = AntiProxyCheck(object(), mode="detect")
+        result = check.run_all(
+            "com.example.app",
+            precomputed_detection=detection,
+            static_profile=_clean_profile(),
+        )
+        assert result["protection_detected"] is False
+        assert result["query_only"] is True
+        assert result["status_hint"] == "SKIP"
+
+    def test_death_vector_is_specific(self):
+        check = AntiProxyCheck(object())
+        proxy_log = {
+            "available": True,
+            "high_categories": {"proxy": 1},
+            "categories": {"proxy": 1},
+            "target_lines": [],
+            "vendor_signals": [],
+            "death": {"detected": True, "kind": "crash"},
+        }
+        assert check._classify_death(
+            proxy_log, {"available": True, "alive_at_end": True}, False
+        ) == "rasp_reaction"
+        assert check._death_vector(proxy_log, "rasp_reaction") == "proxy"
+
+        vpn_log = {
+            "available": True,
+            "high_categories": {"vpn": 1},
+            "categories": {"vpn": 1},
+            "target_lines": [],
+            "vendor_signals": [],
+            "death": {"detected": True, "kind": "crash"},
+        }
+        assert check._death_vector(vpn_log, "rasp_reaction") == "vpn"
+
+        generic = {
+            "available": True,
+            "high_categories": {},
+            "categories": {},
+            "target_lines": [],
+            "vendor_signals": [],
+            "death": {"detected": True, "kind": "crash"},
+        }
+        assert check._classify_death(
+            generic, {"available": True, "alive_at_end": True}, False
+        ) == "unclassified_death"
+        assert check._death_vector(generic, "unclassified_death") is None

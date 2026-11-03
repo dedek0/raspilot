@@ -1,8 +1,8 @@
-# RASPilot MCP — configuração universal
+# RASPilot MCP — configuração
 
 O servidor usa **stdio** por padrão, o transporte comum a Claude Code,
 OpenCode, Codex e outros harnesses MCP. Substitua `/ABSOLUTE/PATH` pelo
-caminho do repositório e `SERIAL_DO_APARELHO` pelo serial do `adb`.
+caminho do repositório.
 
 Comando genérico:
 
@@ -23,17 +23,43 @@ Variáveis:
 
 ## Claude Code
 
-Copie `claude-code.json` para `.mcp.json` na raiz do projeto (ou use
-`claude mcp add`). O comando equivalente:
-
 ```bash
 claude mcp add raspilot -- /ABSOLUTE/PATH/.venv/bin/python /ABSOLUTE/PATH/mcp_server.py
 ```
 
+Ou copie `claude-code.json` para `.mcp.json` na raiz do projeto.
+
 ## OpenCode
 
-Mescle o bloco `mcp` de `opencode.json` no `opencode.json` do projeto ou
-em `~/.config/opencode/opencode.json`.
+Use o CLI (recomendado):
+
+```bash
+opencode mcp add raspilot --env RASPILOT_DEVICE=SERIAL \
+  -- /ABSOLUTE/PATH/.venv/bin/python /ABSOLUTE/PATH/mcp_server.py
+```
+
+Ou configure manualmente em `opencode.json`/`~/.config/opencode/opencode.json`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "raspilot": {
+        "type": "local",
+        "command": [
+          "/ABSOLUTE/PATH/.venv/bin/python",
+          "/ABSOLUTE/PATH/mcp_server.py"
+        ],
+        "cwd": "/ABSOLUTE/PATH",
+        "environment": {
+          "RASPILOT_DEVICE": "SERIAL"
+        }
+      }
+    }
+  }
+}
+```
 
 ## Codex
 
@@ -72,3 +98,7 @@ Prefira manter HTTP atrás de um reverse proxy com TLS.
 Recursos: `raspilot://sessions`,
 `raspilot://sessions/{id}/session.json`, `summary.json`, `report.json`,
 `report.html`, `static.json` e `checks/{check}.json`.
+
+O fluxo começa com `raspilot_start_assessment` e usa `session_id` em
+todas as chamadas. O repack exige duas chamadas: uma para obter o token
+e outra com `confirmation`.

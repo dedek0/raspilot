@@ -198,6 +198,9 @@ WEAK_DETECTION_METHODS = (
     "status_scan",
     "net_scan",
     "comm_scan",
+    "native_dl_iterate_phdr",
+    "tmp_dir_scan",
+    "dir_scan",
 )
 
 # Categorias de logcat que são evidência DESTE vetor. TLS (pinning),
@@ -206,7 +209,12 @@ WEAK_DETECTION_METHODS = (
 HOOK_LOG_CATEGORIES = ("hooking",)
 
 # Espera após o teardown para capturar kills assíncronos de RASP.
-POST_WINDOW_RECHECK_SECONDS = 3.0
+POST_WINDOW_RECHECK_SECONDS = 4.0
+
+# Tentativa da fase Java "boot" (Class.forName/File/Runtime/ClassLoader)
+# antes do resume, com timeout curto. Falha aqui não interrompe: a fase
+# Java pós-resume continua sendo o fallback.
+PRE_RESUME_JAVA_TIMEOUT = 3.0
 
 
 def _logcat_hook_signals(logcat: dict, limit: int = 4) -> List[str]:
@@ -220,6 +228,33 @@ def _is_actual_kill(message: str) -> bool:
     """Só um kill com chamada/pilha é evidência de auto-destruição."""
     text = str(message or "")
     return "<-" in text or "backtrace" in text.lower()
+
+
+def _contains_token(text: str, term: str, ignore: Optional[str] = None) -> bool:
+    """Casa ``term`` como token, removendo o package do próprio alvo.
+
+    Espelha a regra dos scripts JS: "fridaplayer"/"com.example.frida"
+    não são evidência de framework, mas "de.robv.android.xposed" é.
+    """
+    if not term:
+        return False
+    lowered = str(text or "").lower()
+    if ignore:
+        lowered = lowered.replace(str(ignore).lower(), "")
+    start = 0
+    while True:
+        idx = lowered.find(term.lower(), start)
+        if idx == -1:
+            return False
+        before = lowered[idx - 1] if idx > 0 else ""
+        after = (
+            lowered[idx + len(term)]
+            if idx + len(term) < len(lowered)
+            else ""
+        )
+        if not (before.isalnum() or after.isalnum()):
+            return True
+        start = idx + 1
 
 # Trechos de log do anti_hooking_bypass.js que comprovam que uma checagem
 # anti-hook foi neutralizada em runtime (diferente de mero "hook instalado").
@@ -344,6 +379,180 @@ function bytesContainHook(buffer) {
     return false;
 }
 
+// ----------------------------------------------------------------------
+// Native — sondas de /proc, leituras posicionais, fds e diretórios
+// ----------------------------------------------------------------------
+//
+// Técnicas que não deixam string de framework no binário: comparação de
+// caminhos de leitura de /proc, enumeração de fds/map_files, leitura
+// posicional (pread/FileChannel), dl_iterate_phdr x maps, regiões RWX e
+// listagem de /data/adb/modules, /data/adb/lspd e /data/local/tmp.
+var HOOK_MAPS_FDS = {};
+var HOOK_STATUS_FDS = {};
+var HOOK_MAPS_FPS = {};
+var HOOK_STATUS_FPS = {};
+var HOOK_DIR_FDS = {};
+var HOOK_MAPS_STREAM = { seen: false, marker: false };
+var HOOK_MAPS_POSITIONAL = { seen: false, marker: false };
+var HOOK_MAPS_READ_SEEN = false;
+var HOOK_DUAL_REPORTED = false;
+var HOOK_MAPS_CONTENT_REPORTED = false;
+var HOOK_REPORTED = {};
+
+function reportHookOnce(key, method, detail) {
+    if (HOOK_REPORTED[key]) { return; }
+    HOOK_REPORTED[key] = true;
+    report(method, detail);
+}
+
+function isOwnProcPath(path, suffix) {
+    try {
+        var p = '' + path;
+        if (p === '/proc/self/' + suffix) { return true; }
+        return p === '/proc/' + Process.id + '/' + suffix;
+    } catch (e) { return false; }
+}
+
+function procPathKind(path) {
+    try {
+        var p = '' + path;
+        while (p.length > 1 && p.charAt(p.length - 1) === '/') {
+            p = p.substring(0, p.length - 1);
+        }
+        if (isOwnProcPath(p, 'maps')) { return 'maps'; }
+        if (isOwnProcPath(p, 'status')) { return 'status'; }
+        var fdDirs = [
+            '/proc/self/fd', '/proc/self/map_files',
+            '/proc/' + Process.id + '/fd', '/proc/' + Process.id + '/map_files'
+        ];
+        for (var i = 0; i < fdDirs.length; i++) {
+            if (p === fdDirs[i] || p.indexOf(fdDirs[i] + '/') === 0) {
+                return 'fdscan';
+            }
+        }
+        if (p === '/data/adb/modules' || p === '/data/adb/lspd') {
+            return 'module_dir';
+        }
+        if (p === '/data/local/tmp') { return 'tmp_dir'; }
+    } catch (e) { /* best-effort */ }
+    return null;
+}
+
+function trackProcFd(path, fd) {
+    try {
+        if (fd < 0) { return; }
+        var kind = procPathKind(path);
+        if (kind === 'maps') { HOOK_MAPS_FDS[fd] = true; }
+        else if (kind === 'status') { HOOK_STATUS_FDS[fd] = true; }
+        else if (kind === 'module_dir' || kind === 'tmp_dir') { HOOK_DIR_FDS[fd] = kind; }
+        else if (kind === 'fdscan') {
+            reportHookOnce('fd-open:' + path, 'fd_scan', 'abriu ' + path);
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+function trackProcFp(path, fp) {
+    try {
+        if (path === null || path === undefined) { return; }
+        var kind = procPathKind(path);
+        var key = '' + fp;
+        if (kind === 'maps') { HOOK_MAPS_FPS[key] = true; }
+        else if (kind === 'status') { HOOK_STATUS_FPS[key] = true; }
+        else if (kind === 'module_dir' || kind === 'tmp_dir') {
+            reportHookOnce('dir-fopen:' + path, 'dir_scan', 'abriu ' + path);
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+function bufferHasHookSample(buffer, size) {
+    try {
+        if (buffer === null || buffer === undefined || size <= 0) { return false; }
+        return bytesContainHook(buffer.readByteArray(Math.min(size, 8192)));
+    } catch (e) { return false; }
+}
+
+function hasRwxAnonymousRegion(text) {
+    try {
+        var lines = ('' + text).split('\\n');
+        for (var i = 0; i < lines.length; i++) {
+            var parts = lines[i].split(/\\s+/);
+            if (parts.length < 2 || parts[1].indexOf('x') === -1) { continue; }
+            var path = parts.length >= 6 ? parts.slice(5).join(' ') : '';
+            if (path === '' || path.charAt(0) === '[') { return true; }
+        }
+    } catch (e) { /* best-effort */ }
+    return false;
+}
+
+function recordMapsSample(channel, buffer, size) {
+    var state = channel === 'stream' ? HOOK_MAPS_STREAM : HOOK_MAPS_POSITIONAL;
+    var marker = bufferHasHookSample(buffer, size);
+    state.seen = true;
+    state.marker = state.marker || marker;
+    HOOK_MAPS_READ_SEEN = true;
+
+    if (marker && !HOOK_MAPS_CONTENT_REPORTED) {
+        HOOK_MAPS_CONTENT_REPORTED = true;
+        var text = '';
+        try { text = buffer.readUtf8String(Math.min(size, 8192)) || ''; }
+        catch (e) { text = ''; }
+        report('native_maps_content', 'conteúdo de /proc/self/maps cita framework de hook');
+        if (hasRwxAnonymousRegion(text)) {
+            report('native_rwx_anonymous_map',
+                'região executável anônima/RWX vista junto de framework no maps');
+        }
+    }
+
+    if (!HOOK_DUAL_REPORTED && HOOK_MAPS_STREAM.seen && HOOK_MAPS_POSITIONAL.seen &&
+            HOOK_MAPS_STREAM.marker !== HOOK_MAPS_POSITIONAL.marker) {
+        HOOK_DUAL_REPORTED = true;
+        report('native_dual_read_maps',
+            'read/fgets=' + (HOOK_MAPS_STREAM.marker ? 'com framework' : 'sem framework') +
+            ' e pread/FileChannel=' +
+            (HOOK_MAPS_POSITIONAL.marker ? 'com framework' : 'sem framework') +
+            ' divergem (filtro em apenas um caminho)');
+    }
+}
+
+function recordStatusSample(channel, buffer, size) {
+    try {
+        if (buffer === null || buffer === undefined || size <= 0) { return; }
+        var text = buffer.readUtf8String(Math.min(size, 4096)) || '';
+        if (/TracerPid:\\s*[1-9][0-9]*/.test(text)) {
+            // status_scan é fraco por definição no anti-hook (uso legítimo
+            // de status existe), mas o caminho posicional também conta.
+            report('status_scan', '/proc/self/status via ' + channel);
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+function noteReadlink(path, buffer, size) {
+    try {
+        var target = '';
+        if (size > 0 && buffer !== null && buffer !== undefined) {
+            target = buffer.readUtf8String(size) || '';
+        }
+        if (procPathKind(path) === 'fdscan') {
+            reportHookOnce('readlink:' + path, 'fd_scan',
+                path + (target ? ' -> ' + target : ''));
+        }
+        if (target && matchesHookFramework(target)) {
+            reportHookOnce('readlink-target:' + target, 'fd_artifact', target);
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+function noteSensitiveDirFd(fd) {
+    try {
+        var kind = HOOK_DIR_FDS[fd];
+        if (kind === undefined) { return; }
+        reportHookOnce('getdents:' + kind, 'dir_scan',
+            'getdents64 em ' + (kind === 'module_dir'
+                ? '/data/adb/modules ou /data/adb/lspd'
+                : '/data/local/tmp'));
+    } catch (e) { /* best-effort */ }
+}
+
 // /proc/<pid>/maps, /proc/<pid>/status, /proc/net/tcp (port-scan das
 // portas Frida) e .../comm (nomes de threads). Retorna o nome do método
 // fraco ou null.
@@ -355,6 +564,31 @@ function procProbe(path) {
         if (p.indexOf('status') !== -1) { return 'status_scan'; }
         if (p.indexOf('/net/tcp') !== -1) { return 'net_scan'; }
         if (p.indexOf('/comm') !== -1) { return 'comm_scan'; }
+        var fdDirs = [
+            '/proc/self/fd', '/proc/self/map_files',
+            '/proc/' + Process.id + '/fd', '/proc/' + Process.id + '/map_files'
+        ];
+        for (var i = 0; i < fdDirs.length; i++) {
+            if (p === fdDirs[i] || p.indexOf(fdDirs[i] + '/') === 0) {
+                return 'fd_scan';
+            }
+        }
+    } catch (e) { /* best-effort */ }
+    return null;
+}
+
+// Diretórios de instalação de hooking/root. Paths exatos: um arquivo
+// comum dentro de /data/local/tmp não vira "detecção".
+function artifactDirProbe(path) {
+    try {
+        var p = '' + path;
+        while (p.length > 1 && p.charAt(p.length - 1) === '/') {
+            p = p.substring(0, p.length - 1);
+        }
+        if (p === '/data/adb/modules' || p === '/data/adb/lspd') {
+            return 'module_dir_scan';
+        }
+        if (p === '/data/local/tmp') { return 'tmp_dir_scan'; }
     } catch (e) { /* best-effort */ }
     return null;
 }
@@ -372,6 +606,8 @@ function reportHookError(msg) {
 function observePath(api, path) {
     var probe = procProbe(path);
     if (probe !== null) { report(probe, path + ' via ' + api); return; }
+    var dirProbe = artifactDirProbe(path);
+    if (dirProbe !== null) { report(dirProbe, path + ' via ' + api); return; }
     if (matchesHookFramework(path)) { report('native_' + api, path); }
 }
 
@@ -448,10 +684,16 @@ try {
         if (addr === null) { return; }
         Interceptor.attach(addr, {
             onEnter: function (args) {
+                this._path = '';
                 try {
                     var pathPtr = (name === 'open') ? args[0] : args[1];
-                    observePath(name, pathPtr.readCString());
+                    this._path = pathPtr.readCString();
+                    observePath(name, this._path);
                 } catch (e) { /* best-effort */ }
+            },
+            onLeave: function (retval) {
+                try { trackProcFd(this._path, retval.toInt32()); }
+                catch (e) { /* best-effort */ }
             }
         });
     } catch (e) { reportHookError('instalação de ' + name + ' falhou: ' + e); }
@@ -463,8 +705,16 @@ try {
         if (addr === null) { return; }
         Interceptor.attach(addr, {
             onEnter: function (args) {
-                try { observePath(name, args[0].readCString()); }
-                catch (e) { /* best-effort */ }
+                this._path = '';
+                try {
+                    this._path = args[0].readCString();
+                    observePath(name, this._path);
+                } catch (e) { /* best-effort */ }
+            },
+            onLeave: function (retval) {
+                try {
+                    if (!retval.isNull()) { trackProcFp(this._path, retval); }
+                } catch (e) { /* best-effort */ }
             }
         });
     } catch (e) { reportHookError('instalação de ' + name + ' falhou: ' + e); }
@@ -483,6 +733,149 @@ try {
         });
     } catch (e) { reportHookError('instalação de ' + name + ' falhou: ' + e); }
 });
+
+// Leitura de maps/status por fluxo (read/fgets) e posicional
+// (pread/pread64/FileChannel). Sem rastrear os dois caminhos, um filtro
+// que hooka apenas um deles passa despercebido.
+try {
+    var readAddr = raspilotFindExport('libc.so', 'read');
+    if (readAddr !== null) {
+        Interceptor.attach(readAddr, {
+            onEnter: function (args) {
+                this._fd = args[0].toInt32();
+                this._buf = args[1];
+                this._maps = HOOK_MAPS_FDS[this._fd] === true;
+                this._status = HOOK_STATUS_FDS[this._fd] === true;
+            },
+            onLeave: function (retval) {
+                var n = retval.toInt32();
+                if (n <= 0) { return; }
+                try {
+                    if (this._maps) { recordMapsSample('stream', this._buf, n); }
+                    else if (this._status) { recordStatusSample('stream', this._buf, n); }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de read falhou: ' + e); }
+
+['pread', 'pread64'].forEach(function (name) {
+    try {
+        var addr = raspilotFindExport('libc.so', name);
+        if (addr === null) { return; }
+        Interceptor.attach(addr, {
+            onEnter: function (args) {
+                this._fd = args[0].toInt32();
+                this._buf = args[1];
+                this._maps = HOOK_MAPS_FDS[this._fd] === true;
+                this._status = HOOK_STATUS_FDS[this._fd] === true;
+            },
+            onLeave: function (retval) {
+                var n = retval.toInt32();
+                if (n <= 0) { return; }
+                try {
+                    if (this._maps) { recordMapsSample('positional', this._buf, n); }
+                    else if (this._status) { recordStatusSample('positional', this._buf, n); }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    } catch (e) { reportHookError('instalação de ' + name + ' falhou: ' + e); }
+});
+
+try {
+    var fgetsAddr = raspilotFindExport('libc.so', 'fgets');
+    if (fgetsAddr !== null) {
+        Interceptor.attach(fgetsAddr, {
+            onEnter: function (args) {
+                this._buf = args[0];
+                var key = '' + args[2];
+                this._maps = HOOK_MAPS_FPS[key] === true;
+                this._status = HOOK_STATUS_FPS[key] === true;
+            },
+            onLeave: function (retval) {
+                if (retval.isNull()) { return; }
+                try {
+                    if (this._maps) {
+                        var line = this._buf.readCString() || '';
+                        recordMapsSample('stream', this._buf, line.length);
+                    } else if (this._status) {
+                        var st = this._buf.readCString() || '';
+                        recordStatusSample('stream', this._buf, st.length);
+                    }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de fgets falhou: ' + e); }
+
+try {
+    var getdentsAddr = raspilotFindExport('libc.so', 'getdents64');
+    if (getdentsAddr !== null) {
+        Interceptor.attach(getdentsAddr, {
+            onEnter: function (args) { this._fd = args[0].toInt32(); },
+            onLeave: function (retval) {
+                if (retval.toInt32() > 0) { noteSensitiveDirFd(this._fd); }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de getdents64 falhou: ' + e); }
+
+try {
+    var opendirAddr = raspilotFindExport('libc.so', 'opendir');
+    if (opendirAddr !== null) {
+        Interceptor.attach(opendirAddr, {
+            onEnter: function (args) {
+                try { observePath('opendir', args[0].readCString()); }
+                catch (e) { /* best-effort */ }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de opendir falhou: ' + e); }
+
+['readlink', 'readlinkat'].forEach(function (name) {
+    try {
+        var addr = raspilotFindExport('libc.so', name);
+        if (addr === null) { return; }
+        var pathIndex = (name === 'readlinkat') ? 1 : 0;
+        var bufIndex = (name === 'readlinkat') ? 2 : 1;
+        Interceptor.attach(addr, {
+            onEnter: function (args) {
+                this._path = '';
+                this._buf = args[bufIndex];
+                try { this._path = args[pathIndex].readCString(); }
+                catch (e) { /* best-effort */ }
+            },
+            onLeave: function (retval) {
+                try { noteReadlink(this._path, this._buf, retval.toInt32()); }
+                catch (e) { /* best-effort */ }
+            }
+        });
+    } catch (e) { reportHookError('instalação de ' + name + ' falhou: ' + e); }
+});
+
+// dl_iterate_phdr x maps: par clássico de cross-check de módulos.
+try {
+    var dlAddr = raspilotFindExport('libc.so', 'dl_iterate_phdr');
+    if (dlAddr === null) {
+        dlAddr = raspilotFindExport('libdl.so', 'dl_iterate_phdr');
+    }
+    if (dlAddr !== null) {
+        Interceptor.attach(dlAddr, {
+            onEnter: function (args) {
+                try {
+                    if (HOOK_MAPS_READ_SEEN) {
+                        reportHookOnce('dl-crosscheck',
+                            'native_dl_iterate_phdr_maps_crosscheck',
+                            'dl_iterate_phdr após leitura de /proc/self/maps');
+                    } else {
+                        reportHookOnce('dl-only', 'native_dl_iterate_phdr',
+                            'dl_iterate_phdr sem leitura de maps observada');
+                    }
+                } catch (e) { /* best-effort */ }
+            }
+        });
+    }
+} catch (e) { reportHookError('instalação de dl_iterate_phdr falhou: ' + e); }
 
 }
 
@@ -563,12 +956,74 @@ function installJavaHooks() {
             try {
                 var probe = procProbe(path);
                 if (probe !== null) { report(probe, path + ' via File.exists'); }
-                else if (matchesHookFramework(path)) { report('File.exists', path); }
+                else {
+                    var dirProbe = artifactDirProbe(path);
+                    if (dirProbe !== null) { report(dirProbe, path + ' via File.exists'); }
+                    else if (matchesHookFramework(path)) { report('File.exists', path); }
+                }
             } catch (e) { /* best-effort */ }
             if (prevExists) { return prevExists.call(this); }
             return this.exists();
         };
     } catch (e) { /* Java indisponível */ }
+
+    // File.list/listFiles e Os.listdir — enumeração de artefatos.
+    try {
+        var FileList = Java.use('java.io.File');
+        var prevList = previousImplementation(FileList.list.overload());
+        FileList.list.overload().implementation = function () {
+            var out = prevList ? prevList.call(this) : this.list();
+            try {
+                var path = '' + this.getAbsolutePath();
+                var dirProbe = artifactDirProbe(path);
+                if (dirProbe !== null) { report(dirProbe, path + ' via File.list'); }
+                if (out !== null && out !== undefined) {
+                    for (var i = 0; i < out.length; i++) {
+                        if (matchesHookFramework('' + out[i])) {
+                            report('File.list_marker', path + '/' + out[i]);
+                        }
+                    }
+                }
+            } catch (e) { /* best-effort */ }
+            return out;
+        };
+    } catch (e) { /* Java indisponível */ }
+
+    try {
+        var FileListFiles = Java.use('java.io.File');
+        var prevListFiles = previousImplementation(FileListFiles.listFiles.overload());
+        FileListFiles.listFiles.overload().implementation = function () {
+            var out = prevListFiles ? prevListFiles.call(this) : this.listFiles();
+            try {
+                var path = '' + this.getAbsolutePath();
+                var dirProbe = artifactDirProbe(path);
+                if (dirProbe !== null) { report(dirProbe, path + ' via File.listFiles'); }
+                if (out !== null && out !== undefined) {
+                    for (var i = 0; i < out.length; i++) {
+                        var name = '' + out[i].getName();
+                        if (matchesHookFramework(name)) {
+                            report('File.listFiles_marker', path + '/' + name);
+                        }
+                    }
+                }
+            } catch (e) { /* best-effort */ }
+            return out;
+        };
+    } catch (e) { /* Java indisponível */ }
+
+    try {
+        var Os = Java.use('android.system.Os');
+        var listdir = Os.listdir.overload('java.lang.String');
+        var prevListdir = previousImplementation(listdir);
+        listdir.implementation = function (path) {
+            var out = prevListdir ? prevListdir.call(this, path) : this.listdir(path);
+            try {
+                var dirProbe = artifactDirProbe('' + path);
+                if (dirProbe !== null) { report(dirProbe, '' + path + ' via Os.listdir'); }
+            } catch (e) { /* best-effort */ }
+            return out;
+        };
+    } catch (e) { /* Os.listdir indisponível */ }
 
     // Runtime.exec / ProcessBuilder — comandos citando frameworks.
     try {
@@ -1502,9 +1957,11 @@ class AntiHookingCheck:
         session = None
         script = None
         java_script = None
+        boot_java_script = None
         proc_script = None
         kill_script = None
         java_load_error: Optional[str] = None
+        boot_java_error: Optional[str] = None
         stealth_loaded: List[tuple] = []
         died_after: Optional[int] = None
         resumed = False
@@ -1585,6 +2042,24 @@ class AntiHookingCheck:
                     with_java_bridge=False,
                     load_timeout=5.0,
                 )
+            # Fase Java "boot" antes do resume: os hooks de Class.forName,
+            # File, Runtime e ClassLoader são instalados já se a bridge
+            # estiver pronta. Timeout curto; qualquer falha cai na fase
+            # pós-resume (fallback) sem deixar o spawn suspenso.
+            if not self.no_java:
+                try:
+                    boot_java_script = load_script_file(
+                        session, HOOK_BYPASS_SCRIPT, on_message=on_message,
+                        replacements=self._script_replacements(java_only=True),
+                        with_java_bridge=True,
+                        name="raspilot-hook-bypass-boot",
+                        load_timeout=PRE_RESUME_JAVA_TIMEOUT,
+                    )
+                except Exception as exc:
+                    boot_java_error = str(exc)
+                    logger.debug(
+                        "Fase Java boot do bypass anti-hook indisponível: %s", exc
+                    )
             self.dm.resume_app()
             resumed = True
             pid = self.dm.last_spawn_pid or self.dm.get_app_pid(package_name)
@@ -1594,6 +2069,7 @@ class AntiHookingCheck:
                     session, HOOK_BYPASS_SCRIPT, on_message=on_message,
                     replacements=self._script_replacements(java_only=True),
                     with_java_bridge=True,
+                    name="raspilot-hook-bypass-java",
                     load_timeout=5.0,
                 )
             except Exception as exc:
@@ -1712,6 +2188,7 @@ class AntiHookingCheck:
                     logger.debug("Falha no resume de emergência do bypass", exc_info=True)
             safe_unload(script)
             safe_unload(java_script)
+            safe_unload(boot_java_script)
             safe_unload(proc_script)
             safe_unload(kill_script)
             unload_stealth(stealth_loaded)
@@ -1847,6 +2324,8 @@ class AntiHookingCheck:
             "logcat": logcat,
             "logcat_evidence": format_evidence(logcat),
             "java_load_error": java_load_error,
+            "boot_java_loaded": boot_java_script is not None,
+            "boot_java_error": boot_java_error,
             "stealth_used": bool(stealth_loaded),
             "error": error,
         }

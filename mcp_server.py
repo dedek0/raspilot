@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
@@ -318,7 +319,15 @@ def create_server(tools: Optional[RaspilotTools] = None) -> MCPServer:
         name="raspilot_test_repack",
         description=(
             "Destructive repack in two steps. Without confirmation, returns "
-            "a single-use token. With confirmation, executes once."
+            "a single-use token. With confirmation, executes once. The app "
+            "is uninstalled/reinstalled and its data may be wiped."
+        ),
+        annotations=ToolAnnotations(
+            title="Destructive repack test",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
         ),
     )
     def test_repack(

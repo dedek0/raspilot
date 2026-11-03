@@ -93,6 +93,22 @@ function sendHost(type, host, kind) {
     } catch (e) { /* host indisponível */ }
 }
 
+// Sinal de atividade do APP (não de pinning): uma resposta HTTP ou uma
+// página WebView concluída prova que o fluxo de rede chegou ao fim. Ele
+// corrobora o bypass, mas NUNCA é promovido a evidência pin-específica:
+// um app HTTPS sem pinning também produz esse sinal.
+var appSignals = [];
+
+function markAppSignal(host, label) {
+    var clean = normalizeHost(host);
+    var key = (label || 'app-signal') + (clean ? '|' + clean : '');
+    if (appSignals.indexOf(key) !== -1) { return; }
+    appSignals.push(key);
+    try {
+        send({ type: 'ssl-app-signal', host: clean, kind: label || 'app-signal' });
+    } catch (e) { /* host indisponível */ }
+}
+
 // Evidência genérica: observação de TLS, sem afirmar que o pin foi
 // contornado. Mantém o canal legado "ssl-bypass-host".
 function markTlsHost(host) {
@@ -539,7 +555,10 @@ function hookHostnameVerifier() {
 // (com retry: em apps com dex secundário a classe só existe depois do spawn)
 // ----------------------------------------------------------------------
 var OKHTTP_RETRIES = [1000, 3000, 6000, 10000];
-var okhttpState = { check: false, checkVar: false, chain: false, hostname: false };
+var okhttpState = {
+    check: false, checkVar: false, chain: false, hostname: false,
+    response: false
+};
 
 // Procura a classe no classloader padrão e, se ausente, nos classloaders
 // enumerados (dex secundário / classloader do RASP).
@@ -674,6 +693,40 @@ function hookOkHttpOnce(attempt) {
             }
         } else if (attempt === OKHTTP_RETRIES.length) {
             log('CertificateChainCleaner indisponível após retries');
+        }
+    }
+
+    if (!okhttpState.response) {
+        // Sinal de atividade do app: uma chamada execute() que retorna
+        // prova que a requisição HTTP chegou ao fim. Não é evidência de
+        // pinning — apenas corrobora que o bypass deixou o fluxo vivo.
+        var RealCall = useClassAnywhere('okhttp3.internal.connection.RealCall');
+        if (RealCall === null) {
+            RealCall = useClassAnywhere('okhttp3.RealCall');
+        }
+        if (RealCall !== null && typeof RealCall.execute !== 'undefined') {
+            try {
+                var execute = RealCall.execute;
+                var execOverloads = execute.overloads || [execute];
+                for (var e = 0; e < execOverloads.length; e++) {
+                    (function (ov) {
+                        ov.implementation = function () {
+                            var response = this.execute();
+                            try {
+                                var request = this.request();
+                                markAppSignal(
+                                    '' + request.url().host(),
+                                    'okhttp-response'
+                                );
+                            } catch (err) { /* sem URL legível */ }
+                            return response;
+                        };
+                    })(execOverloads[e]);
+                }
+                okhttpState.response = true;
+                log('OkHttp RealCall.execute hookado (sinal de resposta)' +
+                    retrySuffix(attempt));
+            } catch (e) { /* classe sem execute hookável */ }
         }
     }
 }
@@ -910,46 +963,102 @@ function handleWebViewSslError(view, handler, error, label) {
     }
 }
 
-function hookWebView() {
-    // A classe base não basta: o app quase sempre sobrescreve
-    // onReceivedSslError, e a sobrescrita tem o próprio ArtMethod — o
-    // gancho na base não é chamado.
+var webViewState = { base: false, setter: false, clients: {} };
+
+// Hooka a classe CONCRETA do WebViewClient. O app quase sempre
+// sobrescreve onReceivedSslError; o gancho na classe base não é chamado
+// para a sobrescrita. A mesma rotina registra a conclusão de página como
+// sinal de atividade do app (não como evidência de pin).
+function hookWebViewClientClass(name, label) {
+    if (!name || webViewState.clients[name]) { return; }
     try {
-        var WebViewClient = Java.use('android.webkit.WebViewClient');
-        WebViewClient.onReceivedSslError.implementation = function (view, handler, error) {
+        var concrete = Java.use(name);
+        concrete.onReceivedSslError.implementation = function (view, handler, error) {
             handleWebViewSslError(
-                view, handler, error, 'WebViewClient.onReceivedSslError'
+                view, handler, error,
+                (label || 'WebViewClient[' + name + ']') + '.onReceivedSslError'
             );
         };
-        log('WebViewClient.onReceivedSslError hookado (classe base)');
-    } catch (e) {
-        log('WebViewClient indisponível: ' + e);
+        try {
+            if (typeof concrete.onPageFinished !== 'undefined') {
+                concrete.onPageFinished.implementation = function (view, url) {
+                    markAppSignal(url, 'webview-onPageFinished');
+                    return this.onPageFinished(view, url);
+                };
+            }
+        } catch (e) { /* classe sem onPageFinished próprio */ }
+        webViewState.clients[name] = true;
+        log('WebViewClient concreto hookado: ' + name);
+    } catch (e) { /* classe sem o método; nova varredura pode tentar de novo */ }
+}
+
+function hookWebView() {
+    if (!webViewState.base) {
+        try {
+            var WebViewClient = Java.use('android.webkit.WebViewClient');
+            WebViewClient.onReceivedSslError.implementation = function (view, handler, error) {
+                handleWebViewSslError(
+                    view, handler, error, 'WebViewClient.onReceivedSslError'
+                );
+            };
+            if (typeof WebViewClient.onPageFinished !== 'undefined') {
+                WebViewClient.onPageFinished.implementation = function (view, url) {
+                    markAppSignal(url, 'webview-onPageFinished');
+                    return this.onPageFinished(view, url);
+                };
+            }
+            webViewState.base = true;
+            log('WebViewClient.onReceivedSslError hookado (classe base)');
+        } catch (e) {
+            log('WebViewClient indisponível: ' + e);
+        }
     }
 
-    // Procura as instâncias vivas e hooka a classe concreta de cada
-    // uma, que é a que o WebView realmente invoca.
+    // Clientes registrados depois deste ponto: o setter entrega a
+    // instância concreta antes da primeira navegação.
+    if (!webViewState.setter) {
+        try {
+            var WebView = Java.use('android.webkit.WebView');
+            if (typeof WebView.setWebViewClient !== 'undefined') {
+                var method = WebView.setWebViewClient;
+                var overloads = method.overloads || [method];
+                for (var i = 0; i < overloads.length; i++) {
+                    (function (ov) {
+                        ov.implementation = function (client) {
+                            var out = this.setWebViewClient(client);
+                            try {
+                                if (client !== null && client !== undefined) {
+                                    hookWebViewClientClass(
+                                        '' + client.getClass().getName(),
+                                        'WebViewClient'
+                                    );
+                                }
+                            } catch (e) { /* best-effort */ }
+                            return out;
+                        };
+                    })(overloads[i]);
+                }
+                webViewState.setter = true;
+                log('WebView.setWebViewClient hookado (cliente concreto tardio)');
+            }
+        } catch (e) {
+            log('WebView.setWebViewClient indisponível: ' + e);
+        }
+    }
+
+    // Instâncias já vivas (WebView criada antes do load do script).
     try {
-        var hookedClasses = {};
         Java.choose('android.webkit.WebViewClient', {
             onMatch: function (instance) {
                 try {
-                    var cls = instance.getClass();
-                    var name = '' + cls.getName();
-                    if (hookedClasses[name]) { return; }
-                    hookedClasses[name] = true;
-                    var concrete = Java.use(name);
-                    concrete.onReceivedSslError.implementation = function (view, handler, error) {
-                        handleWebViewSslError(
-                            view, handler, error,
-                            'WebViewClient[' + name + '].onReceivedSslError'
-                        );
-                    };
-                    log('WebViewClient concreto hookado: ' + name);
-                } catch (e) { /* classe sem o método */ }
+                    hookWebViewClientClass(
+                        '' + instance.getClass().getName(), 'WebViewClient'
+                    );
+                } catch (e) { /* best-effort */ }
             },
             onComplete: function () {
                 log('varredura de WebViewClient concluída (' +
-                    Object.keys(hookedClasses).length + ' classes)');
+                    Object.keys(webViewState.clients).length + ' classes)');
             }
         });
     } catch (e) {
@@ -961,6 +1070,19 @@ function hookWebView() {
 // 9) Native — BoringSSL / OpenSSL (com captura de host via SNI)
 // ----------------------------------------------------------------------
 var servernameCache = {};
+
+// SSL_set_tlsext_host_name é a forma direta de o app informar o SNI.
+// Guardar por SSL* permite recuperar o host mesmo quando o símbolo
+// SSL_get_servername não está exportado (Cronet/QUIC/Flutter estáticos).
+var sniHosts = {};
+
+function rememberSni(ssl, host) {
+    try {
+        if (ssl === null || ssl === undefined || ssl.isNull()) { return; }
+        var clean = normalizeHost(host);
+        if (clean) { sniHosts[ssl.toString()] = clean; }
+    } catch (e) { /* best-effort */ }
+}
 
 function servernameFn(lib) {
     try {
@@ -976,13 +1098,17 @@ function servernameFn(lib) {
 
 function hostFromSsl(lib, ssl) {
     try {
+        if (ssl === null || ssl === undefined || ssl.isNull()) { return ''; }
         var fn = servernameFn(lib);
-        if (fn === null || fn === undefined || ssl === undefined || ssl.isNull()) {
-            return '';
+        if (fn !== null && fn !== undefined) {
+            var p = fn(ssl);
+            if (!p.isNull()) {
+                var host = p.readCString() || '';
+                if (host) { return normalizeHost(host); }
+            }
         }
-        var p = fn(ssl);
-        if (p.isNull()) { return ''; }
-        return p.readCString() || '';
+        // Fallback: SNI registrado em SSL_set_tlsext_host_name.
+        return sniHosts[ssl.toString()] || '';
     } catch (e) { return ''; }
 }
 
@@ -1001,7 +1127,13 @@ function sslModuleNames() {
     function add(name) {
         if (name) { names[name] = true; }
     }
-    ['libssl.so', 'libboringssl.so', 'libconscrypt_jni.so'].forEach(add);
+    // Nomes conhecidos de bibliotecas SSL/QUIC/Cronet/Chromium. A lista
+    // não limita a descoberta: a enumeração/varredura de exports abaixo
+    // acrescenta qualquer outro módulo que traga BoringSSL embutido.
+    [
+        'libssl.so', 'libboringssl.so', 'libconscrypt_jni.so',
+        'libcronet.so', 'libquic.so', 'libmonochrome.so', 'libchrome.so'
+    ].forEach(add);
     try {
         Process.enumerateModules().forEach(function (m) {
             var lower = (m.name || '').toLowerCase();
@@ -1025,7 +1157,8 @@ function sslModuleNames() {
                 }
                 if (mod.findExportByName('SSL_CTX_set_custom_verify') !== null ||
                         mod.findExportByName('SSL_get_verify_result') !== null ||
-                        mod.findExportByName('SSL_get_servername') !== null) {
+                        mod.findExportByName('SSL_get_servername') !== null ||
+                        mod.findExportByName('SSL_set_tlsext_host_name') !== null) {
                     add(m.name);
                 }
             } catch (e) { /* módulo descarregado */ }
@@ -1078,6 +1211,24 @@ function hookNativeSsl() {
                 log(lib + ': SSL_CTX_set_custom_verify hookado');
             }
         } catch (e) { /* lib sem o export */ }
+
+        // SSL_set_tlsext_host_name: registra o SNI por conexão para que
+        // os hooks de verificação consigam atribuir o host mesmo quando
+        // SSL_get_servername não está exportado (Cronet/QUIC/Flutter).
+        try {
+            var setSni = raspilotFindExport(lib, 'SSL_set_tlsext_host_name');
+            if (setSni !== null && !hookedAddresses[setSni]) {
+                hookedAddresses[setSni] = true;
+                Interceptor.attach(setSni, {
+                    onEnter: function (args) {
+                        try {
+                            rememberSni(args[0], args[1].readCString());
+                        } catch (e) { /* ponteiro inválido */ }
+                    }
+                });
+                log(lib + ': SSL_set_tlsext_host_name hookado (host via SNI)');
+            }
+        } catch (e) { /* sem export */ }
 
         // SSL_get_verify_result -> X509_V_OK (0) — loga só o primeiro disparo.
         try {
@@ -1282,6 +1433,22 @@ function scheduleLateJavaHooks() {
     }, 250);
 }
 
+function isSslJavaClassName(name) {
+    try {
+        var lower = ('' + name).toLowerCase();
+        return lower.indexOf('okhttp') !== -1 ||
+            lower.indexOf('certificatepinner') !== -1 ||
+            lower.indexOf('pin') !== -1 ||
+            lower.indexOf('trustkit') !== -1 ||
+            lower.indexOf('networksecurity') !== -1 ||
+            lower.indexOf('conscrypt') !== -1 ||
+            lower.indexOf('cronet') !== -1 ||
+            lower.indexOf('flutter') !== -1 ||
+            lower.indexOf('ssl') !== -1 ||
+            lower.indexOf('boring') !== -1;
+    } catch (e) { return false; }
+}
+
 function hookLateClassLoading() {
     try {
         var ClassLoader = Java.use('java.lang.ClassLoader');
@@ -1292,17 +1459,7 @@ function hookLateClassLoading() {
                 ov.implementation = function () {
                     var out = this.loadClass.apply(this, arguments);
                     try {
-                        var name = '' + arguments[0];
-                        var lower = name.toLowerCase();
-                        if (lower.indexOf('okhttp') !== -1 ||
-                                lower.indexOf('pin') !== -1 ||
-                                lower.indexOf('trustkit') !== -1 ||
-                                lower.indexOf('networksecurity') !== -1 ||
-                                lower.indexOf('conscrypt') !== -1 ||
-                                lower.indexOf('cronet') !== -1 ||
-                                lower.indexOf('flutter') !== -1 ||
-                                lower.indexOf('ssl') !== -1 ||
-                                lower.indexOf('boring') !== -1) {
+                        if (isSslJavaClassName('' + arguments[0])) {
                             scheduleLateJavaHooks();
                         }
                     } catch (e) { /* best-effort */ }
@@ -1314,6 +1471,62 @@ function hookLateClassLoading() {
     } catch (e) {
         log('ClassLoader.loadClass indisponível: ' + e);
     }
+
+    hookDexClassLoading();
+}
+
+// DexClassLoader/BaseDexClassLoader: apps que empacotam OkHttp/TrustKit
+// em dex secundário carregam CertificatePinner depois do spawn. Hookar
+// findClass/$init antecipa a instalação dos hooks para a classe recém-
+// carregada, sem esperar o próximo retry de 6s.
+var dexClassLoadingState = { done: false };
+
+function hookDexClassLoading() {
+    if (dexClassLoadingState.done) { return; }
+    dexClassLoadingState.done = true;
+    var names = [
+        'dalvik.system.DexClassLoader',
+        'dalvik.system.BaseDexClassLoader'
+    ];
+    names.forEach(function (name) {
+        var cls = useClassAnywhere(name);
+        if (cls === null) { return; }
+        try {
+            if (typeof cls.findClass !== 'undefined') {
+                var method = cls.findClass;
+                var overloads = method.overloads || [method];
+                for (var i = 0; i < overloads.length; i++) {
+                    (function (ov) {
+                        ov.implementation = function (className) {
+                            var out = this.findClass(className);
+                            try {
+                                if (isSslJavaClassName('' + className)) {
+                                    scheduleLateJavaHooks();
+                                }
+                            } catch (e) { /* best-effort */ }
+                            return out;
+                        };
+                    })(overloads[i]);
+                }
+                log(name + '.findClass hookado (CertificatePinner tardio)');
+            }
+        } catch (e) { /* findClass inacessível nesta versão */ }
+        try {
+            if (typeof cls.$init !== 'undefined') {
+                var init = cls.$init;
+                var initOverloads = init.overloads || [init];
+                for (var j = 0; j < initOverloads.length; j++) {
+                    (function (ov) {
+                        ov.implementation = function () {
+                            var out = this.$init.apply(this, arguments);
+                            scheduleLateJavaHooks();
+                            return out;
+                        };
+                    })(initOverloads[j]);
+                }
+            }
+        } catch (e) { /* construtor não hookável */ }
+    });
 }
 
 function isSslModuleName(name) {
@@ -1429,9 +1642,11 @@ function main() {
         hookNativeSsl();
         hookNativeLibraryLoads();
         hookFlutter();
-        // Flutter/Cronet/QUIC podem carregar depois do spawn: revarre
-        // módulos periodicamente além dos ganchos de dlopen/loadLibrary.
-        [2500, 6000, 12000].forEach(function (delay) {
+        // Flutter/Cronet/QUIC/Chromium podem carregar depois do spawn:
+        // revarre TODOS os módulos periodicamente além dos ganchos de
+        // dlopen/loadLibrary. A descoberta não para nos três primeiros
+        // nomes conhecidos; cada varredura usa a lista completa.
+        [1500, 4000, 8000, 15000, 25000].forEach(function (delay) {
             setTimeout(function () {
                 try {
                     hookNativeSsl();

@@ -89,6 +89,7 @@ def test_proc_filter_has_no_unguarded_placeholders():
         {
             "__RASPILOT_FRIDA_PORT__": "27999",
             "__RASPILOT_PACKAGE_NAME__": "com.example.app",
+            "__RASPILOT_PACKAGE_QUOTED__": '"com.example.app"',
         },
     )
     assert "__RASPILOT_" not in rendered
@@ -190,3 +191,90 @@ console.log('ok');
     )
     assert result.returncode == 0, result.stderr
     assert "ok" in result.stdout
+
+
+def test_proc_filter_has_native_read_gate_with_js_fallback():
+    """read/pread usam CModule e só chamam JS para fds rastreados."""
+    source = _proc_filter_source()
+    for marker in (
+        "CModule",
+        "raspilot_set_tracked",
+        "raspilot_read_gate",
+        "raspilot_pread_gate",
+        "raspilot_filter_read",
+        "raspilot_filter_pread",
+        "installNativeReadGate",
+        "fast-path JS",
+    ):
+        assert marker in source, f"gate nativo ausente: {marker}"
+    # O gate compilado consulta a tabela nativa antes de chamar o JS.
+    assert "tracked[fd]" in source
+    assert "if (n > 0) { raspilot_filter_read(fd, buf, n); }" in source
+    # Fallback JS mantém o retorno imediato para fd não rastreado.
+    assert "if (this._kind === null) { return; }" in source
+
+
+def test_proc_filter_fast_path_and_native_gate_behavior(tmp_path):
+    """Sem engine JS o teste é pulado; com Node, valida o fast-path."""
+    node = shutil.which("node")
+    if not node:
+        return
+    rendered = _proc_filter_source()
+    probe = (
+        "var Process = {arch: 'x64', pointerSize: 8};\n"
+        "var send = function () {};\n"
+        "var rpc = {};\n"
+        + rendered.replace("\nmain();", "\n")
+        + """
+if (classifyProcPath('/data/app/base.apk') !== null) {
+    throw new Error('non-proc path parsed');
+}
+if (classifyProcPath('/proc/self/maps') !== 'maps') {
+    throw new Error('maps not classified');
+}
+trackFd(7, 'maps');
+if (fdKind[7] !== 'maps') { throw new Error('track'); }
+if (lookupFd(7) !== 'maps') { throw new Error('lookup'); }
+untrackFd(7);
+if (lookupFd(7) !== null) { throw new Error('untrack'); }
+console.log('ok');
+"""
+    )
+    probe_path = tmp_path / "proc_filter_gate.js"
+    probe_path.write_text(probe, encoding="utf-8")
+    result = subprocess.run(
+        [node, str(probe_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout
+
+
+def test_load_stealth_injects_quoted_target_package(monkeypatch):
+    """O package do alvo chega quotado para o filtro de /proc."""
+    captured = {}
+
+    def fake_load(session, path, **kwargs):
+        captured.update(kwargs.get("replacements") or {})
+        return _Script()
+
+    monkeypatch.setattr("checks.stealth.load_script_file", fake_load)
+    loaded = load_stealth(
+        _Session(),
+        replacements={"__RASPILOT_PACKAGE_NAME__": "com.example.frida"},
+        load_native_frida=False,
+    )
+    assert loaded.missing == []
+    assert captured["__RASPILOT_PACKAGE_QUOTED__"] == '"com.example.frida"'
+    assert captured["__RASPILOT_JAVA_ONLY__"] == "false"
+
+
+def test_proc_filter_scrubs_target_package_before_matching():
+    """O path do próprio app não é tratado como artefato de hook."""
+    with open(PROC_FILTER_SCRIPT, encoding="utf-8") as fh:
+        source = fh.read()
+    assert "__RASPILOT_PACKAGE_QUOTED__" in source
+    assert "RASPILOT_TARGET_PACKAGE" in source
+    assert "String(RASPILOT_TARGET_PACKAGE).toLowerCase()" in source

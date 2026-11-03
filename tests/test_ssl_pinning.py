@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import zipfile
 from unittest import mock
 
@@ -751,3 +753,141 @@ class TestEnvironmentAndLiveness:
         assert res["app_alive_at_end"] is None
         assert res["success"] is False
         assert "liveness" in res["error"].lower()
+
+
+class TestLateCoverageAndAppSignals:
+    """Cobertura tardia de classes/módulos e sinal de atividade do app."""
+
+    def test_script_covers_late_webview_classloader_and_modules(self):
+        """WebView concreta, DexClassLoader e módulos nativos tardios."""
+        with open(SSL_BYPASS_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        for marker in (
+            "setWebViewClient",
+            "onPageFinished",
+            "ClassLoader",
+            "DexClassLoader",
+            "BaseDexClassLoader",
+            "findClass",
+            "SSL_set_tlsext_host_name",
+            "libcronet.so",
+            "libquic.so",
+            "libmonochrome.so",
+            "android_dlopen_ext",
+            "System.loadLibrary",
+            "ssl-app-signal",
+            "markAppSignal",
+        ):
+            assert marker in source, f"cobertura tardia ausente: {marker}"
+        # A descoberta de módulos não pode parar nos três primeiros nomes.
+        assert "slice(0, 3)" not in source
+        assert "slice(0,3)" not in source
+
+    def test_app_signal_is_recorded_but_never_pin_evidence(self):
+        """Página WebView concluída corrobora o fluxo, não o unpinning."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
+            {"type": "send", "payload": {
+                "type": "ssl-app-signal",
+                "host": "https://api.example/checkout",
+                "kind": "webview-onPageFinished",
+            }},
+        ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).attempt_bypass(
+                "com.example.app", window=2
+            )
+        assert res["app_signals"] == [
+            "webview-onPageFinished: https://api.example/checkout"
+        ]
+        assert res["app_signal_observed"] is True
+        assert res["pin_bypassed"] == []
+        assert res["success"] is False
+        assert res["coverage_gaps"]
+
+    def test_app_signal_does_not_replace_pin_evidence(self):
+        """Sinal de app + caminho pin-específico mantém a separação."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
+            {"type": "send", "payload": {
+                "type": "ssl-bypass-pin",
+                "host": "api.example",
+                "kind": "okhttp-certificate-pinner",
+            }},
+            {"type": "send", "payload": {
+                "type": "ssl-app-signal",
+                "host": "api.example",
+                "kind": "webview-onPageFinished",
+            }},
+        ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).attempt_bypass(
+                "com.example.app", window=2
+            )
+        assert res["success"] is True
+        assert res["pin_bypassed"] == ["api.example"]
+        assert res["app_signals"]
+        assert res["evidence_strength"] == "pin"
+
+    def test_host_extraction_from_sni_cache(self, tmp_path):
+        """normalizeHost/hostFromSsl extraem host de URL e SNI cacheado."""
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node indisponível para executar o helper JS")
+        with open(SSL_BYPASS_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        probe = (
+            "var send = function () {};\n"
+            "var Java = { available: false };\n"
+            + source.replace("\nmain();", "\n")
+            + """
+var urlHost = normalizeHost('https://user@api.example:8443/path');
+if (urlHost !== 'api.example') { throw new Error('url host: ' + urlHost); }
+var fakeSsl = {
+    isNull: function () { return false; },
+    toString: function () { return '0x1234'; }
+};
+rememberSni(fakeSsl, 'https://sni.example:443/x');
+var sniHost = hostFromSsl('libmissing.so', fakeSsl);
+if (sniHost !== 'sni.example') { throw new Error('sni host: ' + sniHost); }
+console.log('ok');
+"""
+        )
+        probe_path = tmp_path / "ssl_host_probe.js"
+        probe_path.write_text(probe, encoding="utf-8")
+        result = subprocess.run(
+            [node, str(probe_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "ok" in result.stdout
+
+    def test_coverage_gaps_are_explicit_in_run_all(self, tmp_path):
+        """O resultado carrega as lacunas parciais de Flutter/Cronet/QUIC."""
+        apk = _make_apk(str(tmp_path / "ok.apk"), {
+            "classes.dex": b"okhttp3/CertificatePinner\x00",
+        })
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
+            {"type": "send", "payload": {
+                "type": "ssl-bypass-pin",
+                "host": "api.example",
+                "kind": "okhttp-certificate-pinner",
+            }},
+        ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).run_all(
+                "com.example.app", apk_path=apk
+            )
+        gaps = " ".join(res["coverage_gaps"]).lower()
+        assert "flutter" in gaps
+        assert "cronet" in gaps
+        assert "quic" in gaps

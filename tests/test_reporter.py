@@ -439,6 +439,40 @@ def test_ssl_pinning_suspected_blocked_is_not_reported_as_absent():
     assert "suspeita=sim" in phases["verdict"]["details"]
 
 
+def test_html_na_status_uses_na_css_class():
+    """O status N/A não gera a classe CSS inválida ``n/a``."""
+    rep = Reporter(device_info=DEVICE, package_name="com.example.app")
+    rep.collect("ssl_pinning", {
+        "pinning_detected": False,
+        "static_analysis": {"present": False},
+    })
+    html = rep.generate_html()
+    assert rep.generate_json()["summary"]["ssl_pinning"]["status"] == "N/A"
+    assert "badge na" in html
+    assert "summary-card na" in html
+    assert "badge n/a" not in html
+    assert "summary-card n/a" not in html
+
+
+def test_bypass_error_is_shown_before_inconclusive():
+    """Quando ``success is None`` e há erro, a trilha mostra ``error``."""
+    rep = Reporter(device_info=DEVICE, package_name="com.example.app")
+    rep.collect("anti_emulator", {
+        "protection_detected": True,
+        "bypass_successful": None,
+        "bypass_skipped_reason": "bypass não exercitado",
+        "bypass_details": {
+            "success": None,
+            "inconclusive": True,
+            "error": "agente não carregou",
+        },
+    })
+    log = rep.generate_json()["execution_log"]
+    bypass = [s for s in log if s["phase"] == "bypass"][0]
+    assert bypass["outcome"] == "error"
+    assert "agente não carregou" in bypass["details"]
+
+
 def test_save_json_only(tmp_path):
     """--json-only grava somente o JSON."""
     rep = Reporter(device_info=DEVICE, package_name="com.example.app",

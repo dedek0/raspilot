@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,8 +14,14 @@ import pytest
 import main as mainmod
 import service as service_mod
 import sessions as sessions_mod
-from service import RaspilotService, RunConfig, SessionStateError
-from sessions import SessionBusy, SessionConfirmationError, SessionNotFound, SessionStore
+from service import RaspilotService, RunConfig, RunCancelled, SessionStateError
+from sessions import (
+    SessionBusy,
+    SessionConfirmationError,
+    SessionError,
+    SessionNotFound,
+    SessionStore,
+)
 
 
 class FakeDevice:
@@ -134,6 +141,66 @@ def test_store_lifecycle_and_atomic_session_json(tmp_path):
 
     with pytest.raises(SessionNotFound):
         store.load("nao-existe")
+
+
+def test_path_uses_loaded_directory_not_session_id(tmp_path):
+    """Gravar uma sessão usa ``state.directory``, não o ID original."""
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    original = Path(state.directory) / "session.json"
+    original_text = original.read_text(encoding="utf-8")
+
+    renamed = tmp_path / "sessions" / "renamed_copy"
+    renamed.mkdir()
+    (renamed / "checks").mkdir()
+    state.directory = str(renamed)
+    state.results = {"anti_root": {"is_rooted": False}}
+    store.save(state)
+
+    assert (renamed / "session.json").is_file()
+    assert (renamed / "meta.json").is_file()
+    # O diretório antigo não recebeu o novo resultado.
+    assert original.read_text(encoding="utf-8") == original_text
+
+
+def test_load_rejects_id_directory_mismatch(tmp_path):
+    """Um session.json copiado para outro nome não é aceito silenciosamente."""
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    copied = store.root / "sessao_copiada"
+    shutil.copytree(state.directory, copied)
+
+    with pytest.raises(SessionError, match="ID"):
+        store.load("sessao_copiada")
+    # A cópia inválida também não aparece na listagem.
+    assert [item.session_id for item in store.list()] == [state.session_id]
+
+
+def test_prune_keeps_recent_pending_session(tmp_path):
+    """Retenção não apaga uma sessão pending recém-criada por outro processo."""
+    store = SessionStore(str(tmp_path / "sessions"), keep=100)
+    old = store.create("com.example.old")
+    pending = store.create("com.example.pending")
+    newest = store.create("com.example.newest")
+
+    old.status = "succeeded"
+    old.updated_at = (
+        datetime.now(timezone.utc) - timedelta(hours=1)
+    ).isoformat()
+    pending.status = "pending"
+    pending.updated_at = datetime.now(timezone.utc).isoformat()
+    newest.status = "succeeded"
+    newest.updated_at = datetime.now(timezone.utc).isoformat()
+    for item in (old, pending, newest):
+        store.write_json(item, "session.json", item.to_dict())
+        store._write_meta(item)
+
+    store.keep = 2
+    removed = store.prune()
+    remaining = {item.session_id for item in store.list()}
+    assert pending.session_id in remaining
+    assert newest.session_id in remaining
+    assert removed == [old.session_id]
 
 
 def test_prune_keeps_last_15(tmp_path, monkeypatch):
@@ -397,6 +464,239 @@ def test_full_run_persists_session_and_report(tmp_path, monkeypatch):
     assert state_id
 
 
+def test_json_only_run_clears_stale_html_bookkeeping(tmp_path, monkeypatch):
+    """``--json-only`` não anuncia ``report_html``/``last_run_html`` antigos."""
+    monkeypatch.setattr(RaspilotService, "_run_checks", _fake_results)
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="full", json_only=True),
+        store=store,
+        device=FakeDevice(),
+    )
+    stale = Path(svc.state.directory) / "report.html"
+    stale.write_text("antigo", encoding="utf-8")
+    svc.state.reports = {
+        "report_html": str(stale),
+        "last_run_html": str(tmp_path / "out" / "antigo.html"),
+    }
+    store.save(svc.state)
+
+    result = svc.run_dynamic()
+    saved = store.load(svc.state.session_id)
+    assert result.html_path == ""
+    assert "report_html" not in saved.reports
+    assert "last_run_html" not in saved.reports
+    assert saved.reports["last_run_json"] == result.json_path
+    assert not stale.exists()
+
+
+def test_static_rerun_after_apk_change_keeps_full_stage_and_clears_reports(
+    tmp_path, monkeypatch
+):
+    """Refazer o estático com outro APK não regride ``full`` nem deixa lixo."""
+    profiles = {
+        "current": {
+            "available": True,
+            "engine": "builtin",
+            "apk": {"sha256": "old"},
+            "summary": {"vectors": {}},
+        }
+    }
+    monkeypatch.setattr(
+        service_mod, "build_static_profile", lambda *a, **k: profiles["current"]
+    )
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="static", apk="/tmp/app.apk"),
+        store=store,
+        device=FakeDevice(),
+    )
+    svc.run_static()
+    sid = svc.state.session_id
+
+    state = store.load(sid)
+    state.stage = "full"
+    state.results = {"anti_root": {"is_rooted": False}}
+    state.reports = {
+        "report_json": str(store.write_json(state, "report.json", {})),
+        "summary_json": str(store.write_json(state, "summary.json", {})),
+        "report_html": str(store.write_text(state, "report.html", "old")),
+        "static_json": str(store.write_json(state, "static.json", {})),
+    }
+    store.write_json(state, "checks/anti_root.json", {"is_rooted": False})
+    store.save(state)
+    svc.state = state
+
+    profiles["current"] = {
+        "available": True,
+        "engine": "builtin",
+        "apk": {"sha256": "new"},
+        "summary": {"vectors": {}},
+    }
+    svc.run_static()
+    final = store.load(sid)
+    session_dir = Path(final.directory)
+
+    assert final.stage == "full"
+    assert final.results == {}
+    assert final.invalidations
+    assert set(final.reports) == {"static_json"}
+    assert not (session_dir / "report.json").exists()
+    assert not (session_dir / "report.html").exists()
+    assert not (session_dir / "summary.json").exists()
+    assert list((session_dir / "checks").glob("*.json")) == []
+    # O static.json é o novo perfil, não o antigo.
+    assert json.loads((session_dir / "static.json").read_text())["apk"][
+        "sha256"
+    ] == "new"
+
+
+def test_old_errors_do_not_poison_successful_run(tmp_path, monkeypatch):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.errors = [{
+        "check": "anti_root",
+        "error": "falha antiga",
+        "code": "check_error",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+    }]
+    state.status = "failed"
+    store.save(state)
+
+    monkeypatch.setattr(RaspilotService, "_run_checks", _fake_results)
+    config = _config(tmp_path, stage="full", session_id=state.session_id)
+    svc = RaspilotService.resume(config, store=store, device=FakeDevice())
+    svc.run_dynamic()
+
+    saved = store.load(state.session_id)
+    payload = store.status_payload(saved)
+    assert saved.status == "succeeded"
+    assert payload["error_code"] is None
+    assert payload["errors"] == []
+
+
+def test_status_payload_filters_errors_from_previous_run(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "succeeded"
+    state.errors = [{
+        "check": "anti_frida",
+        "error": "antiga",
+        "code": "check_error",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+    }]
+    state.progress = {"run_id": "run-atual"}
+    store.save(state)
+
+    payload = store.status_payload(store.load(state.session_id))
+    assert payload["errors"] == []
+    assert payload["error_code"] is None
+
+
+def test_resume_refreshes_state_config_for_mcp_reuse(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="detect", window=1), store=store
+    )
+    sid = svc.state.session_id
+
+    resumed = RaspilotService.resume(
+        _config(
+            tmp_path,
+            stage="detect",
+            session_id=sid,
+            window=9,
+            js_runtime="v8",
+        ),
+        store=store,
+    )
+    saved = store.load(sid)
+    assert saved.config["window"] == 9
+    assert saved.config["js_runtime"] == "v8"
+    assert saved.config["package"] == "com.example.app"
+    assert saved.metadata["config_synced_at"]
+    # Campos de identidade não são sobrescritos pela configuração.
+    assert saved.session_id == sid
+
+
+def test_cancel_request_is_not_cleared_by_one_shot_run(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.stage = "detect"
+    state.status = "pending"
+    state.results = {"anti_root": {"is_rooted": False}}
+    store.save(state)
+    assert store.request_cancel(state) is True
+    state.status = "succeeded"
+    store.save(state)
+
+    svc = RaspilotService.resume(
+        _config(tmp_path, stage="detect", session_id=state.session_id),
+        store=store,
+        device=FakeDevice(),
+    )
+    with pytest.raises(RunCancelled):
+        svc.run_check("anti_frida")
+
+    saved = store.load(state.session_id)
+    assert saved.results == {"anti_root": {"is_rooted": False}}
+    assert saved.cancel_requested is True
+    assert saved.status == "succeeded"
+
+
+def test_run_repack_refuses_cancelled_session_without_consuming_token(
+    tmp_path, monkeypatch
+):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.device = {"serial": "SER1"}
+    store.request_cancel(state)
+    state.status = "succeeded"
+    store.save(state)
+    pending = store.request_action(
+        state, "repack", {"variants": ["dex"]}, device="SER1"
+    )
+
+    monkeypatch.setattr(
+        RaspilotService,
+        "_run_repack",
+        lambda *a, **k: pytest.fail("repack não deveria executar"),
+    )
+    svc = RaspilotService.resume(
+        _config(tmp_path, stage="detect", session_id=state.session_id),
+        store=store,
+        device=FakeDevice(),
+    )
+    with pytest.raises(RunCancelled):
+        svc.run_repack(pending["token"], variants=["dex"])
+    assert store.load(state.session_id).pending_action is not None
+
+
+def test_run_static_refuses_cancelled_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        service_mod,
+        "build_static_profile",
+        lambda *a, **k: pytest.fail("não deveria analisar sessão cancelada"),
+    )
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    store.request_cancel(state)
+    svc = RaspilotService.resume(
+        _config(
+            tmp_path,
+            stage="static",
+            apk="/tmp/app.apk",
+            session_id=state.session_id,
+        ),
+        store=store,
+        device=FakeDevice(),
+    )
+    with pytest.raises(RunCancelled):
+        svc.run_static()
+    assert store.load(state.session_id).status == "pending"
+    assert store.load(state.session_id).cancel_requested is True
+
+
 def test_report_stage_regenerates_without_device(tmp_path, monkeypatch):
     monkeypatch.setattr(RaspilotService, "_run_checks", _fake_results)
     config = _config(tmp_path, stage="full")
@@ -649,6 +949,27 @@ def test_status_payload_exposes_skip_and_error_codes(tmp_path):
     assert payload["checks"]["anti_frida"]["outcome"] == "error"
     assert payload["errors"][0]["code"] == "check_error"
     assert payload["error_code"] == "check_error"
+
+
+def test_status_payload_outcome_follows_report_status(tmp_path):
+    """Um check reportado como SKIP não aparece como ``ok`` no status."""
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.results = {
+        "anti_hooking": {
+            "protection_detected": True,
+            "bypass_successful": None,
+        }
+    }
+    summary = store.write_json(
+        state, "summary.json", {"anti_hooking": {"status": "SKIP"}}
+    )
+    state.reports = {"summary_json": str(summary)}
+    store.save(state)
+
+    payload = store.status_payload(store.load(state.session_id))
+    assert payload["checks"]["anti_hooking"]["status"] == "SKIP"
+    assert payload["checks"]["anti_hooking"]["outcome"] == "skipped"
 
 
 def test_run_check_preserves_previous_results_and_stage(tmp_path, monkeypatch):

@@ -22,13 +22,15 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from avd_manager import AvdConfig, AvdManager
@@ -43,11 +45,13 @@ from checks.combined import run_combined_bypass, run_combined_observation
 from checks.ssl_pinning import SSLPinningCheck
 from checks.static import build_static_profile
 from checks.static.engine import apk_digest
-from device_manager import DeviceManager
+from device_manager import TOOL_VERSION, DeviceManager
 from instrumentation import XposedManager
 from reporter import Reporter
 from script_loader import safe_detach, set_js_runtime
 from sessions import (
+    SECRET_CONFIG_KEYS,
+    STAGE_ORDER,
     SessionBusy,
     SessionConfirmationError,
     SessionError,
@@ -368,6 +372,45 @@ class RaspilotService:
         if state is not None:
             self.static_profile = state.static
 
+    def _sync_state_config(self) -> None:
+        """Atualiza ``state.config``/``metadata`` com a configuração atual.
+
+        O MCP reconstrói ``RunConfig`` a partir de ``state.config`` em
+        ``run_check``/``test_repack``; sem esta sincronização, uma
+        retomada com ``--js-runtime``/``--window`` novos continuaria
+        usando os valores gravados na criação da sessão.
+
+        Campos imutáveis (identidade): ``session_id``, ``package``,
+        ``created_at``, ``schema_version`` e ``directory``. Eles nunca
+        são sobrescritos por esta sincronização.
+        """
+        if self.state is None:
+            return
+        data = (
+            asdict(self.config)
+            if hasattr(self.config, "__dataclass_fields__")
+            else dict(self.config or {})
+        )
+        for key in SECRET_CONFIG_KEYS:
+            data.pop(key, None)
+        # Identidade da sessão é autoritativa no estado, não no config.
+        data["package"] = self.state.package
+        data["session_id"] = self.state.session_id
+        data["state_dir"] = data.get("state_dir") or str(
+            getattr(self.store, "root", "") or ""
+        )
+        merged = {**(self.state.config or {}), **data}
+        for key in SECRET_CONFIG_KEYS:
+            merged.pop(key, None)
+        self.state.config = merged
+        metadata = dict(self.state.metadata or {})
+        metadata.update({
+            "tool_name": "RASPilot",
+            "tool_version": TOOL_VERSION,
+            "config_synced_at": self._now(),
+        })
+        self.state.metadata = metadata
+
     # -- fábricas -------------------------------------------------------
     @classmethod
     def create(
@@ -421,13 +464,18 @@ class RaspilotService:
         serial = (state.device or {}).get("serial")
         if not config.device_id and serial and serial != "unknown":
             config.device_id = serial
-        return cls(
+        service = cls(
             config,
             device=device,
             progress=progress,
             store=store,
             state=state,
         )
+        # A sessão retomada passa a refletir a configuração efetivamente
+        # usada nesta execução (o MCP lê ``state.config`` depois).
+        service._sync_state_config()
+        store.save(state)
+        return service
 
     def request_cancel(self) -> None:
         """Solicita cancelamento entre dois checks.
@@ -584,9 +632,13 @@ class RaspilotService:
             "heartbeat_at": now,
             "updated_at": now,
             "current_check": None,
+            # Identidade da execução: erros antigos não contam para o
+            # ``error_code`` desta run.
+            "run_id": f"{now}:{self.state.session_id}",
         }
         if total is not None:
             self.state.progress["total"] = total
+        self._sync_state_config()
         self.store.save(self.state)
 
     def _cancel_requested_on_disk(self) -> bool:
@@ -601,6 +653,15 @@ class RaspilotService:
             self.state.cancel_requested = True
             return True
         return False
+
+    def _cancelled(self) -> bool:
+        """``True`` se o cancelamento foi pedido local ou externamente."""
+        return self._cancel.is_set() or self._cancel_requested_on_disk()
+
+    def _raise_if_cancelled(self, label: str) -> None:
+        """Levanta :class:`RunCancelled` quando já há pedido de parada."""
+        if self._cancelled():
+            raise RunCancelled(f"execução cancelada: {label}")
 
     # -- utilidades ----------------------------------------------------
     @staticmethod
@@ -785,6 +846,51 @@ class RaspilotService:
             self.progress.warning(f"Estático: {reason}")
         return profile
 
+    # -- invalidação de artefatos --------------------------------------
+    def _clear_report_artifacts(self, state: SessionState) -> None:
+        """Remove relatórios/checks de uma execução que deixou de valer.
+
+        Os caminhos anunciados em ``state.reports`` são zerados junto com
+        os arquivos, para que ``status``/MCP não apontem para um
+        ``report.html``/``static.json`` antigo depois da troca do APK.
+        """
+        if self.store is None:
+            return
+        for name in ("report.json", "summary.json", "report.html", "static.json"):
+            with contextlib.suppress(OSError):
+                self.store.path(state, name).unlink()
+        for sub in ("checks", "artifacts"):
+            directory = self.store.path(state, sub)
+            if not directory.is_dir():
+                continue
+            for child in directory.iterdir():
+                with contextlib.suppress(OSError):
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink()
+        state.reports = {}
+        # Metadados de execução dinâmica (pid, baseline, hashes) não
+        # descrevem mais o APK atual.
+        state.run_context = {}
+
+    def _invalidate_dynamic_results(self, state: SessionState, reason: str) -> None:
+        """Invalida resultados dinâmicos sem regredir a etapa da sessão."""
+        state.invalidations.append({
+            "reason": reason,
+            "timestamp": self._now(),
+        })
+        state.results = {}
+        state.timings = {}
+        state.skips = {}
+        self._clear_report_artifacts(state)
+        # Etapas dinâmicas (bypass/full) são preservadas: o APK mudou,
+        # mas a sessão alcançou aquele estágio e não pode "regredir" para
+        # static. Sessões created/static/detect voltam ao estágio
+        # estático, que é o único dado ainda válido.
+        if STAGE_ORDER.get(state.stage, 0) <= STAGE_ORDER["detect"]:
+            state.stage = "static"
+
     # -- estágio estático ---------------------------------------------
     def run_static(self) -> StaticResult:
         """Executa somente o perfil estático (sem Frida/spawn).
@@ -793,6 +899,10 @@ class RaspilotService:
         puxar o APK. Retorna o perfil sem gravar arquivo — a persistência
         é responsabilidade do CLI/sessão.
         """
+        # A operação é de uma única etapa: um cancelamento já pedido
+        # (por este processo ou por outro) não pode ser apagado no start.
+        if self._cancelled():
+            raise RunCancelled("execução cancelada antes do estágio estático")
         if self.state is not None and self.store is not None:
             self._mark_running("static")
         try:
@@ -807,41 +917,53 @@ class RaspilotService:
                 engine=self.config.static_engine,
                 timeout=self.config.static_timeout,
             )
+        except RunCancelled:
+            raise
         except Exception as exc:
             if self.state is not None and self.store is not None:
+                run_id = (self.state.progress or {}).get("run_id")
                 self.state.errors.append({
                     "check": "static",
                     "error": str(exc),
+                    "code": "check_error",
                     "timestamp": self._now(),
+                    **({"run_id": run_id} if run_id else {}),
                 })
                 self.state.status = "failed"
                 self.store.save(self.state)
             raise
+        if self._cancelled():
+            self._cancel.set()
+            if self.state is not None and self.store is not None:
+                self._mark_finished("cancelled")
+            raise RunCancelled("execução cancelada durante o estágio estático")
         self.static_profile = profile
         if self.state is not None and self.store is not None:
             state = self.state
-            previous = (state.apk or {}).get("sha256")
+            previous = (
+                state.apk or (state.static or {}).get("apk") or {}
+            ).get("sha256")
             current = (profile.get("apk") or {}).get("sha256")
-            if previous and current and previous != current and state.results:
-                state.invalidations.append({
-                    "reason": "o perfil estático foi refeito para outro APK",
-                    "timestamp": self._now(),
-                })
-                state.results = {}
-                state.timings = {}
-                state.skips = {}
-                state.stage = "static"
+            if previous and current and previous != current:
+                # O APK mudou: resultados e relatórios da versão anterior
+                # não descrevem mais o alvo. A etapa não regride.
+                self._invalidate_dynamic_results(
+                    state,
+                    "o perfil estático foi refeito para outro APK",
+                )
             if self.device_info:
                 state.device = dict(self.device_info)
             state.static = profile
             state.apk = profile.get("apk")
-            state.stage = "static" if state.stage in ("created", "static") else state.stage
+            state.advance("static")
             state.status = "succeeded"
             state.last_action = "static"
+            static_run_id = (state.progress or {}).get("run_id")
             state.progress = {
                 "stage": "static",
                 "finished_at": self._now(),
                 "updated_at": self._now(),
+                **({"run_id": static_run_id} if static_run_id else {}),
             }
             static_path = self.store.write_json(state, "static.json", profile)
             state.reports["static_json"] = str(static_path)
@@ -926,6 +1048,7 @@ class RaspilotService:
     def save_state(self) -> None:
         """Persiste o estado atual (útil entre chamadas MCP)."""
         if self.state is not None and self.store is not None:
+            self._sync_state_config()
             self.store.save(self.state)
 
     def list_reports(self) -> Dict[str, str]:
@@ -1016,6 +1139,7 @@ class RaspilotService:
             raise SessionStateError(
                 "o repack exige uma sessão (RaspilotService.create/resume)"
             )
+        set_js_runtime(self.config.js_runtime)
         with self._one_shot("run_repack"):
             serial = self._device_serial()
             payload = self.store.confirm_action(
@@ -1056,6 +1180,7 @@ class RaspilotService:
         self, variants: Iterable[str], gadget: Optional[str]
     ) -> dict:
         config = self.config
+        self._raise_if_cancelled("repack")
         self.timings = {}
         self.errors = []
         self._mark_running("repack")
@@ -1124,6 +1249,9 @@ class RaspilotService:
                     "probe": probe,
                     "reports": dict(self.state.reports),
                 }
+        except RunCancelled:
+            self._mark_finished("cancelled")
+            raise
         except Exception as exc:
             self.errors.append({
                 "check": "anti_tampering",
@@ -1180,7 +1308,9 @@ class RaspilotService:
             self.static_profile = static_profile
 
         if self.state is not None:
-            self.state.cancel_requested = False
+            # Um cancelamento já pedido (inclusive por outro processo)
+            # nunca é apagado pelo início de uma execução. Quem quiser
+            # reexecutar deve criar uma nova sessão.
             self.state.mode = config.mode
             self._mark_running(
                 config.stage,
@@ -1295,8 +1425,27 @@ class RaspilotService:
                     f"{label} exige uma execução concluída"
                 )
             _RUNNING_SERVICES[session_id] = self
+        # Sessões canceladas não voltam a executar uma ação avulsa.
+        if fresh.cancel_requested or self._cancelled():
+            with _RUNNING_LOCK:
+                if _RUNNING_SERVICES.get(session_id) is self:
+                    _RUNNING_SERVICES.pop(session_id, None)
+            raise RunCancelled(
+                f"a sessão {session_id} foi cancelada; crie uma nova sessão"
+            )
         try:
             yield fresh
+            # Pedido durante a operação: o cancelamento não é apagado e
+            # o chamador recebe um desfecho explícito, mesmo que a ação
+            # tenha terminado logo antes do pedido.
+            if self._cancelled():
+                if self.state is not None:
+                    self.state.cancel_requested = True
+                    if self.state.status in ("pending", "running"):
+                        self._mark_finished("cancelled")
+                raise RunCancelled(
+                    f"execução cancelada ao final de {label}"
+                )
         finally:
             with _RUNNING_LOCK:
                 if _RUNNING_SERVICES.get(session_id) is self:
@@ -1371,15 +1520,9 @@ class RaspilotService:
         logger.warning("Perfil estático obsoleto: %s", reason)
         self.progress.warning(f"Perfil estático obsoleto: {reason}")
         if self.state is not None:
-            self.state.invalidations.append({
-                "reason": reason,
-                "timestamp": self._now(),
-            })
-            # Resultados dinâmicos anteriores não valem para o APK novo.
-            self.state.results = {}
-            self.state.timings = {}
-            self.state.skips = {}
-            self.state.stage = "static"
+            # Resultados/relatórios dinâmicos não valem para o APK novo,
+            # mas a etapa alcançada não regride.
+            self._invalidate_dynamic_results(self.state, reason)
         self.static_profile = None
         self._ensure_static_profile()
 
@@ -1430,6 +1573,10 @@ class RaspilotService:
             return
         now = self._now()
         self.state.status = status
+        run_id = (self.state.progress or {}).get("run_id")
+        if run_id:
+            for item in self.errors:
+                item.setdefault("run_id", run_id)
         self.state.errors.extend(self.errors)
         self.state.progress = dict(self.state.progress or {})
         self.state.progress["finished_at"] = now
@@ -1438,6 +1585,7 @@ class RaspilotService:
         if status == "cancelled":
             self.state.progress["code"] = "cancelled"
         self.state.updated_at = now
+        self._sync_state_config()
         self.store.save(self.state)
         if status == "succeeded":
             self.store.prune()
@@ -1499,16 +1647,23 @@ class RaspilotService:
 
         report_json = store.write_json(state, "report.json", doc)
         summary_json = store.write_json(state, "summary.json", doc["summary"])
-        state.reports = {
+        # Substitui o catálogo inteiro: entradas ``last_run_*``/HTML de
+        # uma execução anterior não podem sobreviver a um novo run.
+        reports = {
             "report_json": str(report_json),
             "summary_json": str(summary_json),
-            "last_run_json": result.json_path,
+            "last_run_json": result.json_path or str(report_json),
         }
         if result.html_path:
             html = result.reporter.generate_html()
             report_html = store.write_text(state, "report.html", html)
-            state.reports["report_html"] = str(report_html)
-            state.reports["last_run_html"] = result.html_path
+            reports["report_html"] = str(report_html)
+            reports["last_run_html"] = result.html_path
+        else:
+            # ``--json-only``: remove o HTML antigo para não anunciá-lo.
+            with contextlib.suppress(OSError):
+                store.path(state, "report.html").unlink()
+        state.reports = reports
         for check, payload in state.results.items():
             store.write_json(state, f"checks/{check}.json", payload)
         if self.static_profile is not None:
@@ -1547,10 +1702,17 @@ class RaspilotService:
         store = self.store
         report_json = store.write_json(state, "report.json", doc)
         summary_json = store.write_json(state, "summary.json", doc["summary"])
+        previous = dict(state.reports or {})
         reports = {
             "report_json": str(report_json),
             "summary_json": str(summary_json),
         }
+        # A regeneração não é uma execução nova: preserva os caminhos da
+        # última execução real, quando ainda existirem.
+        for key in ("last_run_json", "last_run_html"):
+            value = previous.get(key)
+            if value and Path(value).is_file():
+                reports[key] = value
         html_path = ""
         if write_html:
             html = reporter.generate_html()
@@ -1558,6 +1720,9 @@ class RaspilotService:
                 store.write_text(state, "report.html", html)
             )
             html_path = reports["report_html"]
+        else:
+            with contextlib.suppress(OSError):
+                store.path(state, "report.html").unlink()
         for check, payload in state.results.items():
             store.write_json(state, f"checks/{check}.json", payload)
         if state.static is not None:
@@ -1763,6 +1928,7 @@ class RaspilotService:
                     dm, config.package, config.window,
                     mode=config.mode, no_java=config.no_java,
                     java_timeout=config.java_timeout,
+                    static_profile=self.static_profile,
                 )
 
         self._run_step(
@@ -1872,7 +2038,13 @@ class RaspilotService:
             except Exception:
                 logger.debug("Falha ao encerrar captura de logcat", exc_info=True)
             try:
-                dm.resume_app()
+                if dm.resume_app() is False:
+                    # O alvo pode ter ficado suspenso; o status da
+                    # execução já foi gravado, então só registramos.
+                    logger.warning(
+                        "App não pôde ser retomado no cleanup; "
+                        "estado do processo é inconclusivo"
+                    )
                 safe_detach(self.session)
             except Exception:
                 logger.debug("Falha ao detach da sessão final", exc_info=True)

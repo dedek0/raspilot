@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from unittest import mock
 
-from checks.anti_frida import DETECTION_SCRIPT, AntiFridaCheck, _contains_token
+from checks.anti_frida import (
+    DETECTION_SCRIPT,
+    POST_WINDOW_RECHECK_SECONDS,
+    PRE_RESUME_JAVA_TIMEOUT,
+    AntiFridaCheck,
+    _contains_token,
+)
 from reporter import Reporter
 
 
@@ -178,6 +184,73 @@ class TestDeviceVectors:
         """App que compara blocos procurando o nome é detectado."""
         assert "native_memcmp" in DETECTION_SCRIPT
         assert "bytesContainFrida" in DETECTION_SCRIPT
+
+    def test_detection_script_covers_new_probes(self):
+        """As sondas novas cobrem dual-read, fds, dl_iterate, netlink e dirs."""
+        for marker in (
+            "native_dual_read_maps",
+            "pread64",
+            "readlinkat",
+            "map_files",
+            "dl_iterate_phdr",
+            "native_dl_iterate_phdr_maps_crosscheck",
+            "native_rwx_anonymous_map",
+            "NETLINK_SOCK_DIAG",
+            "native_netlink_sock_diag",
+            "getdents64",
+            "/data/adb/modules",
+            "/data/adb/lspd",
+            "/data/local/tmp",
+            "native_pread_tracerpid",
+            "TracerPid",
+            "Os.listdir",
+        ):
+            assert marker in DETECTION_SCRIPT, f"sonda ausente: {marker}"
+
+    def test_new_probe_payloads_are_bucketed(self):
+        """Sondas fortes contam; varredura genérica de fd/dl fica fora."""
+        check = AntiFridaCheck(mock.MagicMock())
+        strong_methods = (
+            "native_dual_read_maps",
+            "native_fd_symlink_artifact",
+            "native_dl_iterate_phdr_maps_crosscheck",
+            "native_rwx_anonymous_map",
+            "native_netlink_sock_diag",
+            "native_pread_tracerpid",
+        )
+        weak_methods = (
+            "native_fd_symlink_scan",
+            "native_dl_iterate_phdr",
+        )
+        session = FakeSession(messages=[
+            {"type": "send", "payload": {"method": method, "detail": "x"}}
+            for method in strong_methods + weak_methods
+        ] + [
+            {"type": "send", "payload": {
+                "method": "native_dir_scan",
+                "detail": "/data/local/tmp"}},
+        ])
+        with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_frida_detection_in_app(session)
+        assert res["vulnerable"] is False
+        found = " ".join(res["detection_methods_found"])
+        for method in strong_methods:
+            assert method in found
+        for method in weak_methods:
+            assert f"{method}: x" not in res["detection_methods_found"]
+        assert "native_dir_scan" not in found
+
+    def test_frida_package_token_regression(self):
+        """``com.example.frida`` não é evidência de instrumentação."""
+        assert _contains_token(
+            "/data/app/com.example.frida-1/base.apk", "frida",
+            ignore="com.example.frida",
+        ) is False
+        assert _contains_token(
+            "/data/local/tmp/frida-server", "frida"
+        ) is True
+        assert "withoutTargetPackage" in DETECTION_SCRIPT
+        assert "containsToken" in DETECTION_SCRIPT
 
     def test_frida_libraries_detected(self):
         """libfrida-gadget.so no processo é detectada via session."""
@@ -773,6 +846,67 @@ class TestBypassPhase:
         ]
         assert java_calls
         assert java_calls[0].get("with_java_bridge") is True
+
+    def test_bypass_attempts_pre_resume_boot_java(self):
+        """A fase Java boot é tentada antes do resume, sem bloquear o fluxo."""
+        dm = mock.MagicMock()
+        dm.logcat_mark = None
+        dm.last_spawn_package = "com.example.app"
+        dm.last_spawn_pid = 321
+        dm.is_app_alive.return_value = True
+        check = AntiFridaCheck(dm, mode="bypass", no_java=False)
+        order = []
+        dm.resume_app.side_effect = lambda: order.append("resume")
+
+        def fake_load_file(session, path, on_message=None, **kwargs):
+            order.append(kwargs.get("name") or path)
+            return object()
+
+        with mock.patch(
+            "checks.anti_frida.load_stealth", return_value=[]
+        ), mock.patch(
+            "checks.anti_frida.load_script_file", side_effect=fake_load_file
+        ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch("checks.anti_frida.POST_WINDOW_RECHECK_SECONDS", 0.0):
+            result = check.attempt_bypass("com.example.app", window=1)
+        assert "raspilot-frida-bypass-boot" in order
+        assert order.index("raspilot-frida-bypass-boot") < order.index("resume")
+        assert result["boot_java_loaded"] is True
+        assert result["boot_java_error"] is None
+
+    def test_boot_java_failure_falls_back_to_post_resume(self):
+        """Falha na fase boot não impede a fase Java pós-resume."""
+        dm = mock.MagicMock()
+        dm.logcat_mark = None
+        dm.last_spawn_package = "com.example.app"
+        dm.last_spawn_pid = 321
+        dm.is_app_alive.return_value = True
+        check = AntiFridaCheck(dm, mode="bypass", no_java=False)
+        calls = []
+
+        def fake_load_file(session, path, on_message=None, **kwargs):
+            name = kwargs.get("name") or path
+            calls.append(name)
+            if name == "raspilot-frida-bypass-boot":
+                raise RuntimeError("bridge ainda não pronta")
+            return object()
+
+        with mock.patch(
+            "checks.anti_frida.load_stealth", return_value=[]
+        ), mock.patch(
+            "checks.anti_frida.load_script_file", side_effect=fake_load_file
+        ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch("checks.anti_frida.POST_WINDOW_RECHECK_SECONDS", 0.0):
+            result = check.attempt_bypass("com.example.app", window=1)
+        assert "raspilot-frida-bypass-java" in calls
+        assert result["boot_java_loaded"] is False
+        assert "bridge ainda não pronta" in result["boot_java_error"]
+        assert result["java_load_error"] is None
+
+    def test_post_window_grace_is_bounded_and_long_enough(self):
+        """Kills assíncronos têm uma janela de graça de 3–5s."""
+        assert 3.0 <= POST_WINDOW_RECHECK_SECONDS <= 5.0
+        assert 0.0 < PRE_RESUME_JAVA_TIMEOUT <= 5.0
 
     def test_death_during_bypass_is_resistance(self):
         dm = mock.MagicMock()

@@ -16,6 +16,7 @@ Marca: RASPilot — Piloto Automático de Auditoria RASP para Android.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from typing import Callable, Dict, List, Optional, Tuple
@@ -101,6 +102,11 @@ def load_stealth(
     for path, name in scripts:
         reps = dict(replacements or {})
         reps["__RASPILOT_JAVA_ONLY__"] = "true" if java_only else "false"
+        # A camada nativa compara tokens em caminhos de /proc. O package do
+        # próprio alvo precisa ser removido dessa comparação, senão um nome
+        # contendo "frida"/"gadget" faria o app esconder o próprio path.
+        package = str(reps.get("__RASPILOT_PACKAGE_NAME__") or "")
+        reps["__RASPILOT_PACKAGE_QUOTED__"] = json.dumps(package)
         try:
             script = load_script_file(
                 session,

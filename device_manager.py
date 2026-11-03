@@ -1513,20 +1513,32 @@ class DeviceManager:
         self.run_shell(f"am force-stop {package_name}", timeout=10)
         time.sleep(0.5)
 
-        pid = None
+        def _attempt_spawn(target_device):
+            """Spawna e anexa uma vez; devolve ``(pid, session)``."""
+            spawned_pid = None
+            try:
+                spawned_pid = target_device.spawn([package_name])
+                return spawned_pid, target_device.attach(spawned_pid)
+            except Exception:
+                # Se o spawn aconteceu mas o attach falhou, o processo
+                # ficaria suspenso para sempre. Retoma antes de propagar.
+                if spawned_pid is not None:
+                    try:
+                        target_device.resume(spawned_pid)
+                    except Exception:
+                        logger.debug(
+                            "Falha ao retomar pid %s após erro de attach",
+                            spawned_pid,
+                            exc_info=True,
+                        )
+                raise
+
         try:
-            pid = device.spawn([package_name])
-            session = device.attach(pid)
+            pid, session = _attempt_spawn(device)
         except Exception as exc:  # frida raising frida.core.ExecutableNotFoundError etc.
-            # Se o spawn aconteceu mas o attach falhou, o processo ficaria
-            # suspenso para sempre. Retoma para não travar o alvo.
-            if pid is not None:
-                try:
-                    device.resume(pid)
-                except Exception:
-                    logger.debug("Falha ao retomar pid %s após erro de attach", pid, exc_info=True)
             # O servidor pode ter morrido durante o spawn (anti-Frida):
-            # revalida sem mascarar o erro original do spawn.
+            # revalida sem mascarar o erro original do spawn e tenta uma
+            # única vez com um servidor recém-verificado.
             self._invalidate_frida_health()
             try:
                 self._refresh_frida_health(force=True)
@@ -1535,7 +1547,13 @@ class DeviceManager:
                     "frida-server não pôde ser restaurado após falha de spawn: %s",
                     health_exc,
                 )
-            raise FridaSetupError(f"Falha ao spawna {package_name}: {exc}") from exc
+            try:
+                device = self._frida_device()
+                pid, session = _attempt_spawn(device)
+            except Exception as retry_exc:
+                raise FridaSetupError(
+                    f"Falha ao spawna {package_name}: {retry_exc}"
+                ) from retry_exc
         self.last_spawn_pid = pid
         self.last_spawn_package = package_name
         if resume:
@@ -1546,23 +1564,33 @@ class DeviceManager:
         logger.info("App spawna (pid=%s), sessão anexada", pid)
         return session
 
-    def resume_app(self) -> None:
+    def resume_app(self) -> bool:
         """Retoma um processo deixado suspenso por ``spawn_app(resume=False)``.
 
-        Idempotente: se não há retomada pendente, é um no-op.
+        Idempotente: se não há retomada pendente, é um no-op bem-sucedido.
+        A retomada pendente só é limpa **depois** do sucesso; se o resume
+        falhar, o chamador pode tentar de novo ou marcar o resultado como
+        inconclusivo (o processo pode continuar suspenso).
 
         Returns:
-            None.
+            ``True`` se não há pendência ou se o resume funcionou;
+            ``False`` se a retomada falhou.
         """
         if self._pending_resume is None:
-            return
+            return True
         device, pid = self._pending_resume
-        self._pending_resume = None
         try:
             device.resume(pid)
-            logger.debug("Processo %s retomado", pid)
         except Exception:
-            logger.warning("Falha ao retomar pid %s", pid, exc_info=True)
+            logger.warning(
+                "Falha ao retomar pid %s; retomada permanece pendente",
+                pid,
+                exc_info=True,
+            )
+            return False
+        self._pending_resume = None
+        logger.debug("Processo %s retomado", pid)
+        return True
 
     def attach_app(self, package_name: str) -> "frida.core.Session":
         """Anexa a um processo do app já em execução.

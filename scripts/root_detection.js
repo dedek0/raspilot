@@ -17,8 +17,12 @@ var RASPILOT_JAVA_ONLY = (typeof __RASPILOT_JAVA_ONLY__ !== 'undefined')
 var ROOT_PATHS = [
     '/system/bin/su', '/system/xbin/su', '/sbin/su', '/vendor/bin/su',
     '/data/local/su', '/data/local/bin/su', '/data/local/xbin/su',
+    '/debug_ramdisk/su',
     '/system/app/Superuser.apk', '/system/xbin/daemonsu',
     '/data/adb/magisk', '/sbin/.magisk', '/system/bin/magisk',
+    '/data/adb/modules', '/data/adb/ksu', '/data/adb/ksu/bin/ksud',
+    '/data/adb/ksud', '/data/adb/ap', '/data/adb/ap/bin/apd',
+    '/proc/1/mountinfo',
     '/system/bin/busybox', '/system/xbin/busybox'
 ];
 
@@ -36,7 +40,8 @@ var ROOT_PACKAGES = [
 
 var ROOT_TOKENS = [
     'magisk', 'superuser', 'busybox', 'rootbeer', 'test-keys',
-    'daemonsu', 'rootcloak'
+    'daemonsu', 'rootcloak', 'apatch', 'kernelsu', 'ksud',
+    'debug_ramdisk', 'mountinfo'
 ];
 
 function report(method, detail) {

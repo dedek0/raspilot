@@ -417,6 +417,10 @@ def _bypass_entry(trace: List[dict], check_name: str, result: dict) -> None:
 
     if details.get("blocked"):
         outcome = "blocked"
+    elif details.get("error") and details.get("success") is None:
+        # Um erro explícito é mais informativo que "inconclusivo":
+        # o bypass não falhou em silêncio, ele falhou com causa.
+        outcome = "error"
     elif details.get("inconclusive"):
         outcome = "inconclusive"
     elif details.get("success") is True:
@@ -435,8 +439,14 @@ def _bypass_entry(trace: List[dict], check_name: str, result: dict) -> None:
     reported_bypass = result.get("bypass_successful")
     if reported_bypass is None and reason:
         # "Bloqueado" é a evidência mais forte quando o app encerra
-        # durante o probe; não rebaixe para inconclusivo.
-        outcome = "blocked" if details.get("blocked") else "inconclusive"
+        # durante o probe; um erro explícito também não pode virar
+        # "inconclusivo".
+        if details.get("blocked"):
+            outcome = "blocked"
+        elif details.get("error"):
+            outcome = "error"
+        else:
+            outcome = "inconclusive"
     elif reported_bypass is True:
         outcome = "success"
     elif reported_bypass is False:

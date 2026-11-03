@@ -67,6 +67,91 @@ class TestDeviceContext:
         assert res["detected"] is True
         assert "/dev/qemu_pipe" in res["evidence"]
 
+    def test_files_ordinary_paths_not_emulator(self, fake_dm_factory):
+        """Arquivos comuns não viram artefato de emulador."""
+        dm = fake_dm_factory({
+            "ls /dev/qemu_pipe 2>/dev/null": "/dev/random",
+            "/sys/class/input": "gpio-keys\nvolume-up\n",
+        })
+        res = AntiEmulatorCheck(dm).check_emulator_files()
+        assert res["detected"] is False
+
+    def test_input_device_name_marks_emulator(self, fake_dm_factory):
+        """Nome de input goldfish/ranchu denuncia emulador."""
+        dm = fake_dm_factory({
+            "/sys/class/input": "goldfish-keyboard\n",
+        })
+        res = AntiEmulatorCheck(dm).check_emulator_files()
+        assert res["detected"] is True
+        assert any("goldfish" in item for item in res["evidence"])
+
+    def test_props_egl_and_characteristics(self, fake_dm_factory):
+        """ro.hardware.egl=emulation e characteristics=emulator são decisivos."""
+        dm = fake_dm_factory({
+            "ro.hardware.egl": "emulation",
+            "ro.hardware": "qcom",
+            "ro.build.characteristics": "emulator,phone",
+            "ro.kernel.qemu": "",
+            "ro.boot.qemu": "",
+        })
+        res = AntiEmulatorCheck(dm).check_emulator_props()
+        assert res["detected"] is True
+        assert any("ro.hardware.egl" in item for item in res["evidence"])
+        assert any("ro.build.characteristics" in item for item in res["evidence"])
+
+    def test_props_physical_egl_characteristics_not_emulator(self, fake_dm_factory):
+        """EGL/characteristics de aparelho físico não são evidência."""
+        dm = fake_dm_factory({
+            "ro.hardware.egl": "swiftshader",
+            "ro.hardware": "qcom",
+            "ro.build.characteristics": "phone",
+            "ro.kernel.qemu": "",
+            "ro.boot.qemu": "",
+        })
+        res = AntiEmulatorCheck(dm).check_emulator_props()
+        assert res["detected"] is False
+
+    def test_cpuinfo_goldfish_is_emulator(self, fake_dm_factory):
+        """/proc/cpuinfo com hardware goldfish/ranchu é decisivo."""
+        dm = fake_dm_factory({
+            "cat /proc/cpuinfo 2>/dev/null": (
+                "processor : 0\nHardware : goldfish_arm64\n"
+            ),
+        }, abi="arm64-v8a")
+        res = AntiEmulatorCheck(dm).check_cpu_architecture()
+        assert res["detected"] is True
+        assert "goldfish" in res["cpuinfo_markers"]
+
+    def test_cpuinfo_physical_is_not_emulator(self, fake_dm_factory):
+        """cpuinfo de hardware real não é evidência de emulador."""
+        dm = fake_dm_factory({
+            "cat /proc/cpuinfo 2>/dev/null": (
+                "processor : 0\nHardware : Qualcomm Technologies\n"
+            ),
+        }, abi="arm64-v8a")
+        res = AntiEmulatorCheck(dm).check_cpu_architecture()
+        assert res["detected"] is False
+
+    def test_abi_cross_check_mismatch_is_emulator(self, fake_dm_factory):
+        """Build.CPU_ABI fora da abilist denuncia inconsistência de spoof."""
+        dm = fake_dm_factory({
+            "ro.product.cpu.abilist": "arm64-v8a,armeabi-v7a",
+            "ro.product.cpu.abi": "x86_64",
+        }, abi="arm64-v8a")
+        res = AntiEmulatorCheck(dm).check_cpu_architecture()
+        assert res["detected"] is True
+        assert res["abi_mismatch"] is True
+
+    def test_abi_cross_check_consistent_is_not_emulator(self, fake_dm_factory):
+        """ABI primária igual ao primeiro item da abilist é consistente."""
+        dm = fake_dm_factory({
+            "ro.product.cpu.abilist": "arm64-v8a,armeabi-v7a",
+            "ro.product.cpu.abi": "arm64-v8a",
+        }, abi="arm64-v8a")
+        res = AntiEmulatorCheck(dm).check_cpu_architecture()
+        assert res["detected"] is False
+        assert res["abi_mismatch"] is False
+
     def test_cpu_x86_is_emulator_hint(self, avd_dm):
         """x86_64 sem Chromebook é indício de emulador."""
         res = AntiEmulatorCheck(avd_dm).check_cpu_architecture()
@@ -545,6 +630,87 @@ class TestMaskAdaptation:
         replacements = check._script_replacements("mask")
         assert replacements["__RASPILOT_EMU_DEVICE_IS_EMULATOR__"] == "true"
 
+    def test_physical_replacements_keep_real_identity(self, clean_dm):
+        """Físico: ABI real, build type user e serial/bootloader vazios."""
+        replacements = AntiEmulatorCheck(clean_dm)._script_replacements("mask")
+        assert replacements["__RASPILOT_EMU_DEVICE_IS_EMULATOR__"] == "false"
+        assert replacements["__RASPILOT_EMU_ABI__"] == '"arm64-v8a"'
+        assert replacements["__RASPILOT_EMU_BUILD_TYPE__"] == '"user"'
+        assert replacements["__RASPILOT_EMU_SERIAL__"] == '""'
+        assert replacements["__RASPILOT_EMU_BOOTLOADER__"] == '""'
+        for forbidden in ('"x86_64"', '"userdebug"', '"unknown"'):
+            assert replacements["__RASPILOT_EMU_ABI__"] != forbidden
+            assert replacements["__RASPILOT_EMU_BUILD_TYPE__"] != forbidden
+            assert replacements["__RASPILOT_EMU_SERIAL__"] != forbidden
+            assert replacements["__RASPILOT_EMU_BOOTLOADER__"] != forbidden
+
+    def test_avd_replacements_apply_emulator_profile(self, avd_dm):
+        """AVD: ABI/build/serial de emulador entram no perfil de máscara."""
+        replacements = AntiEmulatorCheck(avd_dm)._script_replacements("mask")
+        assert replacements["__RASPILOT_EMU_DEVICE_IS_EMULATOR__"] == "true"
+        assert replacements["__RASPILOT_EMU_ABI__"] == '"x86_64"'
+        assert replacements["__RASPILOT_EMU_BUILD_TYPE__"] == '"userdebug"'
+        assert replacements["__RASPILOT_EMU_SERIAL__"] == '"unknown"'
+        assert replacements["__RASPILOT_EMU_BOOTLOADER__"] == '"unknown"'
+
+    def test_physical_rendered_mask_does_not_inject_identity(self, clean_dm):
+        """Físico: o render não injeta x86_64/userdebug/unknown."""
+        from checks.anti_emulator import SPOOF_SCRIPT
+        from script_loader import render_script
+
+        replacements = AntiEmulatorCheck(clean_dm)._script_replacements("mask")
+        with open(SPOOF_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        rendered = render_script(source, replacements)
+        assert "ADAPTIVE_MASK" in rendered
+        assert "mask adaptativo: dispositivo físico" in rendered
+        assert "'ro.product.cpu.abi': \"x86_64\"" not in rendered
+        assert "'ro.build.type': \"userdebug\"" not in rendered
+        assert "'ro.serialno': \"unknown\"" not in rendered
+        assert "TYPE: \"userdebug\"" not in rendered
+        assert "SERIAL: \"unknown\"" not in rendered
+        assert "'ro.product.cpu.abi': \"arm64-v8a\"" in rendered
+        assert 'CPU_ABI: "arm64-v8a"' in rendered
+
+    def test_physical_build_model_fingerprint_guard(self, clean_dm):
+        """Físico: MODEL/FINGERPRINT só seriam trocados após o guard."""
+        from checks.anti_emulator import SPOOF_SCRIPT
+        from script_loader import render_script
+
+        replacements = AntiEmulatorCheck(clean_dm)._script_replacements("mask")
+        with open(SPOOF_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        rendered = render_script(source, replacements)
+        assert "MODEL: 'sdk_gphone64_x86_64'" in rendered
+        assert "'ro.build.fingerprint': EMU.FINGERPRINT" in rendered
+        build_start = rendered.index("function hookBuildFields()")
+        guard = rendered.index(
+            "mask adaptativo: Build real preservado", build_start
+        )
+        apply = rendered.index("Object.keys(EMU).forEach", build_start)
+        assert build_start < guard < apply
+        # O guard de main também impede qualquer hook de spoof no físico.
+        main_guard = rendered.index(
+            "mask adaptativo: dispositivo físico — nenhum spoof aplicado"
+        )
+        native_call = rendered.index("hookNative();", main_guard)
+        assert main_guard < native_call
+
+    def test_avd_rendered_mask_has_consistent_cpu_abi(self, avd_dm):
+        """AVD: Build.CPU_ABI e ro.product.cpu.abi usam a mesma ABI."""
+        from checks.anti_emulator import SPOOF_SCRIPT
+        from script_loader import render_script
+
+        replacements = AntiEmulatorCheck(avd_dm)._script_replacements("mask")
+        with open(SPOOF_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        rendered = render_script(source, replacements)
+        assert "'ro.product.cpu.abi': \"x86_64\"" in rendered
+        assert "CPU_ABI: \"x86_64\"" in rendered
+        assert "CPU_ABI2: ''" in rendered
+        assert "TYPE: \"userdebug\"" in rendered
+        assert "SERIAL: \"unknown\"" in rendered
+
     def test_script_preserves_physical_values(self, clean_dm):
         from checks.anti_emulator import SPOOF_SCRIPT
         from script_loader import render_script
@@ -574,6 +740,31 @@ class TestMaskAdaptation:
             "Os.access", "Os.stat",
         ):
             assert token in source, token
+
+    def test_fdopen_and_java_open_coverage_present(self):
+        """Cobertura nativa/Java de fdopen/stat/open/openat."""
+        from checks.anti_emulator import SPOOF_SCRIPT
+
+        with open(SPOOF_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        for token in (
+            "emulatorFds", "hookNativeFdopen", "native.fdopen",
+            "trackEmulatorFd", "forgetFd",
+            "Os.lstat", "Os.open", "Build.CPU_ABI",
+        ):
+            assert token in source, token
+
+    def test_generic_crash_stays_unclassified(self, clean_dm):
+        """Crash genérico continua inconclusivo, sem reação anti-emulador."""
+        logcat = {
+            "available": True,
+            "categories": {},
+            "death": {"detected": True, "kind": "crash", "signal": "SIGSEGV"},
+        }
+        res = AntiEmulatorCheck(clean_dm)._classify_death(
+            logcat, {"available": True, "alive_at_end": True}, False
+        )
+        assert res == "unclassified_death"
 
 
 class _EmuModule:

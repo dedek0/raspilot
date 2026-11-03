@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -153,6 +154,92 @@ def test_iniciar_rejeita_stage_bypass_e_check_desconhecido(tmp_path):
         )
 
 
+def test_run_check_uses_config_device_when_state_has_none(tmp_path):
+    """Device da sessão: ``state.device`` → ``state.config['device_id']``."""
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create(
+        "com.example.app", {"device_id": "SER-CONFIG"}
+    )
+    state.status = "succeeded"
+    store.save(state)
+
+    captured = {}
+
+    class StubService:
+        def __init__(self, config, loaded):
+            self.config = config
+            self.state = loaded
+
+        def run_check(self, check, mode=None):
+            captured["config"] = self.config
+            return {}
+
+    def factory(config, session_store, resume):
+        assert resume is True
+        return StubService(
+            config, session_store.load(config.session_id)
+        )
+
+    tools = RaspilotTools(store=store, service_factory=factory, device_id="IGNORED")
+    tools.executar_check(state.session_id, "anti_root")
+    assert captured["config"].device_id == "SER-CONFIG"
+
+
+def test_run_check_requires_device_from_state(tmp_path):
+    """Sem state.device e sem config.device_id, falha com device_required."""
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "succeeded"
+    store.save(state)
+    tools = RaspilotTools(store=store, device_id="SER1")
+
+    with pytest.raises(ToolDeviceRequired):
+        tools.executar_check(state.session_id, "anti_root")
+
+
+def test_run_check_validates_mode_enum(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "succeeded"
+    store.save(state)
+    tools = RaspilotTools(store=store, device_id="SER1")
+
+    with pytest.raises(ToolError) as excinfo:
+        tools.executar_check(state.session_id, "anti_root", mode="turbo")
+    assert excinfo.value.code == "invalid_argument"
+
+
+def test_repack_validates_variants_enum(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.device = {"serial": "SER1"}
+    state.status = "succeeded"
+    store.save(state)
+    tools = RaspilotTools(store=store, device_id="SER1")
+
+    with pytest.raises(ToolError) as excinfo:
+        tools.testar_repack(state.session_id, variants=["inexistente"])
+    assert excinfo.value.code == "invalid_argument"
+    assert "variantes" in str(excinfo.value)
+
+
+def test_get_report_applies_computed_timeout(tmp_path, monkeypatch):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    report = store.write_json(state, "report.json", {"summary": {}})
+    state.reports = {"report_json": str(report)}
+    store.save(state)
+    tools = RaspilotTools(store=store, device_id="SER1")
+
+    class StuckExecutor:
+        def submit(self, *_args, **_kwargs):
+            return Future()
+
+    monkeypatch.setattr(tools, "_executor", StuckExecutor())
+    with pytest.raises(ToolTimeout):
+        tools.obter_relatorio(state.session_id, timeout=0.05)
+
+
 def test_status_e_listar_sessoes(tmp_path):
     store = SessionStore(str(tmp_path / "sessions"))
     state = store.create("com.example.app")
@@ -300,7 +387,10 @@ def test_repack_executa_apos_confirmacao(tmp_path, monkeypatch):
     )
 
     assert result["status"] == "succeeded"
-    assert result["checks"]["anti_tampering"]["outcome"] == "ok"
+    # O ``outcome`` espelha o status do relatório; este probe específico
+    # é reportado como SKIP (observação dinâmica inconclusiva).
+    assert result["checks"]["anti_tampering"]["outcome"] == "skipped"
+    assert result["checks"]["anti_tampering"]["status"] == "SKIP"
     assert result["reports"]["report_json"]
     assert result["summary"]["anti_tampering"]["probe_method"] == "repack"
     assert result["summary"]["anti_tampering"]["bypass"]["method"] == "repack"

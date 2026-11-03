@@ -72,7 +72,10 @@ var EMU = {
     USER: 'android',
     SERIAL: __RASPILOT_EMU_SERIAL__,
     BOOTLOADER: __RASPILOT_EMU_BOOTLOADER__,
-    DISPLAY: 'EMU'
+    DISPLAY: 'EMU',
+    // Cross-check: Build.CPU_ABI precisa acompanhar ro.product.cpu.abi.
+    CPU_ABI: __RASPILOT_EMU_ABI__,
+    CPU_ABI2: ''
 };
 
 // Canais DECISIVOS: a assinatura que nenhum device real apresenta.
@@ -86,7 +89,8 @@ var DECISIVE_BUILD = [
 // (identidade do aparelho, ABI, build interno). Ocultá-los exige
 // instrumentação mais profunda que a de um spoof de propriedades.
 var SECONDARY_BUILD = [
-    'ID', 'HOST', 'TYPE', 'USER', 'SERIAL', 'BOOTLOADER', 'DISPLAY'
+    'ID', 'HOST', 'TYPE', 'USER', 'SERIAL', 'BOOTLOADER', 'DISPLAY',
+    'CPU_ABI', 'CPU_ABI2'
 ];
 
 var EMU_PROPS = {
@@ -285,6 +289,8 @@ function hookNative() {
     hookNativePropertyRead();
     hookNativeFileAccess();
     hookNativeFileStat();
+    hookNativeFdopen();
+    hookNativeClose();
     hookNativeStringSearch();
 }
 
@@ -461,6 +467,24 @@ function hookNativeStringSearch() {
     });
 }
 
+// Descritores abertos para artefatos de emulador. Permite reconhecer
+// fdopen(fd, ...) mesmo quando o fd veio de um open/openat anterior.
+var emulatorFds = {};
+
+function trackEmulatorFd(fd, path) {
+    try {
+        if (fd !== null && fd !== undefined && !ptr(fd).isNull()) {
+            emulatorFds['' + fd] = path;
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+function forgetFd(fd) {
+    try {
+        delete emulatorFds['' + fd];
+    } catch (e) { /* best-effort */ }
+}
+
 // stat/lstat/__statx/open/openat/open64/fopen/opendir — as chamadas que
 // um detector nativo usa para confirmar a existência de um path de
 // emulador. `access` sozinho não cobre quem usa `stat`/`open`.
@@ -469,9 +493,10 @@ function hookNativeFileStat() {
         { name: 'stat', arg: 0, kind: 'int' },
         { name: 'lstat', arg: 0, kind: 'int' },
         { name: '__statx', arg: 1, kind: 'int' },
-        { name: 'open', arg: 0, kind: 'int' },
-        { name: 'openat', arg: 1, kind: 'int' },
-        { name: 'open64', arg: 0, kind: 'int' },
+        { name: 'open', arg: 0, kind: 'int', trackFd: true },
+        { name: 'openat', arg: 1, kind: 'int', trackFd: true },
+        { name: 'open64', arg: 0, kind: 'int', trackFd: true },
+        { name: 'openat64', arg: 1, kind: 'int', trackFd: true },
         { name: 'fopen', arg: 0, kind: 'ptr' },
         { name: 'opendir', arg: 0, kind: 'ptr' }
     ];
@@ -497,21 +522,76 @@ function hookNativeFileStat() {
                     }
                 },
                 onLeave: function (retval) {
-                    if (!this.hide) { return; }
-                    try {
-                        if (spec.kind === 'ptr') {
-                            retval.replace(ptr(0));
-                        } else {
-                            retval.replace(-1);
-                            if (typeof errno !== 'undefined') { errno.value = 2; }
-                        }
-                    } catch (e) { /* best-effort */ }
+                    if (this.hide) {
+                        try {
+                            if (spec.kind === 'ptr') {
+                                retval.replace(ptr(0));
+                            } else {
+                                retval.replace(-1);
+                                if (typeof errno !== 'undefined') { errno.value = 2; }
+                            }
+                        } catch (e) { /* best-effort */ }
+                        return;
+                    }
+                    if (spec.trackFd && this.path) {
+                        try {
+                            if (retval.toInt32() >= 0) {
+                                trackEmulatorFd(retval.toInt32(), this.path);
+                            }
+                        } catch (e) { /* best-effort */ }
+                    }
                 }
             });
         } catch (e) {
             note('falha ao hookar ' + spec.name + ': ' + e);
         }
     });
+}
+
+// fdopen — o detector pode abrir o path e só então convertê-lo em FILE*.
+// O fd é rastreado pelos hooks de open/openat/open64.
+function hookNativeFdopen() {
+    var addr = raspilotFindExport('libc.so', 'fdopen');
+    if (addr === null) { return; }
+    try {
+        Interceptor.attach(addr, {
+            onEnter: function (args) {
+                this.path = null;
+                this.hide = false;
+                try {
+                    this.path = emulatorFds['' + args[0].toInt32()] || null;
+                } catch (e) { this.path = null; }
+                if (!this.path || !isEmulatorFile(this.path)) { return; }
+                if (IS_MASK) {
+                    this.hide = true;
+                    report('decisive', 'native.fdopen',
+                        this.path + ' -> oculto', true);
+                } else {
+                    report('decisive', 'native.fdopen',
+                        this.path + ' -> presente', false);
+                }
+            },
+            onLeave: function (retval) {
+                if (!this.hide) { return; }
+                try { retval.replace(ptr(0)); } catch (e) { /* best-effort */ }
+            }
+        });
+    } catch (e) {
+        note('falha ao hookar fdopen: ' + e);
+    }
+}
+
+// close — descarta o rastreamento do fd para não vazar entre aberturas.
+function hookNativeClose() {
+    var addr = raspilotFindExport('libc.so', 'close');
+    if (addr === null) { return; }
+    try {
+        Interceptor.attach(addr, {
+            onEnter: function (args) {
+                try { forgetFd(args[0].toInt32()); } catch (e) { /* best-effort */ }
+            }
+        });
+    } catch (e) { /* best-effort */ }
 }
 
 // ----------------------------------------------------------------------
@@ -819,6 +899,39 @@ function hookOsFileApis() {
             };
         }
     } catch (e) { /* stat ausente */ }
+
+    try {
+        var origLstat = Os.lstat;
+        if (origLstat) {
+            origLstat.implementation = function (path, stat) {
+                try {
+                    var text = '' + path;
+                    if (isEmulatorFile(text)) {
+                        report('decisive', 'Os.lstat', text, false);
+                    }
+                } catch (e) { /* best-effort */ }
+                return origLstat.call(this, path, stat);
+            };
+        }
+    } catch (e) { /* lstat ausente */ }
+
+    try {
+        var origOpen = Os.open;
+        if (origOpen) {
+            origOpen.implementation = function (path) {
+                try {
+                    var text = '' + path;
+                    if (isEmulatorFile(text)) {
+                        // Os.open devolve FileDescriptor; a ocultação
+                        // real fica com os hooks nativos de open/openat.
+                        report('decisive', 'Os.open', text, false);
+                    }
+                } catch (e) { /* best-effort */ }
+                var args = Array.prototype.slice.call(arguments);
+                return origOpen.apply(this, args);
+            };
+        }
+    } catch (e) { /* open ausente */ }
 }
 
 // TelephonyManager — IMEI/IMSI/número da linha de um emulador.

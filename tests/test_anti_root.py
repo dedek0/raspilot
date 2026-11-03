@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from unittest import mock
 
-from checks.anti_root import ROOT_APP_PACKAGES, SU_PATHS, AntiRootCheck
+from checks.anti_root import (
+    EXTRA_SU_PATHS,
+    ROOT_APP_PACKAGES,
+    SU_PATHS,
+    AntiRootCheck,
+    classify_app_root_query,
+)
 from reporter import Reporter
 from tests.conftest import FakeShellDM
 
@@ -103,6 +109,99 @@ class TestSubChecks:
         """Sem APatch/KernelSU o vetor é negativo."""
         res = AntiRootCheck(clean_dm).check_alt_root_solutions()
         assert res["detected"] is False
+
+    def test_su_debug_ramdisk_detected(self, fake_dm_factory):
+        """Variante /debug_ramdisk/su também é evidência forte."""
+        dm = fake_dm_factory({
+            "ls -l /debug_ramdisk/su": "/debug_ramdisk/su 755 root root",
+        })
+        res = AntiRootCheck(dm).check_su_binaries()
+        assert res["detected"] is True
+        assert "/debug_ramdisk/su" in res["evidence"]
+        assert "/debug_ramdisk/su" in EXTRA_SU_PATHS
+
+    def test_alt_root_kernelsu_binary_path(self, fake_dm_factory):
+        """KernelSU é detectado pelo binário ksud em /data/adb/ksu."""
+        dm = fake_dm_factory({
+            "ls /data/adb/ksu/bin/ksud 2>/dev/null":
+                "/data/adb/ksu/bin/ksud",
+        })
+        res = AntiRootCheck(dm).check_alt_root_solutions()
+        assert res["detected"] is True
+        assert any("ksud" in item.lower() for item in res["evidence"])
+
+    def test_alt_root_apatch_binary_path(self, fake_dm_factory):
+        """APatch é detectado pelo binário apd em /data/adb/ap."""
+        dm = fake_dm_factory({
+            "ls /data/adb/ap/bin/apd 2>/dev/null":
+                "/data/adb/ap/bin/apd",
+        })
+        res = AntiRootCheck(dm).check_alt_root_solutions()
+        assert res["detected"] is True
+        assert any("APatch" in item for item in res["evidence"])
+
+    def test_alt_root_modules_entries_detected(self, fake_dm_factory):
+        """Entradas em /data/adb/modules são evidência de módulos de root."""
+        dm = fake_dm_factory({
+            "ls /data/adb/modules 2>/dev/null":
+                "example_module\nother_module",
+        })
+        res = AntiRootCheck(dm).check_alt_root_solutions()
+        assert res["detected"] is True
+        assert any("/data/adb/modules" in item for item in res["evidence"])
+        assert any("example_module" in item for item in res["evidence"])
+
+    def test_mountinfo_overlay_of_root_module_is_detected(self, fake_dm_factory):
+        """Overlay com lowerdir em /data/adb/modules é magic mount."""
+        line = (
+            "123 45 0:99 / /system rw - overlay overlay "
+            "rw,lowerdir=/data/adb/modules/example_module/system"
+        )
+        dm = fake_dm_factory({"cat /proc/1/mountinfo 2>/dev/null": line})
+        res = AntiRootCheck(dm).check_rw_system()
+        assert res["detected"] is True
+        assert any("/data/adb/modules" in item for item in res["evidence"])
+        assert res["mount_anomalies"]["detected"] is True
+
+    def test_mountinfo_ordinary_overlay_is_not_root(self, fake_dm_factory):
+        """Overlay legítimo sem caminho de root não vira evidência."""
+        line = (
+            "123 45 0:99 / /product rw - overlay overlay "
+            "rw,lowerdir=/product/overlay"
+        )
+        dm = fake_dm_factory({
+            "cat /proc/1/mountinfo 2>/dev/null": line,
+            "mount 2>/dev/null | grep ' /system '":
+                "/dev/root /system ext4 ro,seclabel,relatime",
+        })
+        res = AntiRootCheck(dm).check_rw_system()
+        assert res["detected"] is False
+
+    def test_dangerous_apps_hidden_package_via_minus_u(self, fake_dm_factory):
+        """pm list packages -u encontra gerenciador desabilitado/oculto."""
+        dm = fake_dm_factory({
+            "pm list packages 2>/dev/null": "package:com.example.app",
+            "pm list packages -u 2>/dev/null": "package:me.weishu.kernelsu",
+        })
+        res = AntiRootCheck(dm).check_dangerous_apps()
+        assert res["detected"] is True
+        assert "me.weishu.kernelsu" in res["evidence"]
+
+    def test_new_paths_are_strong_not_context(self):
+        """Paths novos são consultas fortes, não contexto de build."""
+        for entry in (
+            "File.exists: /data/adb/modules/example",
+            "native_open: /data/adb/ksu/bin/ksud",
+            "native_stat: /debug_ramdisk/su",
+            "native_open: /proc/1/mountinfo",
+        ):
+            assert classify_app_root_query(entry) == "strong", entry
+
+    def test_ordinary_file_read_is_not_root(self):
+        """Leitura de arquivo comum não é checagem de root."""
+        assert classify_app_root_query(
+            "File.exists: /sdcard/Download/report.txt"
+        ) == "weak"
 
     def test_root_apps_list_contains_apatch_kernelsu(self):
         """APatch e KernelSU estão na lista de apps perigosos."""

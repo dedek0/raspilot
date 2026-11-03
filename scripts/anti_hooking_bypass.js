@@ -478,7 +478,7 @@ function isTokenByte(c) {
 // Busca por palavra-chave numa string.
 function containsKeyword(cstr, keywords) {
     if (cstr === null || cstr === undefined) { return false; }
-    var lower = ('' + cstr).toLowerCase();
+    var lower = withoutTargetPackage(('' + cstr).toLowerCase());
     for (var i = 0; i < keywords.length; i++) {
         if (containsToken(lower, keywords[i])) { return true; }
     }
@@ -650,29 +650,182 @@ function hookAccessStatFamily() {
 // 7) Native — filtro de conteúdo de /proc (maps e TracerPid)
 // ----------------------------------------------------------------------
 // ----------------------------------------------------------------------
-// Bootstrap — idempotente
+// 6b) Native — auto-destruição (mesma cobertura do anti-Frida)
 // ----------------------------------------------------------------------
-function main() {
-    if (!RASPILOT_JAVA_ONLY) {
-        hookLibcStringHooks();
-        hookOpenFamily();
-        hookFopenFamily();
-        hookAccessStatFamily();
+//
+// Sem isso, um app anti-hook que decide encerrar o próprio processo ao
+// detectar a instrumentação derruba a janela antes de qualquer evidência
+// de bypass ser produzida. Só alvos do PRÓPRIO processo são neutralizados;
+// kill para outros processos continua intacto.
+var SELF_SIGNALS = {
+    2: 'SIGINT',
+    3: 'SIGQUIT',
+    4: 'SIGILL',
+    5: 'SIGTRAP',
+    6: 'SIGABRT',
+    7: 'SIGBUS',
+    8: 'SIGFPE',
+    9: 'SIGKILL',
+    10: 'SIGUSR1',
+    11: 'SIGSEGV',
+    12: 'SIGUSR2',
+    13: 'SIGPIPE',
+    14: 'SIGALRM',
+    15: 'SIGTERM',
+    19: 'SIGSTOP',
+    24: 'SIGXCPU',
+    25: 'SIGXFSZ',
+    26: 'SIGVTALRM',
+    27: 'SIGPROF',
+    31: 'SIGSYS'
+};
+
+function signalName(sig) {
+    return SELF_SIGNALS[sig] || ('SIG' + sig);
+}
+
+function isSelfPid(pid) {
+    try {
+        return pid === Process.id || pid === 0;
+    } catch (e) {
+        return false;
+    }
+}
+
+function hookSelfTermination() {
+    try {
+        var raiseAddr = raspilotFindExport('libc.so', 'raise');
+        if (raiseAddr !== null) {
+            var origRaise = new NativeFunction(raiseAddr, 'int', ['int']);
+            Interceptor.replace(raiseAddr, new NativeCallback(function (sig) {
+                try {
+                    if (SELF_SIGNALS[sig] !== undefined) {
+                        reportEvidence('neutralizado: raise(' + signalName(sig) + ')');
+                        return 0;
+                    }
+                } catch (e) { /* best-effort */ }
+                return origRaise(sig);
+            }, 'int', ['int']));
+            report('libc.raise substituído (auto-destruição)');
+        }
+    } catch (e) {
+        report('falha ao substituir raise: ' + e);
     }
 
-    var attachJava = function () {
-        // A instalação Java é adiada: o carregamento do script precisa
-        // retornar antes que o agente limite o tempo de carga.
-        raspilotDeferJava(function () {
-            hookClassLookups();
-            hookFileChecks();
-            hookRuntimeExec();
-            hookStackTrace();
-        }, 'anti-hooking-bypass');
-    };
-    attachJava();
+    var killers = [
+        { name: 'kill', types: ['int', 'int'], selfIndex: 0, sigIndex: 1 },
+        { name: 'tgkill', types: ['int', 'int', 'int'], selfIndex: 0, sigIndex: 2 },
+        { name: 'killpg', types: ['int', 'int'], selfIndex: 0, sigIndex: 1 },
+        { name: 'pthread_kill', types: ['pointer', 'int'], selfIndex: -1, sigIndex: 1 }
+    ];
+    killers.forEach(function (spec) {
+        try {
+            var addr = raspilotFindExport('libc.so', spec.name);
+            if (addr === null) { return; }
+            var orig = new NativeFunction(addr, 'int', spec.types);
+            var callback = new NativeCallback(function () {
+                var a = Array.prototype.slice.call(arguments);
+                try {
+                    var sig = a[spec.sigIndex] | 0;
+                    var target = spec.selfIndex < 0
+                        ? Process.id
+                        : (a[spec.selfIndex] | 0);
+                    if (SELF_SIGNALS[sig] !== undefined && isSelfPid(target)) {
+                        reportEvidence('neutralizado: ' + spec.name +
+                            '(' + signalName(sig) + ')');
+                        return 0;
+                    }
+                } catch (e) { /* best-effort */ }
+                return orig.apply(null, a);
+            }, 'int', spec.types);
+            Interceptor.replace(addr, callback);
+            report('libc.' + spec.name + ' substituído (auto-destruição)');
+        } catch (e) {
+            report('falha ao substituir ' + spec.name + ': ' + e);
+        }
+    });
 
-    report('anti_hooking_bypass.js carregado');
+    try {
+        var abortAddr = raspilotFindExport('libc.so', 'abort');
+        if (abortAddr !== null) {
+            Interceptor.replace(abortAddr, new NativeCallback(function () {
+                reportEvidence('neutralizado: abort()');
+            }, 'void', []));
+            report('libc.abort substituído (auto-destruição)');
+        }
+    } catch (e) {
+        report('falha ao substituir abort: ' + e);
+    }
+
+    ['exit', '_exit', '_Exit', 'exit_group'].forEach(function (name) {
+        try {
+            var exitAddr = raspilotFindExport('libc.so', name);
+            if (exitAddr === null) { return; }
+            Interceptor.replace(exitAddr, new NativeCallback(function (code) {
+                reportEvidence(
+                    'neutralizado: ' + name + '(' + code + ')'
+                );
+            }, 'void', ['int']));
+            report('libc.' + name + ' substituído (auto-destruição)');
+        } catch (e) {
+            report('falha ao substituir ' + name + ': ' + e);
+        }
+    });
+}
+
+// ----------------------------------------------------------------------
+// Bootstrap — idempotente
+// ----------------------------------------------------------------------
+function installFullJavaHooks() {
+    hookClassLookups();
+    hookFileChecks();
+    hookRuntimeExec();
+    hookStackTrace();
+}
+
+function installJavaLayer() {
+    // Fase boot: instala já os hooks de classes do boot class loader se a
+    // bridge estiver disponível. O agendamento normal continua como
+    // fallback e cobre as classes restantes.
+    var bootInstalled = false;
+    try {
+        if (typeof Java !== 'undefined' && Java.available &&
+                typeof Java.performNow === 'function') {
+            Java.performNow(function () {
+                hookClassLookups();
+                hookFileChecks();
+                hookRuntimeExec();
+            });
+            bootInstalled = true;
+            report('anti_hooking_bypass.js instalou hooks Java boot');
+        }
+    } catch (e) {
+        report('fase Java boot indisponível, usando pós-resume: ' + e);
+    }
+
+    if (typeof raspilotDeferJava === 'function') {
+        raspilotDeferJava(installFullJavaHooks, 'anti-hooking-bypass');
+    } else if (typeof raspilotPerformJava === 'function') {
+        raspilotPerformJava(installFullJavaHooks);
+    } else if (typeof Java !== 'undefined' && Java.available) {
+        Java.perform(function () { installFullJavaHooks(); });
+    }
+    return bootInstalled;
+}
+
+function main() {
+    if (RASPILOT_JAVA_ONLY) {
+        installJavaLayer();
+        report('anti_hooking_bypass.js carregado (camada Java)');
+        return;
+    }
+
+    hookLibcStringHooks();
+    hookOpenFamily();
+    hookFopenFamily();
+    hookAccessStatFamily();
+    hookSelfTermination();
+    report('anti_hooking_bypass.js carregado (camada nativa)');
 }
 
 main();

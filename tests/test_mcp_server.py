@@ -38,6 +38,9 @@ def test_lists_tools_and_resource_templates(tmp_path):
         assert "raspilot_status" in names
         assert "raspilot_run_check" in names
         assert "raspilot_test_repack" in names
+        repack = next(item for item in tools if item.name == "raspilot_test_repack")
+        assert repack.annotations is not None
+        assert repack.annotations.destructive_hint is True
         templates = await server.list_resource_templates()
         uris = {item.uri_template for item in templates}
         assert "raspilot://sessions/{session_id}/session.json" in uris
