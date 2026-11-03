@@ -27,6 +27,7 @@ Marca: RASPilot — Piloto Automático de Auditoria RASP para Android.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -52,6 +53,19 @@ logger = logging.getLogger("raspilot.sessions")
 
 SESSION_SCHEMA = 2
 DEFAULT_KEEP = 15
+
+# Arquivos auxiliares pequenos. ``session.json`` continua sendo a fonte
+# completa, mas listagem/espera/controle leem estes sidecars para evitar
+# reescrever ou reinterpretar o estado inteiro a cada tick.
+META_FILE = "meta.json"
+PROGRESS_FILE = "progress.json"
+SECRETS_FILE = "secrets.json"
+CANCEL_FILE = "cancel.json"
+PENDING_FILE = "pending_action.json"
+LOCK_FILE = ".lock"
+
+# Campos de configuração que nunca vão para ``session.json``.
+SECRET_CONFIG_KEYS = ("tamper_key_pass", "tamper_store_pass")
 
 # Um ``running`` sem PID vivo é órfão. Quando não há PID (sessão antiga),
 # o heartbeat é a única evidência: passado esse teto, também é órfão.
@@ -205,7 +219,24 @@ def _slug(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "_", value or "").strip("_") or "app"
 
 
-def _atomic_write(path: Path, data: str) -> None:
+def _split_config(config: Optional[dict]) -> tuple[dict, dict]:
+    """Separa a configuração pública dos segredos do repack."""
+    public = dict(config or {})
+    secrets_payload: dict = {}
+    for key in SECRET_CONFIG_KEYS:
+        if key in public:
+            value = public.pop(key)
+            if value not in (None, ""):
+                secrets_payload[key] = value
+    return public, secrets_payload
+
+
+def _token_hash(token: str) -> str:
+    """Hash estável do token; o plaintext nunca é persistido."""
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+def _atomic_write(path: Path, data: str, mode: Optional[int] = None) -> None:
     """Grava ``data`` em ``path`` via arquivo temporário + ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(
@@ -216,7 +247,13 @@ def _atomic_write(path: Path, data: str) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        if mode is not None:
+            with contextlib.suppress(OSError):
+                os.chmod(tmp, mode)
         os.replace(tmp, path)
+        if mode is not None:
+            with contextlib.suppress(OSError):
+                os.chmod(path, mode)
     finally:
         with contextlib.suppress(OSError):
             if tmp.exists():
@@ -298,12 +335,169 @@ class SessionStore:
 
     # -- caminhos ------------------------------------------------------
     def session_dir(self, session_id: str) -> Path:
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", session_id or ""):
+        value = str(session_id or "")
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._-]+", value)
+            or value in (".", "..")
+            or value.startswith(".")
+            or any(part.startswith(".") for part in value.split("/"))
+        ):
             raise SessionNotFound(f"session_id inválido: {session_id!r}")
-        return self.root / session_id
+        return self.root / value
 
     def path(self, state: SessionState, *parts: str) -> Path:
         return self.session_dir(state.session_id).joinpath(*parts)
+
+    # -- sidecars pequenos ---------------------------------------------
+    def _sidecar_path(self, session_id: str, name: str) -> Path:
+        return self.session_dir(session_id) / name
+
+    def _write_meta(self, state: SessionState) -> None:
+        pending = state.pending_action or {}
+        meta = {
+            "session_id": state.session_id,
+            "package": state.package,
+            "directory": state.directory,
+            "created_at": state.created_at,
+            "updated_at": state.updated_at,
+            "schema_version": state.schema_version,
+            "stage": state.stage,
+            "status": state.status,
+            "mode": state.mode,
+            "device": state.device,
+            "last_action": state.last_action,
+            "pending_action": (
+                {
+                    key: pending[key]
+                    for key in ("action", "created_at", "expires_at", "device")
+                    if key in pending
+                }
+                if pending
+                else None
+            ),
+        }
+        _atomic_write(
+            self._sidecar_path(state.session_id, META_FILE),
+            json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
+        )
+
+    def _write_progress(self, state: SessionState) -> None:
+        payload = {
+            "session_id": state.session_id,
+            "status": state.status,
+            "updated_at": state.updated_at,
+            "cancel_requested": bool(state.cancel_requested),
+            "progress": dict(state.progress or {}),
+        }
+        _atomic_write(
+            self._sidecar_path(state.session_id, PROGRESS_FILE),
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
+        )
+
+    def _write_secrets(self, session_id: str, payload: dict) -> None:
+        path = self._sidecar_path(session_id, SECRETS_FILE)
+        existing: dict = {}
+        if path.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                existing = _read_json(path)
+        existing.update(payload)
+        _atomic_write(
+            path,
+            json.dumps(existing, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
+        )
+
+    def load_secrets(self, session_id: str) -> dict:
+        """Carrega segredos do sidecar (uso interno, nunca servido por MCP)."""
+        path = self._sidecar_path(session_id, SECRETS_FILE)
+        if not path.is_file():
+            return {}
+        try:
+            data = _read_json(path)
+        except (OSError, ValueError):
+            logger.warning("secrets.json inválido em %s", session_id)
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_cancel(self, session_id: str, value: bool) -> None:
+        _atomic_write(
+            self._sidecar_path(session_id, CANCEL_FILE),
+            json.dumps(
+                {"cancel_requested": bool(value), "updated_at": _now()},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            mode=0o600,
+        )
+
+    def _read_cancel(self, session_id: str) -> Optional[bool]:
+        path = self._sidecar_path(session_id, CANCEL_FILE)
+        if not path.is_file():
+            return None
+        try:
+            data = _read_json(path)
+        except (OSError, ValueError):
+            return None
+        return bool((data or {}).get("cancel_requested"))
+
+    def _write_pending(
+        self, session_id: str, pending: Optional[dict]
+    ) -> None:
+        _atomic_write(
+            self._sidecar_path(session_id, PENDING_FILE),
+            json.dumps(pending, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
+        )
+
+    def _read_pending(self, session_id: str) -> Optional[dict]:
+        path = self._sidecar_path(session_id, PENDING_FILE)
+        if not path.is_file():
+            return None
+        try:
+            data = _read_json(path)
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def read_progress(self, session_id: str) -> Optional[dict]:
+        """Lê o sidecar ``progress.json`` (ou ``None`` se ausente/inválido)."""
+        path = self._sidecar_path(session_id, PROGRESS_FILE)
+        if not path.is_file():
+            return None
+        try:
+            data = _read_json(path)
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    @contextlib.contextmanager
+    def _session_lock(self, session_id: str) -> Iterator[None]:
+        """Lock exclusivo por sessão (``<session>/.lock``)."""
+        if fcntl is None:  # pragma: no cover - Windows
+            yield
+            return
+        directory = self.session_dir(session_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / LOCK_FILE
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def public_state(self, state: SessionState) -> dict:
+        """Estado sem segredos nem hash de token, para ``--show-session``."""
+        data = state.to_dict()
+        public_config, _ = _split_config(state.config)
+        data["config"] = public_config
+        data["pending_action"] = _public_action(state.pending_action)
+        return data
 
     # -- criação/carga --------------------------------------------------
     def create(
@@ -320,9 +514,9 @@ class SessionStore:
             f"{stamp}_{_slug(package)}_{uuid.uuid4().hex[:6]}"
         )
         directory = self.session_dir(session_id)
-        directory.mkdir(parents=True, exist_ok=False)
+        directory.mkdir(parents=True, exist_ok=False, mode=0o700)
         for sub in ("checks", "artifacts", "logs"):
-            (directory / sub).mkdir(exist_ok=True)
+            (directory / sub).mkdir(exist_ok=True, mode=0o700)
         config_dict = (
             asdict(config) if hasattr(config, "__dataclass_fields__") else dict(config or {})
         )
@@ -371,6 +565,15 @@ class SessionStore:
                 f"esta versão suporta até {SESSION_SCHEMA}"
             )
         state = SessionState.from_dict(data, directory=str(directory.resolve()))
+        # Sidecars de controle têm precedência: um save do runner não pode
+        # apagar um cancelamento ou uma ação pendente gravada por outro
+        # processo. Sessões antigas (sem sidecar) continuam válidas.
+        stored_cancel = self._read_cancel(session_id)
+        if stored_cancel is not None:
+            state.cancel_requested = stored_cancel
+        pending_path = self._sidecar_path(session_id, PENDING_FILE)
+        if pending_path.is_file():
+            state.pending_action = self._read_pending(session_id)
         if reconcile:
             self.reconcile(state)
         return state
@@ -425,29 +628,99 @@ class SessionStore:
         return True
 
     def list(self) -> List[SessionState]:
-        """Lista sessões, mais recentes primeiro."""
+        """Lista sessões, mais recentes primeiro.
+
+        Prefere ``meta.json`` (pequeno) e só cai para ``session.json``
+        quando o sidecar não existe. Diretórios corrompidos são ignorados
+        com aviso em vez de quebrar a listagem/criação.
+        """
         if not self.root.is_dir():
             return []
         states: List[SessionState] = []
         for child in self.root.iterdir():
             if not child.is_dir() or child.name.startswith("."):
                 continue
-            try:
-                states.append(self.load(child.name))
-            except SessionError:
-                logger.debug("Sessão ignorada: %s", child, exc_info=True)
+            state: Optional[SessionState] = None
+            meta_path = child / META_FILE
+            if meta_path.is_file():
+                try:
+                    data = _read_json(meta_path)
+                    state = SessionState.from_dict(
+                        data, directory=str(child.resolve())
+                    )
+                    progress = self.read_progress(child.name)
+                    if progress and isinstance(progress.get("progress"), dict):
+                        state.progress = progress["progress"]
+                    stored_cancel = self._read_cancel(child.name)
+                    if stored_cancel is not None:
+                        state.cancel_requested = stored_cancel
+                    pending_path = child / PENDING_FILE
+                    if pending_path.is_file():
+                        state.pending_action = self._read_pending(child.name)
+                    if state.status == "running":
+                        # Reconciliar pode regravar o estado; nesse caso é
+                        # preciso a cópia completa, não só o meta.json.
+                        state = self.load(child.name)
+                    else:
+                        self.reconcile(state)
+                except (
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                    KeyError,
+                ):
+                    logger.warning(
+                        "meta.json inválido em %s; usando session.json",
+                        child,
+                        exc_info=True,
+                    )
+                    state = None
+            if state is None:
+                try:
+                    state = self.load(child.name)
+                except (
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                    KeyError,
+                    SessionError,
+                ) as exc:
+                    logger.warning(
+                        "Sessão ignorada por estado inválido: %s (%s)",
+                        child,
+                        exc,
+                    )
+                    continue
+            states.append(state)
         states.sort(key=lambda item: item.updated_at, reverse=True)
         return states
 
     # -- persistência ---------------------------------------------------
     def save(self, state: SessionState) -> None:
-        """Grava ``session.json`` de forma atômica."""
+        """Grava ``session.json`` de forma atômica.
+
+        Segredos vão para ``secrets.json`` (0600); o token de confirmação
+        só existe como hash no sidecar de ação pendente. ``cancel.json`` e
+        ``pending_action.json`` nunca são reescritos por este método, para
+        que o save de um runner não apague mudanças externas.
+        """
         state.touch()
+        public_config, secrets_payload = _split_config(state.config)
+        data = state.to_dict()
+        data["config"] = public_config
+        data["pending_action"] = None
         path = self.path(state, "session.json")
         _atomic_write(
             path,
-            json.dumps(state.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
         )
+        if secrets_payload:
+            self._write_secrets(state.session_id, secrets_payload)
+        self._write_meta(state)
+        self._write_progress(state)
 
     def write_json(self, state: SessionState, name: str, payload: Any) -> Path:
         """Grava um JSON auxiliar dentro da sessão."""
@@ -455,13 +728,14 @@ class SessionStore:
         _atomic_write(
             path,
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
         )
         return path
 
     def write_text(self, state: SessionState, name: str, payload: str) -> Path:
         """Grava um texto auxiliar dentro da sessão."""
         path = self.path(state, name)
-        _atomic_write(path, payload)
+        _atomic_write(path, payload, mode=0o600)
         return path
 
     # -- ações destrutivas (confirmação em duas etapas) -----------------
@@ -483,23 +757,36 @@ class SessionStore:
         created = datetime.now(timezone.utc)
         token = secrets.token_urlsafe(24)
         serial = device or (state.device or {}).get("serial") or ""
-        state.pending_action = {
+        pending = {
             "action": action,
-            "token": token,
+            "token_hash": _token_hash(token),
             "created_at": created.isoformat(),
             "expires_at": (created + timedelta(seconds=ttl)).isoformat(),
             "session_id": state.session_id,
             "device": serial,
             "payload": dict(payload or {}),
         }
-        self.save(state)
-        return dict(state.pending_action)
+        with self._session_lock(state.session_id):
+            state.pending_action = pending
+            self._write_pending(state.session_id, pending)
+            self.save(state)
+        # O plaintext só existe na resposta ao solicitante, nunca no disco.
+        response = {
+            key: value
+            for key, value in pending.items()
+            if key != "token_hash"
+        }
+        response["token"] = token
+        response["confirmation_token"] = token
+        return response
 
     def clear_action(self, state: SessionState) -> None:
         """Remove qualquer ação pendente da sessão."""
         if state.pending_action is not None:
-            state.pending_action = None
-            self.save(state)
+            with self._session_lock(state.session_id):
+                state.pending_action = None
+                self._write_pending(state.session_id, None)
+                self.save(state)
 
     def confirm_action(
         self,
@@ -510,55 +797,90 @@ class SessionStore:
     ) -> dict:
         """Consome uma ação pendente e devolve o payload confirmado.
 
+        A validação e o consumo acontecem sob ``<session>/.lock`` e sobre
+        uma leitura fresca do disco: duas cópias carregadas não conseguem
+        consumir o mesmo token, e o token só vale para o payload original.
+
         Raises:
             SessionConfirmationError: sem ação pendente, token inválido,
                 ação diferente, device diferente ou confirmação expirada.
         """
-        pending = state.pending_action
-        if not pending:
-            raise SessionConfirmationError(
-                "nenhuma ação pendente para esta sessão; "
-                "solicite a confirmação primeiro",
-                code="confirmation_required",
-            )
-        if action and pending.get("action") != action:
-            raise SessionConfirmationError(
-                f"a ação pendente é {pending.get('action')!r}, não {action!r}",
-                code="confirmation_mismatch",
-            )
-        if pending.get("session_id") != state.session_id:
-            raise SessionConfirmationError(
-                "a confirmação pertence a outra sessão",
-                code="confirmation_mismatch",
-            )
-        if not secrets.compare_digest(
-            str(pending.get("token") or ""), str(token or "")
-        ):
-            raise SessionConfirmationError(
-                "token de confirmação inválido",
-                code="invalid_confirmation",
-            )
-        saved_device = pending.get("device")
-        if device and saved_device and saved_device != "unknown" and (
-            saved_device != device
-        ):
-            raise SessionConfirmationError(
-                f"a confirmação foi emitida para o device {saved_device}, "
-                f"não para {device}",
-                code="confirmation_mismatch",
-            )
-        expires = _parse_iso(pending.get("expires_at"))
-        if expires is not None and datetime.now(timezone.utc) > expires:
+        with self._session_lock(state.session_id):
+            fresh = self.load(state.session_id, reconcile=False)
+            pending = fresh.pending_action
+            if not pending:
+                state.pending_action = None
+                raise SessionConfirmationError(
+                    "nenhuma ação pendente para esta sessão; "
+                    "solicite a confirmação primeiro",
+                    code="confirmation_required",
+                )
+            if action and pending.get("action") != action:
+                raise SessionConfirmationError(
+                    f"a ação pendente é {pending.get('action')!r}, "
+                    f"não {action!r}",
+                    code="confirmation_mismatch",
+                )
+            if pending.get("session_id") != state.session_id:
+                raise SessionConfirmationError(
+                    "a confirmação pertence a outra sessão",
+                    code="confirmation_mismatch",
+                )
+            stored_hash = str(pending.get("token_hash") or "")
+            if stored_hash:
+                valid_token = secrets.compare_digest(
+                    stored_hash, _token_hash(token)
+                )
+            else:
+                # Compatibilidade com sessões antigas que guardavam o token.
+                valid_token = secrets.compare_digest(
+                    str(pending.get("token") or ""), str(token or "")
+                )
+            if not valid_token:
+                raise SessionConfirmationError(
+                    "token de confirmação inválido",
+                    code="invalid_confirmation",
+                )
+            saved_device = pending.get("device")
+            if device and saved_device and saved_device != "unknown" and (
+                saved_device != device
+            ):
+                raise SessionConfirmationError(
+                    f"a confirmação foi emitida para o device {saved_device}, "
+                    f"não para {device}",
+                    code="confirmation_mismatch",
+                )
+            expires = _parse_iso(pending.get("expires_at"))
+            if expires is not None and datetime.now(timezone.utc) > expires:
+                fresh.pending_action = None
+                self._write_pending(state.session_id, None)
+                self.save(fresh)
+                state.pending_action = None
+                raise SessionConfirmationError(
+                    "confirmação expirada; solicite uma nova",
+                    code="confirmation_expired",
+                )
+            confirmed = dict(pending.get("payload") or {})
+            fresh.pending_action = None
+            self._write_pending(state.session_id, None)
+            self.save(fresh)
             state.pending_action = None
-            self.save(state)
-            raise SessionConfirmationError(
-                "confirmação expirada; solicite uma nova",
-                code="confirmation_expired",
-            )
-        confirmed = dict(pending.get("payload") or {})
-        state.pending_action = None
-        self.save(state)
-        return confirmed
+            return confirmed
+
+    def request_cancel(self, state: SessionState) -> bool:
+        """Solicita cancelamento apenas para sessões ainda ativas.
+
+        O flag vive em ``cancel.json``; um save posterior do runner não o
+        apaga. Cancelar uma sessão já encerrada é um no-op.
+        """
+        if state.status not in ("pending", "running"):
+            return False
+        state.cancel_requested = True
+        state.progress = dict(state.progress or {})
+        state.progress["cancel_requested_at"] = _now()
+        state.progress["updated_at"] = _now()
+        self._write_cancel(state.session_id, True)
+        return True
 
     # -- leitura agregada (CLI/MCP) -------------------------------------
     def status_payload(self, state: SessionState) -> dict:
@@ -767,13 +1089,23 @@ def wait_for_status(
     """
     deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
-        state = store.load(session_id)
-        if not state.is_active():
-            return state
+        # O tick normal lê apenas o sidecar pequeno. O estado completo só
+        # é carregado quando a sessão termina (ou se o sidecar faltar).
+        hint = store.read_progress(session_id)
+        if hint is not None:
+            status = str(hint.get("status") or "")
+            if status and status not in ("pending", "running"):
+                return store.load(session_id)
+        else:
+            state = store.load(session_id)
+            if not state.is_active():
+                return state
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            current = store.read_progress(session_id) or {}
+            status = current.get("status") or "?"
             raise SessionTimeout(
-                f"sessão {session_id} continua em {state.status!r} "
+                f"sessão {session_id} continua em {status!r} "
                 f"após {timeout:g}s"
             )
         time.sleep(min(max(0.01, poll), remaining))

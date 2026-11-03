@@ -430,3 +430,24 @@ class TestRunAll:
         )
         assert res["device_environment"]["is_emulator"] is False
         assert res["device_is_emulator"] is False
+
+
+class TestScriptReplacements:
+    """A porta stealth do frida-server chega ao proc_filter.js."""
+
+    def test_frida_port_is_rendered_decimal_and_hex(self):
+        from unittest import mock
+
+        from checks.stealth import PROC_FILTER_SCRIPT
+        from script_loader import render_script
+
+        dm = mock.MagicMock()
+        dm.frida_port = 12345
+        dm.last_spawn_package = "com.example.app"
+        check = AntiEmulatorCheck(dm)
+        with open(PROC_FILTER_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        rendered = render_script(source, check._script_replacements("probe"))
+        assert "12345" in rendered
+        assert "3039" in rendered
+        assert "__RASPILOT_FRIDA_PORT" not in rendered

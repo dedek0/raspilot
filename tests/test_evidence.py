@@ -56,6 +56,29 @@ class TestEvidenceTiering:
         )
         assert analysis["has_rasp_evidence"] is True
 
+    def test_high_categories_sustain_failure_classification(self):
+        """Categoria de confiança alta deve chegar ao classify_failure."""
+        analysis = analyze_logcat(
+            [_line(PKG, "module libfrida-agent.so loaded")], PKG, PID
+        )
+        assert analysis["high_categories"].get("frida") == 1
+        failure = classify_failure(
+            analysis, {"available": True, "alive_at_end": True}
+        )
+        assert failure["kind"] == "rasp_reaction"
+        assert failure["is_rasp"] is True
+
+    def test_low_confidence_category_does_not_sustain_verdict(self):
+        """Contexto de baixa confiança não pode virar rasp_reaction."""
+        analysis = analyze_logcat(
+            [_line(PKG, "Lifecycle hook initialized")], PKG, PID
+        )
+        assert not analysis["high_categories"]
+        failure = classify_failure(
+            analysis, {"available": True, "alive_at_end": True}
+        )
+        assert failure["is_rasp"] is False
+
     def test_operator_framework_log_is_not_app_protection(self):
         """Log de framework de hooking do operador não é proteção do app."""
         analysis = analyze_logcat(

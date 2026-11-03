@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 
 from checks.static import vector_view
 from checks.stealth import load_stealth, unload_stealth
+from device_manager import frida_port_replacements
 from instrumentation import ModuleConfig
 from logcat_analyzer import analyze_since
 from script_loader import load_script_file, safe_detach, safe_unload
@@ -433,6 +434,7 @@ class AntiRootCheck:
     def _script_replacements(self, java_only: bool = False) -> Dict[str, str]:
         """Placeholders comuns aos scripts de root."""
         return {
+            **frida_port_replacements(self.dm),
             "__RASPILOT_JAVA_ONLY__": "true" if java_only else "false",
             "__RASPILOT_PACKAGE_NAME__": (
                 getattr(self.dm, "last_spawn_package", None) or ""
@@ -651,12 +653,13 @@ class AntiRootCheck:
 
             for _ in range(max(1, int(window))):
                 time.sleep(ROOT_OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                # None = estado desconhecido: continua observando.
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     break
             app_alive = None
             if pid is not None:
                 try:
-                    app_alive = bool(self.dm.is_app_alive(pid))
+                    app_alive = self.dm.is_app_alive(pid)
                 except Exception:
                     app_alive = None
         except Exception as exc:
@@ -791,12 +794,13 @@ class AntiRootCheck:
 
             for _ in range(max(1, int(window))):
                 time.sleep(ROOT_OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                # None = estado desconhecido: continua observando.
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     break
             app_alive = None
             if pid is not None:
                 try:
-                    app_alive = bool(self.dm.is_app_alive(pid))
+                    app_alive = self.dm.is_app_alive(pid)
                 except Exception:
                     app_alive = None
         except Exception as exc:

@@ -39,15 +39,16 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 from checks.apk_utils import pull_apk, scan_apk
 from checks.static import app_owned_targets, merge_signature_detection, vector_view
 from checks.stealth import PROC_FILTER_SCRIPT, load_stealth, unload_stealth
+from device_manager import frida_port_replacements
 from rasp_vendors import VENDORS
 from logcat_analyzer import (
-    HIGH_CONFIDENCE_CATEGORIES,
     analyze_logcat,
     analyze_since,
     classify_failure,
     format_detection_signals,
     format_evidence,
     get_logcat_mark,
+    has_high_confidence,
 )
 from script_loader import (
     enumerate_module_names,
@@ -649,8 +650,7 @@ class AntiHookingCheck:
     def _script_replacements(self, java_only: bool = False) -> Dict[str, str]:
         """Placeholders de configuração injetados nos scripts Frida."""
         return {
-            "__RASPILOT_FRIDA_PORT__": str(self._frida_port()),
-            "__RASPILOT_FRIDA_PORT_HEX__": f"{self._frida_port():04X}",
+            **frida_port_replacements(self.dm),
             "__RASPILOT_JAVA_ONLY__": "true" if java_only else "false",
             "__RASPILOT_PACKAGE_NAME__": getattr(self.dm, "last_spawn_package", None) or "",
         }
@@ -855,8 +855,9 @@ class AntiHookingCheck:
                 source = "processo"
             except Exception as exc:
                 # Processo morto destrói a sessão ("session is gone") — o
-                # alvo já saiu de cena, não é falha do check em si.
-                if pid is not None and not self.dm.is_app_alive(pid):
+                # alvo já saiu de cena, não é falha do check em si. Estado
+                # desconhecido (None) não confirma a saída.
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     return {
                         "detected": False,
                         "evidence": [],
@@ -1099,7 +1100,7 @@ class AntiHookingCheck:
                     logger.debug("kill_trace.js indisponível na observação", exc_info=True)
             for elapsed in range(max(1, int(window))):
                 time.sleep(OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     died_after = elapsed + 1
                     logger.info(
                         "Processo %s encerrou durante a observação (~%ss)", pid, died_after
@@ -1215,7 +1216,7 @@ class AntiHookingCheck:
         )
         if died_after is None and pid is not None:
             try:
-                if not self.dm.is_app_alive(pid):
+                if self.dm.is_app_alive(pid) is False:
                     died_after = max(1, int(window))
                     logger.info("Processo %s morreu após a janela de observação", pid)
             except Exception:
@@ -1268,10 +1269,7 @@ class AntiHookingCheck:
                 logger.debug("Falha ao capturar causa da morte", exc_info=True)
 
             logcat_death = logcat.get("death") or {}
-            logcat_rasp = any(
-                category in (logcat.get("categories") or {})
-                for category in HIGH_CONFIDENCE_CATEGORIES
-            )
+            logcat_rasp = has_high_confidence(logcat)
             kill_traced = any(item.startswith("app_kill") for item in strong)
 
             if kill_traced:
@@ -1305,7 +1303,7 @@ class AntiHookingCheck:
             else:
                 death_classification = "unclassified_death"
 
-            if death_classification in ("rasp_kill", "rasp_reaction", "unclassified_death"):
+            if death_classification in ("rasp_kill", "rasp_reaction"):
                 add_signal(
                     "app_terminated",
                     f"processo encerrou ~{died_after}s após resume "
@@ -1313,6 +1311,14 @@ class AntiHookingCheck:
                 )
                 if death_cause:
                     add_signal("app_kill_external", death_cause.get("summary", "?"))
+            elif death_classification == "unclassified_death" and not strong:
+                # Sem classificação atribuível, a morte não é evidência
+                # anti-hook: fica inconclusiva em vez de virar sinal forte.
+                observation_status = "inconclusive"
+                error = (
+                    "app encerrou durante a observação sem classificação "
+                    "atribuível ao RASP; resultado inconclusivo"
+                )
 
         # O app bloquear a auditoria é evidência de proteção: tanto uma
         # checagem observada quanto a terminação do processo contam.
@@ -1469,7 +1475,7 @@ class AntiHookingCheck:
                     logger.debug("kill_trace.js indisponível no bypass", exc_info=True)
             for elapsed in range(max(1, int(window))):
                 time.sleep(OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     died_after = elapsed + 1
                     logger.info(
                         "Processo %s encerrou durante o bypass anti-hook (~%ss)",
@@ -1604,22 +1610,31 @@ class AntiHookingCheck:
         elif not alive:
             # O app encerrou durante o bypass. Só é "bloqueou a
             # auditoria" quando a morte é atribuível ao RASP; uma morte
-            # sem causa atribuível deixa o bypass inconclusivo.
-            success = False
+            # sem causa atribuível deixa o bypass inconclusivo — nunca
+            # vira evidência forte de anti-hook.
             if blocked:
+                success = False
                 error = (
                     "o app bloqueou o bypass: encerrou durante a execução "
                     "do bypass (reação do RASP)"
                 )
             elif death_kind == "instrumentation_crash":
-                error = (
+                success = None
+                skipped_reason = (
                     "o app encerrou o agente de instrumentação durante o "
                     "bypass; resultado inconclusivo"
                 )
-            else:
-                error = (
-                    "app encerrou durante o bypass sem reação RASP "
+            elif death_kind in ("baseline_death", "start_timeout"):
+                success = None
+                skipped_reason = (
+                    f"app encerrou durante o bypass sem reação RASP "
                     f"atribuível ({death_kind}); resultado inconclusivo"
+                )
+            else:
+                success = None
+                skipped_reason = (
+                    "app encerrou durante o bypass sem classificação "
+                    f"atribuível ao RASP ({death_kind}); resultado inconclusivo"
                 )
         elif not exercised:
             # O app sobreviveu, mas nenhuma checagem anti-hook foi
@@ -1854,7 +1869,7 @@ class AntiHookingCheck:
         # conclusão de "app vivo".
         if alive and pid is not None:
             try:
-                if not self.dm.is_app_alive(pid):
+                if self.dm.is_app_alive(pid) is False:
                     alive = False
                     logs.append(
                         "[bypass] app encerrou logo após a janela de observação"
@@ -1946,6 +1961,11 @@ class AntiHookingCheck:
                 "o app encerrou durante o bypass com o módulo "
                 f"({death_classification})"
             )
+            if death_classification in ("unclassified_death", "unknown"):
+                # Sem classificação atribuível ao RASP, a morte não é
+                # evidência de que a proteção anti-hook resistiu.
+                success = None
+                skipped_reason = error
 
         if run.get("error"):
             error = error or str(run["error"])

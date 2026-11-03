@@ -12,7 +12,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android}}"
-GADGET_DIR="$HOME/.raspilot/gadgets"
+RASPILOT_ROOT="${RASPILOT_HOME:-$HOME/.raspilot}"
+GADGET_DIR="$RASPILOT_ROOT/gadgets"
 ABI=""
 FRIDA_VERSION=""
 FORCE=0
@@ -52,7 +53,13 @@ else
 fi
 
 if command -v apktool >/dev/null 2>&1; then
-    ok "apktool: $(command -v apktool)"
+    APKTOOL_VERSION="$(apktool --version 2>&1 | head -n1 | tr -d '\r' || true)"
+    if [[ "$APKTOOL_VERSION" =~ (^|[^0-9])3\. ]]; then
+        ok "apktool: $(command -v apktool) (versão $APKTOOL_VERSION)"
+    else
+        missing "apktool 3.x não encontrado (versão detectada: ${APKTOOL_VERSION:-desconhecida})"
+        note "Baixe em https://apktool.org/ e coloque o wrapper no PATH."
+    fi
 else
     missing "apktool 3.x não encontrado (necessário para dex/resource/manifest/gadget)"
     note "Baixe em https://apktool.org/ e coloque o wrapper no PATH."
@@ -64,6 +71,19 @@ if [[ -n "$BUILD_TOOLS" && -x "$BUILD_TOOLS/zipalign" && -x "$BUILD_TOOLS/apksig
 else
     missing "zipalign/apksigner não encontrados em $SDK_ROOT/build-tools"
     note "Rode ./instrumentation/setup_toolchain.sh ou defina ANDROID_SDK_ROOT."
+fi
+
+AAPT2=""
+if [[ -n "$BUILD_TOOLS" && -x "$BUILD_TOOLS/aapt2" ]]; then
+    AAPT2="$BUILD_TOOLS/aapt2"
+elif command -v aapt2 >/dev/null 2>&1; then
+    AAPT2="$(command -v aapt2)"
+fi
+if [[ -n "$AAPT2" ]]; then
+    ok "aapt2: $AAPT2"
+else
+    missing "aapt2 não encontrado (necessário para validar splits e package do --apk)"
+    note "Instale o build-tools do SDK ou coloque aapt2 no PATH."
 fi
 
 KEYTOOL=""
@@ -127,33 +147,50 @@ esac
 
 echo
 echo "Diretórios:"
-mkdir -p "$GADGET_DIR" "$HOME/.raspilot/keys" "$HOME/.raspilot/repack"
+mkdir -p "$GADGET_DIR" "$RASPILOT_ROOT/keys" "$RASPILOT_ROOT/repack"
 ok "gadgets: $GADGET_DIR"
-ok "chaves: $HOME/.raspilot/keys"
-ok "artefatos: $HOME/.raspilot/repack"
+ok "chaves: $RASPILOT_ROOT/keys"
+ok "artefatos: $RASPILOT_ROOT/repack"
 ok "artefatos do projeto: $ROOT/reports/repack"
+
+target_valid() {
+    [[ -s "$1" ]] && \
+        [[ "$(head -c 4 "$1" 2>/dev/null || true)" == $'\x7fELF' ]]
+}
 
 if [[ -n "$ARCH" && "$NO_GADGET" -eq 0 ]]; then
     echo
     echo "Frida Gadget:"
     TARGET="$GADGET_DIR/libgadget-$ARCH.so"
     if [[ -f "$TARGET" && "$FORCE" -eq 0 ]]; then
-        ok "já existe: $TARGET"
-    elif [[ "$CHECK_ONLY" -eq 1 ]]; then
-        warn "ausente: $TARGET (execute sem --check para baixar)"
-    elif [[ -z "$FRIDA_VERSION" ]]; then
-        missing "versão do Frida desconhecida; use --frida-version"
-    else
-        URL="https://github.com/frida/frida/releases/download/${FRIDA_VERSION}/frida-gadget-${FRIDA_VERSION}-android-${ARCH}.so.xz"
-        TMP="$TARGET.xz"
-        echo "  baixando $URL"
-        if curl -L --fail --retry 2 -o "$TMP" "$URL"; then
-            xz -dc "$TMP" > "$TARGET"
-            rm -f "$TMP"
-            ok "Gadget: $TARGET"
+        if target_valid "$TARGET"; then
+            ok "já existe: $TARGET"
+        elif [[ "$CHECK_ONLY" -eq 1 ]]; then
+            warn "arquivo inválido/corrompido: $TARGET (execute sem --check para baixar)"
         else
-            rm -f "$TMP"
-            missing "falha ao baixar o Gadget"
+            warn "arquivo existente inválido; baixando novamente"
+            FORCE=1
+        fi
+    fi
+    if [[ ! -f "$TARGET" || "$FORCE" -eq 1 ]]; then
+        if [[ "$CHECK_ONLY" -eq 1 ]]; then
+            warn "ausente: $TARGET (execute sem --check para baixar)"
+        elif [[ -z "$FRIDA_VERSION" ]]; then
+            missing "versão do Frida desconhecida; use --frida-version"
+        else
+            URL="https://github.com/frida/frida/releases/download/${FRIDA_VERSION}/frida-gadget-${FRIDA_VERSION}-android-${ARCH}.so.xz"
+            TMP_XZ="$(mktemp "${GADGET_DIR}/.libgadget-${ARCH}.XXXXXX.xz")"
+            TMP_SO="$(mktemp "${GADGET_DIR}/.libgadget-${ARCH}.XXXXXX")"
+            echo "  baixando $URL"
+            if curl -L --fail --retry 2 -o "$TMP_XZ" "$URL" && \
+               xz -dc "$TMP_XZ" > "$TMP_SO" && target_valid "$TMP_SO"; then
+                # Só substitui o destino depois de validar o ELF completo.
+                mv -f "$TMP_SO" "$TARGET"
+                ok "Gadget: $TARGET"
+            else
+                missing "falha ao baixar/validar o Gadget (arquivo parcial descartado)"
+            fi
+            rm -f "$TMP_XZ" "$TMP_SO"
         fi
     fi
 fi

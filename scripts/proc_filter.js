@@ -165,7 +165,9 @@ function filterStatus(text) {
 
 // Portas Frida em hex (uppercase) como aparecem em /proc/net/tcp(6).
 // Inclui as portas clássicas e a porta stealth configurada no host.
-var FRIDA_NET_PORTS = ['69A2', '69A3', '__RASPILOT_FRIDA_PORT_HEX__'];
+// A forma decimal também é injetada (diagnóstico/consistência).
+var FRIDA_NET_PORT = __RASPILOT_FRIDA_PORT__;
+var FRIDA_NET_PORTS = ['69A2', '69A3', __RASPILOT_FRIDA_PORT_HEX__];
 
 function filterNetTcp(text) {
     var lines = text.split('\n');

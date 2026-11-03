@@ -333,12 +333,12 @@ class AntiTamperingCheck:
                     logger.debug("wait_for_app_ready falhou no tamper", exc_info=True)
             for _ in range(max(1, int(window))):
                 time.sleep(OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     break
             app_alive = None
             if pid is not None:
                 try:
-                    app_alive = bool(self.dm.is_app_alive(pid))
+                    app_alive = self.dm.is_app_alive(pid)
                 except Exception:
                     app_alive = None
         except Exception as exc:

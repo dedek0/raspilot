@@ -146,6 +146,7 @@ def test_repack_two_step_token(tmp_path):
     store, server = _server(tmp_path)
     state = store.create("com.example.app")
     state.device = {"serial": "SER1"}
+    state.status = "succeeded"
     store.save(state)
 
     async def check():
@@ -168,5 +169,44 @@ def test_repack_two_step_token(tmp_path):
         )
         assert bad["ok"] is False
         assert bad["code"] in ("confirmation_required", "invalid_confirmation")
+
+    _run(check())
+
+
+def test_session_resource_hides_secrets_and_confirmation_token(tmp_path):
+    store, server = _server(tmp_path)
+    state = store.create(
+        "com.example.app",
+        {
+            "tamper_key_pass": "segredo-chave",
+            "tamper_store_pass": "segredo-store",
+        },
+    )
+    state.device = {"serial": "SER1"}
+    state.status = "succeeded"
+    store.save(state)
+    pending = store.request_action(
+        state, "repack", {"variants": ["dex"]}, device="SER1"
+    )
+    token = pending["token"]
+
+    async def check():
+        session = await server.read_resource(
+            f"raspilot://sessions/{state.session_id}/session.json"
+        )
+        text = session[0].content
+        assert "segredo-chave" not in text
+        assert "segredo-store" not in text
+        assert token not in text
+        assert "token_hash" not in text
+
+        status = _payload(
+            await server.call_tool(
+                "raspilot_status", {"session_id": state.session_id}
+            )
+        )
+        assert status["ok"] is True
+        assert status["pending_action"]["action"] == "repack"
+        assert token not in json.dumps(status)
 
     _run(check())

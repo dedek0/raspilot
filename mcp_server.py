@@ -354,7 +354,8 @@ def create_server(tools: Optional[RaspilotTools] = None) -> MCPServer:
         mime_type="application/json",
     )
     def session_resource(session_id: str) -> str:
-        return _read(_session_path(toolset.store, session_id, "session.json"))
+        state = toolset.store.load(session_id)
+        return _json(toolset.store.public_state(state))
 
     @server.resource(
         "raspilot://sessions/{session_id}/summary.json",

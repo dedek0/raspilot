@@ -407,6 +407,11 @@ class RaspilotService:
             raise SessionStateError("--session é obrigatório para retomar")
         store = store or SessionStore(config.state_dir)
         state = store.load(config.session_id)
+        # Segredos ficam no sidecar 0600 e só entram na configuração em
+        # memória para uma retomada interna; nunca voltam ao session.json.
+        for key, value in store.load_secrets(state.session_id).items():
+            if hasattr(config, key):
+                setattr(config, key, value)
         if config.package and config.package != state.package:
             raise SessionStateError(
                 f"sessão {state.session_id} pertence a {state.package}, "
@@ -427,21 +432,22 @@ class RaspilotService:
     def request_cancel(self) -> None:
         """Solicita cancelamento entre dois checks.
 
-        O flag é gravado em ``session.json`` e também no evento local.
-        Uma sessão que ainda não começou é cancelada imediatamente; uma
-        que já está rodando para no próximo limite entre checks.
+        O flag é gravado em ``cancel.json`` (sidecar) e também no evento
+        local, para que o runner o veja mesmo se salvar o estado inteiro
+        depois. Cancelar uma sessão já encerrada é um no-op.
         """
-        self._cancel.set()
         if self.state is None or self.store is None:
             return
-        self.state.cancel_requested = True
-        self.state.progress = dict(self.state.progress or {})
-        self.state.progress["cancel_requested_at"] = self._now()
-        self.state.progress["updated_at"] = self._now()
-        self.store.save(self.state)
+        if self.state.status not in ("pending", "running"):
+            return
+        self._cancel.set()
+        self.store.request_cancel(self.state)
         future = self._future
         if future is not None and future.cancel():
+            if self.state.status not in ("pending", "running"):
+                return
             self.state.status = "cancelled"
+            self.state.progress = dict(self.state.progress or {})
             self.state.progress["finished_at"] = self._now()
             self.state.progress["current_check"] = None
             self.store.save(self.state)
@@ -452,7 +458,8 @@ class RaspilotService:
     ) -> dict:
         """Cancela uma sessão, esteja ela local ou em outro processo.
 
-        Chamadas repetidas são idempotentes para sessões já encerradas.
+        Chamadas repetidas são idempotentes: sessões já encerradas não
+        recebem ``cancel_requested``.
         """
         store = store or SessionStore()
         with _RUNNING_LOCK:
@@ -461,12 +468,7 @@ class RaspilotService:
             service.request_cancel()
             return store.status_payload(service.state)
         state = store.load(session_id)
-        if state.status in ("pending", "running"):
-            state.cancel_requested = True
-            state.progress = dict(state.progress or {})
-            state.progress["cancel_requested_at"] = cls._now()
-            state.progress["updated_at"] = cls._now()
-            store.save(state)
+        store.request_cancel(state)
         return store.status_payload(state)
 
     def run_async(self) -> Future:
@@ -476,6 +478,8 @@ class RaspilotService:
         ``run_async`` retorna imediatamente. Um cliente MCP acompanha
         ``session.json``/``progress`` (ou chama :meth:`wait`); um segundo
         ``run_async`` para a mesma sessão falha com :class:`SessionBusy`.
+        O worker sempre grava um status terminal, mesmo se a validação ou
+        o próprio submit falharem.
         """
         session_id = self.state.session_id if self.state is not None else None
         if session_id:
@@ -485,13 +489,14 @@ class RaspilotService:
                         f"a sessão {session_id} já está em execução"
                     )
                 _RUNNING_SERVICES[session_id] = self
-        self._mark_running(self.config.stage)
         try:
-            future = _EXECUTOR.submit(self.run)
-        except Exception:
+            self._mark_running(self.config.stage)
+            future = _EXECUTOR.submit(self._run_worker)
+        except BaseException:
             if session_id:
                 with _RUNNING_LOCK:
                     _RUNNING_SERVICES.pop(session_id, None)
+            self._ensure_terminal(None)
             raise
         self._future = future
         if session_id:
@@ -499,6 +504,44 @@ class RaspilotService:
                 lambda _future, sid=session_id: self._end_async(sid)
             )
         return future
+
+    def _run_worker(self) -> Any:
+        """Executa o pipeline garantindo um status terminal na sessão."""
+        try:
+            result = self.run()
+        except BaseException as exc:
+            self._ensure_terminal(exc)
+            raise
+        # Mesmo que algum caminho retorne sem fechar a sessão, o worker
+        # deixa um status terminal gravado.
+        self._ensure_terminal(None)
+        return result
+
+    def _ensure_terminal(self, exc: Optional[BaseException]) -> None:
+        """Fecha uma sessão que ficou ``pending``/``running`` após erro."""
+        if self.state is None or self.store is None:
+            return
+        if self.state.status not in ("pending", "running"):
+            return
+        cancelled = isinstance(exc, RunCancelled) or getattr(
+            exc, "code", None
+        ) == "cancelled"
+        status = "cancelled" if cancelled else "failed"
+        if exc is not None and not cancelled:
+            code = getattr(exc, "code", None) or "pipeline_error"
+            self.errors.append({
+                "check": "pipeline",
+                "error": str(exc),
+                "code": code,
+                "timestamp": self._now(),
+            })
+        try:
+            self._mark_finished(status)
+        except Exception:  # pragma: no cover - falha de I/O no fechamento
+            logger.exception(
+                "Falha ao gravar status terminal da sessão %s",
+                self.state.session_id,
+            )
 
     def _end_async(self, session_id: str) -> None:
         with _RUNNING_LOCK:
@@ -596,7 +639,7 @@ class RaspilotService:
             self.reporter.collect(check_name, result)
             if self.state is not None:
                 self.state.skips[check_name] = skip_reason or "check pulado"
-                self._persist_progress(check_name, done=True)
+                self._persist_progress(check_name, done=True, count=False)
             self.progress.check_skipped(
                 check_name, skip_reason or "check pulado"
             )
@@ -638,7 +681,9 @@ class RaspilotService:
         self.progress.check_done(check_name, result)
         return result
 
-    def _persist_progress(self, check_name: str, done: bool) -> None:
+    def _persist_progress(
+        self, check_name: str, done: bool, count: bool = True
+    ) -> None:
         """Atualiza ``session.json`` e o heartbeat após/antes de cada check."""
         if self.state is None or self.store is None:
             return
@@ -648,7 +693,7 @@ class RaspilotService:
         progress["updated_at"] = now
         progress["heartbeat_at"] = now
         progress["pid"] = os.getpid()
-        if done:
+        if done and count:
             progress["completed"] = int(progress.get("completed") or 0) + 1
         self.store.save(self.state)
 
@@ -849,33 +894,34 @@ class RaspilotService:
             )
         if self.state is None or self.store is None:
             raise SessionStateError("run_check exige uma sessão carregada")
-        state = self.state
-        target = state.stage if state.stage in (
-            "detect", "bypass", "full",
-        ) else "detect"
-        original_stage = self.config.stage
-        original_mode = self.config.mode
-        self.config.stage = target
-        if mode:
-            self.config.mode = mode
-        self._suppress_skip_collect = True
-        try:
-            self.run_dynamic(
-                mode=self.config.mode,
-                skip=set(KNOWN_CHECKS) - {check},
-                static_profile=state.static,
-                validate_stage=False,
-                target_stage=target,
-                action=check,
-            )
-        finally:
-            self._suppress_skip_collect = False
-            self.config.stage = original_stage
-            self.config.mode = original_mode
-        payload = self.status()
-        payload["check"] = check
-        payload["result"] = (state.results or {}).get(check)
-        return payload
+        with self._one_shot("run_check"):
+            state = self.state
+            target = state.stage if state.stage in (
+                "detect", "bypass", "full",
+            ) else "detect"
+            original_stage = self.config.stage
+            original_mode = self.config.mode
+            self.config.stage = target
+            if mode:
+                self.config.mode = mode
+            self._suppress_skip_collect = True
+            try:
+                self.run_dynamic(
+                    mode=self.config.mode,
+                    skip=set(KNOWN_CHECKS) - {check},
+                    static_profile=state.static,
+                    validate_stage=False,
+                    target_stage=target,
+                    action=check,
+                )
+            finally:
+                self._suppress_skip_collect = False
+                self.config.stage = original_stage
+                self.config.mode = original_mode
+            payload = self.status()
+            payload["check"] = check
+            payload["result"] = (state.results or {}).get(check)
+            return payload
 
     def save_state(self) -> None:
         """Persiste o estado atual (útil entre chamadas MCP)."""
@@ -937,19 +983,17 @@ class RaspilotService:
             "destructive": True,
             "wipes_app_data": True,
         }
-        self.store.request_action(
+        pending = self.store.request_action(
             self.state, "repack", payload, ttl=ttl, device=serial
         )
-        pending = self.store.pending_action_payload(
-            self.state, reveal_token=True
-        ) or {}
         return {
             "session_id": self.state.session_id,
             "status": "confirmation_required",
             "destructive": True,
             "package": self.state.package,
             "device": serial,
-            "confirmation_token": pending.get("confirmation_token"),
+            "confirmation_token": pending.get("confirmation_token")
+            or pending.get("token"),
             "expires_at": pending.get("expires_at"),
             "variants": payload["variants"],
             "gadget": gadget,
@@ -964,38 +1008,53 @@ class RaspilotService:
         """Etapa 2 do repack: valida o token e executa o teste destrutivo.
 
         O token é de uso único, pertence a esta sessão e ao device atual.
-        Sem token válido nada é desinstalado.
+        O payload gravado no pedido é autoritativo: valores diferentes
+        informados agora são rejeitados, para que o token não seja
+        reaproveitado em outra ação destrutiva.
         """
         if self.state is None or self.store is None:
             raise SessionStateError(
                 "o repack exige uma sessão (RaspilotService.create/resume)"
             )
-        serial = self._device_serial()
-        payload = self.store.confirm_action(
-            self.state,
-            confirmation,
-            action="repack",
-            device=serial,
-        )
-        chosen = list(
-            variants
-            or payload.get("variants")
-            or self.config.tamper_variants
-            or ["asset", "dex"]
-        )
-        gadget_value = gadget or payload.get("gadget")
-        self.config.tamper_method = "repack"
-        self.config.tamper_allow_reinstall = True
-        self.config.tamper_variants = chosen
-        if gadget_value:
-            self.config.tamper_gadget = str(gadget_value)
-        return self._run_repack(chosen, gadget_value)
+        with self._one_shot("run_repack"):
+            serial = self._device_serial()
+            payload = self.store.confirm_action(
+                self.state,
+                confirmation,
+                action="repack",
+                device=serial,
+            )
+            stored_variants = payload.get("variants")
+            if variants is not None and stored_variants is not None:
+                if list(variants) != list(stored_variants):
+                    raise SessionConfirmationError(
+                        "as variantes informadas não correspondem ao pedido "
+                        "confirmado",
+                        code="confirmation_mismatch",
+                    )
+            chosen = list(
+                stored_variants
+                or variants
+                or self.config.tamper_variants
+                or ["asset", "dex"]
+            )
+            stored_gadget = payload.get("gadget")
+            if gadget is not None and gadget != stored_gadget:
+                raise SessionConfirmationError(
+                    "o gadget informado não corresponde ao pedido confirmado",
+                    code="confirmation_mismatch",
+                )
+            gadget_value = stored_gadget
+            self.config.tamper_method = "repack"
+            self.config.tamper_allow_reinstall = True
+            self.config.tamper_variants = chosen
+            if gadget_value:
+                self.config.tamper_gadget = str(gadget_value)
+            return self._run_repack(chosen, gadget_value)
 
     def _run_repack(
         self, variants: Iterable[str], gadget: Optional[str]
     ) -> dict:
-        from checks.tamper_repack import RepackTester
-
         config = self.config
         self.timings = {}
         self.errors = []
@@ -1013,18 +1072,18 @@ class RaspilotService:
                     self.reporter.run_context["session_id"] = (
                         self.state.session_id
                     )
-                probe = RepackTester(
+                probe = AntiTamperingCheck(
                     self.dm,
-                    config.package,
-                    apk_path=config.apk,
-                    output_dir=self._artifacts_dir(),
-                    window=config.window,
-                    variants=tuple(variants),
-                    installer=config.tamper_installer,
+                    mode="bypass",
+                    no_java=config.no_java,
+                    method="repack",
+                    repack_variants=tuple(variants),
                     allow_reinstall=True,
+                    installer=config.tamper_installer,
                     restore=not config.tamper_no_restore,
                     keep_artifacts=config.tamper_keep_artifacts,
-                    timeout=config.tamper_timeout,
+                    output_dir=self._artifacts_dir(),
+                    repack_timeout=config.tamper_timeout,
                     gadget_path=(
                         str(gadget) if gadget else config.tamper_gadget
                     ),
@@ -1035,19 +1094,24 @@ class RaspilotService:
                     key_alias=config.tamper_key_alias,
                     key_pass=config.tamper_key_pass,
                     store_pass=config.tamper_store_pass,
-                ).run()
-                self.reporter.collect(
-                    "anti_tampering",
-                    {
-                        "method": "repack",
-                        "static_detected": False,
-                        **probe,
-                    },
+                ).run_all(
+                    static_profile=self.static_profile,
+                    package_name=config.package,
+                    window=config.window,
+                    apk_path=config.apk,
+                )
+                self.reporter.collect("anti_tampering", probe)
+                json_path, html_path = self.reporter.save(
+                    write_html=not config.json_only
                 )
                 result = RunResult(
                     reporter=self.reporter,
                     device_info=dict(self.device_info),
                     static_profile=self.static_profile,
+                    json_path=json_path,
+                    html_path=html_path,
+                    timings=dict(self.timings),
+                    errors=list(self.errors),
                 )
                 self._persist_session(
                     result, target=self.state.stage, action="repack"
@@ -1209,6 +1273,35 @@ class RaspilotService:
                 self._cleanup()
 
     # -- validação e retomada ------------------------------------------
+    @contextlib.contextmanager
+    def _one_shot(self, label: str):
+        """Registra uma execução avulsa (run_check/run_repack).
+
+        Recusa sessões ``pending``/``running`` e impede duas execuções
+        avulsas no mesmo ``session_id`` neste processo.
+        """
+        if self.state is None or self.store is None:
+            raise SessionStateError(f"{label} exige uma sessão carregada")
+        session_id = self.state.session_id
+        with _RUNNING_LOCK:
+            if session_id in _RUNNING_SERVICES:
+                raise SessionBusy(
+                    f"a sessão {session_id} já está em execução"
+                )
+            fresh = self.store.load(session_id)
+            if fresh.status in ("pending", "running"):
+                raise SessionBusy(
+                    f"a sessão {session_id} está {fresh.status!r}; "
+                    f"{label} exige uma execução concluída"
+                )
+            _RUNNING_SERVICES[session_id] = self
+        try:
+            yield fresh
+        finally:
+            with _RUNNING_LOCK:
+                if _RUNNING_SERVICES.get(session_id) is self:
+                    _RUNNING_SERVICES.pop(session_id, None)
+
     @contextlib.contextmanager
     def _device_lock(self, serial: str):
         """Lock por device; sem store, executa sem lock (testes puros)."""
@@ -1382,14 +1475,26 @@ class RaspilotService:
             else:
                 target = "bypass"
         state.advance(target)
-        state.status = "succeeded" if state.results else "failed"
+        results = dict(state.results or {})
+        all_errors = bool(results) and all(
+            isinstance(payload, dict) and payload.get("error")
+            for payload in results.values()
+        )
+        state.status = (
+            "succeeded" if results and not all_errors else "failed"
+        )
+        completed = sum(
+            1
+            for payload in results.values()
+            if not (isinstance(payload, dict) and payload.get("skipped"))
+        )
         state.progress.update({
             "stage": target,
             "finished_at": self._now(),
             "updated_at": self._now(),
             "current_check": None,
-            "completed": len(state.results),
-            "total": len(state.results),
+            "completed": completed,
+            "total": len(results),
         })
 
         report_json = store.write_json(state, "report.json", doc)
@@ -1461,7 +1566,14 @@ class RaspilotService:
             )
         state.reports = reports
         state.last_action = "report"
-        state.status = "succeeded" if state.results else state.status
+        if state.results:
+            # Relatório nunca promove uma execução que falhou/cancelou.
+            if state.status not in ("failed", "cancelled", "interrupted"):
+                state.status = "succeeded"
+        elif state.status in ("pending", "running"):
+            # ``--stage report`` sem resultados precisa terminar.
+            state.status = "failed"
+        state.progress = dict(state.progress or {})
         state.progress["reported_at"] = self._now()
         store.save(state)
         return RunResult(

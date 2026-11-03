@@ -87,6 +87,7 @@ class Reporter:
         self.run_context: Dict[str, Any] = dict(run_context or {})
         self.static_profile: Optional[dict] = static_profile
         self._results: Dict[str, dict] = {}
+        self._doc_cache: Optional[dict] = None
 
     @property
     def results(self) -> Dict[str, dict]:
@@ -105,6 +106,7 @@ class Reporter:
             result: Dict retornado pelo ``run_all()`` do check.
         """
         self._results[check_name] = result or {}
+        self._doc_cache = None
         logger.debug("Relatório: resultado coletado para %s", check_name)
 
     # ------------------------------------------------------------------
@@ -725,6 +727,8 @@ class Reporter:
             (resultado completo por check).
         """
         summary: Dict[str, Any] = {}
+        if self._doc_cache is not None:
+            return self._doc_cache
         for check_name, result in self._results.items():
             status, resumo = self._status_for(check_name, result)
             resumo["status"] = status
@@ -775,7 +779,7 @@ class Reporter:
             ):
                 execution_log.append({"check": check_name, **step})
 
-        return {
+        doc = {
             "metadata": metadata,
             "summary": summary,
             "execution_log": execution_log,
@@ -786,6 +790,8 @@ class Reporter:
                 else {}
             ),
         }
+        self._doc_cache = doc
+        return doc
 
     # ------------------------------------------------------------------
     # HTML

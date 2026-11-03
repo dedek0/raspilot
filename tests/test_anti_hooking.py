@@ -411,6 +411,9 @@ class TestAppDetection:
         """Morte na janela => reação do RASP + causa externa capturada."""
         dm = mock.MagicMock()
         dm.is_app_alive.return_value = False
+        dm.logcat_since.return_value = [
+            "10-16 10:00:00.000  99  99 I RASP    : frida-server detected",
+        ]
         dm.capture_death_cause.return_value = {
             "evidence": ["crash: Fatal signal 9 (SIGKILL)"],
             "signal": None,
@@ -427,6 +430,22 @@ class TestAppDetection:
         assert any("app_kill_external" in s for s in res["strong_signals"])
         assert res["death_cause"]["summary"] == "morte registrada em logcat"
         dm.capture_death_cause.assert_called_once_with(pid=99, package="com.app")
+
+    def test_unclassified_death_is_not_detection(self):
+        """Morte sem classificação não vira sinal forte anti-hook."""
+        dm = mock.MagicMock()
+        dm.is_app_alive.return_value = False
+        dm.logcat_since.return_value = []
+        check = AntiHookingCheck(dm)
+        with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_hook_detection_in_app(
+                FakeSession(), window=3, pid=99, package_name="com.app"
+            )
+        assert res["detected"] is False
+        assert res["app_alive_at_end"] is False
+        assert res["death_classification"] == "unclassified_death"
+        assert res["observation_status"] == "inconclusive"
+        assert not any("app_terminated" in s for s in res["strong_signals"])
 
     def test_app_kill_trace_is_strong_signal(self):
         """Mensagem do kill_trace (quem matou) vira sinal forte."""
@@ -498,18 +517,40 @@ class TestAttemptBypass:
         assert "não exercitado" in res["skipped_reason"]
 
     def test_app_death_beats_evidence(self):
-        """Morte durante o bypass anula a evidência: RASP reagiu."""
+        """Morte classificada como RASP anula a evidência: RASP reagiu."""
         dm = mock.MagicMock()
         dm.spawn_app.return_value = FakeSession(bypass_messages=[
             _bypass("neutralizado: File.exists(/data/local/tmp/frida-server) -> false"),
         ])
         dm.last_spawn_pid = 42
         dm.is_app_alive.return_value = False
-        with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
+        with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch(
+                 "checks.anti_hooking.classify_failure",
+                 return_value={"is_rasp": True, "kind": "rasp_reaction"},
+             ):
             res = AntiHookingCheck(dm).attempt_bypass("com.app", window=3)
         assert res["success"] is False
         assert res["app_alive_at_end"] is False
         assert any("app_terminated" in log for log in res["bypass_logs"])
+
+    def test_unclassified_death_is_inconclusive_not_blocked(self):
+        """Morte sem classificação não é força da proteção anti-hook."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = FakeSession(bypass_messages=[
+            _bypass("neutralizado: File.exists(/data/local/tmp/frida-server) -> false"),
+        ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = False
+        with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch(
+                 "checks.anti_hooking.classify_failure",
+                 return_value={"is_rasp": False, "kind": "unclassified_death"},
+             ):
+            res = AntiHookingCheck(dm).attempt_bypass("com.app", window=3)
+        assert res["success"] is None
+        assert res["blocked"] is False
+        assert res["skipped_reason"]
 
     def test_spawn_error_is_captured(self):
         """Erro no spawn vira dict com error, sem exceção."""
@@ -653,6 +694,21 @@ class TestAttemptModuleBypass:
             res = check.attempt_module_bypass("com.app", window=3)
         assert res["blocked"] is True
         assert res["success"] is False
+
+    def test_post_window_unclassified_death_is_inconclusive(self):
+        """Morte pós-janela sem classificação não é resistência anti-hook."""
+        mgr = self._manager(
+            neutralize=[{"method": "File.exists", "detail": "x -> false"}],
+            alive=True,
+        )
+        check, dm = self._check(mgr, alive=False)
+        with mock.patch("checks.anti_hooking.classify_failure",
+                        return_value={"is_rasp": False,
+                                      "kind": "unclassified_death"}):
+            res = check.attempt_module_bypass("com.app", window=3)
+        assert res["success"] is None
+        assert res["blocked"] is False
+        assert res["skipped_reason"]
 
     def test_run_all_maps_inconclusive_to_skip(self, tmp_path):
         """success=None no bypass de módulo => bypass_successful=None + reason."""

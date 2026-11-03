@@ -18,9 +18,10 @@ def _make_apk(path, blobs: dict) -> str:
 class FakeXposed:
     """Gerenciador de módulo fake com evidência pré-definida."""
 
-    def __init__(self, evidence, lines=None):
+    def __init__(self, evidence, lines=None, alive=True):
         self.evidence = evidence
         self.lines = list(lines or [])
+        self.alive = alive
         self.calls = []
 
     def detect(self):
@@ -32,7 +33,7 @@ class FakeXposed:
             "ok": True,
             "run": {
                 "pid": 123,
-                "app_alive_at_end": True,
+                "app_alive_at_end": self.alive,
                 "evidence": self.evidence,
                 "lines": self.lines,
                 "module_ready": True,
@@ -82,10 +83,12 @@ def test_module_probe_parses_proxy_queries():
         object(), method="module", xposed=FakeXposed(evidence)
     )
     result = check.attempt_module_probe("com.example.app", window=1)
-    assert result["detected"] is True
+    # Consulta pura é indício, não proteção confirmada.
+    assert result["indicated"] is True
+    assert result["detected"] is False
     assert result["strong_signals"]
     assert result["channels"]["proxy"]
-    # A consulta forte conta como detecção, mas não é uma reação do app.
+    # A consulta forte conta como indício, mas não é uma reação do app.
     assert result["reaction_observed"] is False
     assert result["query_only"] is True
     assert "sem reação" in result["details"]
@@ -99,7 +102,7 @@ def test_module_probe_marks_observed_threat_as_reaction():
         },
     ]
     lines = [
-        "10-29 13:00:00.000 123 456 I C6Bank: vpn detected: blocking access"
+        "10-29 13:00:00.000 123 456 I com.example.app: vpn detected: blocking access"
     ]
     check = AntiProxyCheck(
         object(), method="module", xposed=FakeXposed(evidence, lines=lines)
@@ -173,6 +176,103 @@ def test_module_bypass_records_network_event_filter():
         "SslCertificateValidationFailed" in item
         for item in result["tls_events"]
     )
+
+
+def test_module_bypass_query_only_is_not_masked():
+    """Consulta observada (sem evento mask real) não conta como máscara."""
+    evidence = [
+        {
+            "kind": "observe", "channel": "proxy:vpn",
+            "method": "NetworkCapabilities.hasTransport", "detail": "TRANSPORT_VPN",
+        },
+    ]
+    check = AntiProxyCheck(
+        object(), method="module", xposed=FakeXposed(evidence)
+    )
+    result = check.attempt_module_bypass("com.example.app", window=1)
+    assert result["masked_channels"] == []
+    assert result["success"] is not True
+
+
+def test_module_probe_unclassified_death_is_not_protection():
+    """Morte sem classificação no probe não é proteção confirmada."""
+    evidence = [
+        {
+            "kind": "observe", "channel": "proxy:proxy",
+            "method": "ProxySelector.select", "detail": "https://example.test",
+        },
+    ]
+    check = AntiProxyCheck(
+        object(), method="module",
+        xposed=FakeXposed(evidence, alive=False),
+    )
+    result = check.attempt_module_probe("com.example.app", window=1)
+    assert result["detected"] is False
+    assert result["reaction_observed"] is False
+    assert result["observation_status"] == "inconclusive"
+
+
+def test_module_bypass_unclassified_death_is_inconclusive():
+    """Morte sem classificação no bypass não é resistência da proteção."""
+    evidence = [
+        {
+            "kind": "mask", "channel": "proxy:vpn",
+            "method": "NetworkCapabilities.hasTransport", "detail": "TRANSPORT_VPN=false",
+        },
+    ]
+    check = AntiProxyCheck(
+        object(), method="module",
+        xposed=FakeXposed(evidence, alive=False),
+    )
+    result = check.attempt_module_bypass("com.example.app", window=1)
+    assert result["success"] is None
+    assert result["inconclusive"] is True
+    assert result["blocked"] is False
+
+
+def test_module_bypass_rasp_death_is_blocked():
+    """Morte atribuível ao RASP é resistência real ao bypass."""
+    evidence = [
+        {
+            "kind": "mask", "channel": "proxy:vpn",
+            "method": "NetworkCapabilities.hasTransport", "detail": "TRANSPORT_VPN=false",
+        },
+    ]
+    lines = [
+        "10-29 13:00:00.000 123 456 I com.example.app: frida-server detected",
+    ]
+    check = AntiProxyCheck(
+        object(), method="module",
+        xposed=FakeXposed(evidence, lines=lines, alive=False),
+    )
+    result = check.attempt_module_bypass("com.example.app", window=1)
+    assert result["blocked"] is True
+    assert result["success"] is False
+
+
+def test_query_only_is_skip_not_failure():
+    """Consulta sem reação vira SKIP, não FALHOU."""
+    detection = {
+        "detected": False,
+        "indicated": True,
+        "query_only": True,
+        "detection_methods_found": ["ProxySelector.select: consulta"],
+        "strong_signals": ["ProxySelector.select: consulta"],
+        "weak_signals": [],
+        "channels": {"proxy": ["ProxySelector.select: consulta"]},
+        "app_alive_at_end": True,
+        "observed": True,
+        "observation_status": "ok",
+    }
+    check = AntiProxyCheck(object(), mode="detect")
+    result = check.run_all(
+        "com.example.app",
+        precomputed_detection=detection,
+        static_profile=_clean_profile(),
+    )
+    assert result["protection_detected"] is False
+    assert result["query_only"] is True
+    assert result["status_hint"] == "SKIP"
 
 
 def _clean_profile():
@@ -311,3 +411,24 @@ def test_reporter_anti_proxy_verdicts_and_log():
     assert phases["static"]["outcome"] == "detected"
     assert phases["detection"]["outcome"] == "detected"
     assert phases["bypass"]["outcome"] == "success"
+
+
+class TestScriptReplacements:
+    """A porta stealth do frida-server chega ao proc_filter.js."""
+
+    def test_frida_port_is_rendered_decimal_and_hex(self):
+        from unittest import mock
+
+        from checks.stealth import PROC_FILTER_SCRIPT
+        from script_loader import render_script
+
+        dm = mock.MagicMock()
+        dm.frida_port = 12345
+        dm.last_spawn_package = "com.example.app"
+        check = AntiProxyCheck(dm)
+        with open(PROC_FILTER_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        rendered = render_script(source, check._script_replacements("probe"))
+        assert "12345" in rendered
+        assert "3039" in rendered
+        assert "__RASPILOT_FRIDA_PORT" not in rendered

@@ -388,6 +388,37 @@ class TestEnsureFridaServer:
                 dm.ensure_frida_server()
         assert dm.frida_ready is False
 
+    def test_health_cache_avoids_extra_check_within_ttl(self):
+        """Dentro do TTL, o health check não é refeito."""
+        dm = DeviceManager()
+        dm.frida_ready = True
+        dm._frida_health_checked_at = 100.0
+        with mock.patch("device_manager.FRIDA_HEALTH_TTL", 10.0), \
+                mock.patch("device_manager.time.monotonic", return_value=105.0), \
+                mock.patch.object(dm, "ensure_frida_server") as ensure:
+            assert dm._refresh_frida_health() is True
+        ensure.assert_not_called()
+
+    def test_health_cache_expires_and_rechecks(self):
+        """Fora do TTL, o health check volta a rodar."""
+        dm = DeviceManager()
+        dm.frida_ready = True
+        dm._frida_health_checked_at = 100.0
+        with mock.patch("device_manager.FRIDA_HEALTH_TTL", 10.0), \
+                mock.patch("device_manager.time.monotonic", return_value=120.0), \
+                mock.patch.object(
+                    dm, "ensure_frida_server", return_value=True
+                ) as ensure:
+            assert dm._refresh_frida_health() is True
+        ensure.assert_called_once()
+
+    def test_refresh_does_not_install_when_never_setup(self):
+        """Sem servidor configurado, o spawn não dispara um setup surpresa."""
+        dm = DeviceManager()
+        with mock.patch.object(dm, "ensure_frida_server") as ensure:
+            assert dm._refresh_frida_health() is False
+        ensure.assert_not_called()
+
 
 class TestFridaHelpers:
     """Helpers do frida-server (sem download real)."""
@@ -459,6 +490,23 @@ class TestFridaHelpers:
 class TestLogcatCapture:
     """Buffer/marcadores de logcat usados pelos checks."""
 
+    class _FakeProc:
+        def __init__(self, lines=(), returncode=0):
+            self.stdout = iter(lines)
+            self._returncode = returncode
+
+        def poll(self):
+            return self._returncode
+
+        def terminate(self):
+            self._returncode = -15
+
+        def wait(self, timeout=None):
+            return self._returncode
+
+        def kill(self):
+            self._returncode = -9
+
     def test_mark_and_since(self):
         """Marcador monotônico devolve apenas linhas posteriores."""
         dm = DeviceManager()
@@ -483,6 +531,43 @@ class TestLogcatCapture:
         with mock.patch("device_manager.subprocess.Popen", side_effect=FileNotFoundError):
             assert dm.start_logcat_capture() is False
         dm.stop_logcat_capture()
+
+    def test_start_captures_main_crash_and_events(self):
+        """A captura contínua cobre main, crash e events."""
+        dm = DeviceManager()
+        proc = self._FakeProc(lines=())
+        with mock.patch(
+            "device_manager.subprocess.Popen", return_value=proc
+        ) as popen:
+            assert dm.start_logcat_capture() is True
+            dm._logcat_thread.join(timeout=2)
+        cmd = popen.call_args[0][0]
+        assert cmd[:1] == ["adb"]
+        for buffer in ("main", "crash", "events"):
+            assert buffer in cmd
+
+    def test_reader_death_marks_capture_unavailable(self):
+        """Ao morrer, o leitor zera o processo e marca a captura indisponível."""
+        dm = DeviceManager()
+        proc = self._FakeProc(lines=["10-16 10:00:00.000 1 1 I tag: ok\n"])
+        with mock.patch("device_manager.subprocess.Popen", return_value=proc):
+            assert dm.start_logcat_capture() is True
+            dm._logcat_thread.join(timeout=2)
+        assert dm._logcat_proc is None
+        assert dm._logcat_available is False
+        assert dm.logcat_mark() == 1
+
+    def test_since_uses_snapshot_when_reader_process_died(self):
+        """Processo de logcat morto não devolve []: cai para snapshot."""
+        dm = DeviceManager()
+        dm._logcat_proc = self._FakeProc(returncode=1)
+        dm._logcat_available = True
+        with mock.patch.object(
+            dm, "run_shell",
+            return_value={"ok": True, "rc": 0, "stdout": "snap1\nsnap2", "stderr": ""},
+        ) as shell:
+            assert dm.logcat_since(0) == ["snap1", "snap2"]
+        assert shell.called
 
 
 class TestBaseline:
@@ -596,6 +681,56 @@ class TestSpawnIsolation:
             session = dm.spawn_app("com.app")
         assert session is fake_device.attach.return_value
 
+    def test_spawn_checks_frida_health_first(self):
+        """O spawn consulta (com cache) a saúde do servidor antes de spawnar."""
+        dm = DeviceManager()
+        dm.frida_ready = True
+        fake_device = mock.MagicMock()
+        fake_device.spawn.return_value = 77
+        events = []
+
+        def fake_refresh(force=False):
+            events.append(("health", force))
+            return True
+
+        def fake_spawn(args):
+            events.append(("spawn", args))
+            return 77
+
+        fake_device.spawn.side_effect = fake_spawn
+        with mock.patch.object(dm, "_require_frida"), \
+             mock.patch.object(dm, "_refresh_frida_health", side_effect=fake_refresh), \
+             mock.patch.object(dm, "_frida_device", return_value=fake_device), \
+             mock.patch.object(dm, "run_shell", return_value={
+                 "ok": True, "rc": 0, "stdout": "", "stderr": ""
+             }), \
+             mock.patch("device_manager.time.sleep"):
+            dm.spawn_app("com.app")
+        assert events[0] == ("health", False)
+        assert events[1] == ("spawn", ["com.app"])
+
+    def test_spawn_failure_forces_frida_recheck(self):
+        """Falha no spawn invalida o cache e recheca antes de propagar."""
+        dm = DeviceManager()
+        fake_device = mock.MagicMock()
+        fake_device.spawn.side_effect = RuntimeError("sem processo")
+        calls = []
+
+        def fake_refresh(force=False):
+            calls.append(force)
+            return True
+
+        with mock.patch.object(dm, "_require_frida"), \
+             mock.patch.object(dm, "_refresh_frida_health", side_effect=fake_refresh), \
+             mock.patch.object(dm, "_frida_device", return_value=fake_device), \
+             mock.patch.object(dm, "run_shell", return_value={
+                 "ok": True, "rc": 0, "stdout": "", "stderr": ""
+             }), \
+             mock.patch("device_manager.time.sleep"):
+            with pytest.raises(FridaSetupError):
+                dm.spawn_app("com.app")
+        assert calls == [False, True]
+
 
 class TestSimulateInteraction:
     """Simulação de interação do usuário para exercitar checagens."""
@@ -697,6 +832,26 @@ class TestPidAndDeviceSelection:
             "ok": True, "rc": 0, "stdout": "", "stderr": ""
         }):
             assert dm.is_app_alive(4242) is False
+
+    def test_adb_timeout_is_unknown_not_death(self):
+        """Timeout do adb devolve None (desconhecido), não False."""
+        dm = DeviceManager(device_id="SER1")
+        with mock.patch.object(dm, "run_shell", return_value={
+            "ok": False, "rc": -1, "stdout": "", "stderr": "timeout após 5s"
+        }) as shell, mock.patch("device_manager.time.sleep"):
+            assert dm.is_app_alive(4242) is None
+        assert shell.call_count == 2, "deve retentar uma vez"
+
+    def test_adb_failure_recovers_on_retry(self):
+        """Uma falha transitória não é reportada como morte."""
+        dm = DeviceManager(device_id="SER1")
+        results = [
+            {"ok": False, "rc": -1, "stdout": "", "stderr": "offline"},
+            {"ok": True, "rc": 0, "stdout": "S", "stderr": ""},
+        ]
+        with mock.patch.object(dm, "run_shell", side_effect=results), \
+             mock.patch("device_manager.time.sleep"):
+            assert dm.is_app_alive(4242) is True
 
     def test_get_app_pid_does_not_reuse_other_package(self):
         """PID do último spawn de outro package não é reutilizado."""

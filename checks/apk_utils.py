@@ -73,6 +73,15 @@ def _apk_cache_dir(package_name: str, remotes: List[str]) -> str:
     return os.path.join(root, f"{slug}_{digest}")
 
 
+def _valid_apk(path: str) -> bool:
+    """Confere se o arquivo é um APK/ZIP legível (sem descomprimir tudo)."""
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            return bool(archive.namelist())
+    except (OSError, zipfile.BadZipFile, RuntimeError):
+        return False
+
+
 def pull_apk(dm: object, package_name: str, dest_dir: str) -> List[str]:
     """Baixa (ou reutiliza do cache) o(s) APK(s) de um app para o host.
 
@@ -108,43 +117,66 @@ def pull_apk(dm: object, package_name: str, dest_dir: str) -> List[str]:
                 os.path.join(target_dir, os.path.basename(remote) or f"{package_name}.apk")
                 for remote in remotes
             ]
-            if all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in cached):
+            if all(_valid_apk(p) for p in cached):
                 logger.debug("APK em cache: %s", target_dir)
                 return cached
         except OSError:
             logger.debug("Cache de APK indisponível; usando destino temporário", exc_info=True)
             target_dir = dest_dir
 
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+    except OSError:
+        logger.warning("Não foi possível criar %s", target_dir, exc_info=True)
+        return []
+
     local_paths: List[str] = []
     for remote in remotes:
         local = os.path.join(
             target_dir, os.path.basename(remote) or f"{package_name}.apk"
         )
+        partial = local + ".part"
         try:
             # APKs modernos podem ser grandes — timeout generoso.
-            dm._run_adb(["pull", remote, local], timeout=300)
-            if os.path.isfile(local):
-                local_paths.append(local)
+            dm._run_adb(["pull", remote, partial], timeout=300)
+            if not os.path.isfile(partial) or not _valid_apk(partial):
+                raise ValueError("APK baixado inválido ou incompleto")
+            os.replace(partial, local)
+            local_paths.append(local)
         except Exception:
             logger.warning("Falha ao baixar %s", remote, exc_info=True)
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
+            return []
     return local_paths
 
 
 def _is_scannable_entry(name: str) -> bool:
     """Define quais entradas do APK valem a pena ler.
 
+    Inclui o Manifest binário, DEX, libs nativas, resources e os bundles
+    de frameworks cross-platform (React Native/Hermes) e arquivos JS.
+    Todos são lidos com :data:`BLOB_CAP`, um blob por vez.
+
     Args:
         name: Caminho da entrada dentro do zip.
 
     Returns:
-        True para Manifest binário, DEX, libs nativas e assets/res XML.
+        True para Manifest binário, DEX, libs nativas, resources,
+        assets de framework e bundles/JS.
     """
     return (
         name == "AndroidManifest.xml"
+        or name == "resources.arsc"
         or name.endswith(".dex")
         or name.startswith("lib/") and name.endswith(".so")
         or name.startswith("assets/flutter_assets")
         or name.startswith("res/xml/")
+        # React Native / Hermes / JS bundles (ex:
+        # assets/index.android.bundle, assets/app.js).
+        or name.endswith((".bundle", ".js", ".jsbundle", ".hbc"))
     )
 
 
@@ -155,7 +187,8 @@ def scan_apk(apk_path: str, signatures: List[Signature]) -> Dict[str, List[str]]
     :func:`_is_scannable_entry`) e também nos nomes das entradas (ex:
     ``lib/arm64-v8a/libflutter.so``). O scan para cedo quando todas as
     assinaturas casam e processa um blob por vez (sem acumular centenas
-    de MB do APK em memória).
+    de MB do APK em memória). Bundles grandes (React Native/Hermes,
+    ``resources.arsc``) são lidos até :data:`BLOB_CAP` por streaming.
 
     Args:
         apk_path: Caminho local do APK.
@@ -198,7 +231,8 @@ def scan_apk(apk_path: str, signatures: List[Signature]) -> Dict[str, List[str]]
             if _is_scannable_entry(name):
                 interesting.append(name)
                 try:
-                    _scan_blob(zf.read(name)[:BLOB_CAP])
+                    with zf.open(name) as handle:
+                        _scan_blob(handle.read(BLOB_CAP))
                 except (OSError, RuntimeError, zipfile.BadZipFile):
                     logger.debug("Não foi possível ler %s do APK", name)
 

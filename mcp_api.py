@@ -29,7 +29,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from service import KNOWN_CHECKS, RaspilotService, RunConfig
+from service import KNOWN_CHECKS, RaspilotService, RunCancelled, RunConfig
 from sessions import (
     ERROR_CODES,
     SessionBusy,
@@ -112,6 +112,8 @@ def _to_tool_error(exc: BaseException) -> ToolError:
         return exc
     if isinstance(exc, SessionBusy):
         return ToolBusy(str(exc))
+    if isinstance(exc, RunCancelled):
+        return ToolError(str(exc), code="cancelled")
     if isinstance(exc, SessionNotFound):
         return ToolNotFound(str(exc))
     if isinstance(exc, SessionTimeout):

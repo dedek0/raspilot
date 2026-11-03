@@ -50,12 +50,13 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 from checks.apk_utils import pull_apk, scan_apk
 from checks.static import merge_signature_detection, vector_view
 from checks.stealth import load_stealth, unload_stealth
+from device_manager import frida_port_replacements
 from logcat_analyzer import (
-    HIGH_CONFIDENCE_CATEGORIES,
     analyze_logcat,
     analyze_since,
     format_evidence,
     get_logcat_mark,
+    has_high_confidence,
 )
 from script_loader import load_script_file, safe_detach, safe_unload
 from instrumentation import ModuleConfig, XposedManager
@@ -288,6 +289,7 @@ class AntiEmulatorCheck:
             # O modo é uma string: o placeholder é substituído por um
             # literal JS entre aspas, e não por um identificador.
             "__RASPILOT_EMU_MODE__": json.dumps(mode),
+            **frida_port_replacements(self.dm),
             "__RASPILOT_JAVA_ONLY__": "true" if java_only else "false",
             "__RASPILOT_PACKAGE_NAME__": getattr(self.dm, "last_spawn_package", None) or "",
         }
@@ -909,7 +911,8 @@ class AntiEmulatorCheck:
                     logger.debug("kill_trace.js indisponível na observação", exc_info=True)
             for elapsed in range(max(1, int(window))):
                 time.sleep(OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                # None = estado desconhecido: continua observando.
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     died_after = elapsed + 1
                     logger.info(
                         "Processo %s encerrou durante o probe anti-emulador (~%ss)",
@@ -942,7 +945,7 @@ class AntiEmulatorCheck:
 
         if died_after is None and pid is not None:
             try:
-                if not self.dm.is_app_alive(pid):
+                if self.dm.is_app_alive(pid) is False:
                     died_after = max(1, int(window))
                     logger.info("Processo %s morreu após a janela do probe", pid)
             except Exception:
@@ -1168,7 +1171,8 @@ class AntiEmulatorCheck:
                     logger.debug("kill_trace.js indisponível no bypass", exc_info=True)
             for elapsed in range(max(1, int(window))):
                 time.sleep(OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                # None = estado desconhecido: continua observando.
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     died_after = elapsed + 1
                     logger.info(
                         "Processo %s encerrou durante o bypass anti-emulador (~%ss)",
@@ -1350,10 +1354,7 @@ class AntiEmulatorCheck:
         # O agente morreu dentro do processo: a morte é da ferramenta.
         if logcat.get("agent_terminated"):
             return "instrumentation_crash"
-        logcat_rasp = any(
-            category in (logcat.get("categories") or {})
-            for category in HIGH_CONFIDENCE_CATEGORIES
-        )
+        logcat_rasp = has_high_confidence(logcat)
         if logcat_rasp:
             return "rasp_reaction"
         death = logcat.get("death") or {}
@@ -1602,7 +1603,7 @@ class AntiEmulatorCheck:
         post_window_death = False
         if alive and pid is not None:
             try:
-                if not self.dm.is_app_alive(pid):
+                if self.dm.is_app_alive(pid) is False:
                     alive = False
                     post_window_death = True
             except Exception:

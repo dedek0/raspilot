@@ -7,6 +7,7 @@ from unittest import mock
 from logcat_analyzer import (
     analyze_logcat,
     analyze_since,
+    classify_crash_origin,
     format_evidence,
     get_logcat_mark,
 )
@@ -144,9 +145,65 @@ class TestPidScopedAttribution:
         assert res["target_lines"]
 
 
+class TestParsingFormatsAndEvidence:
+    """Tolerância a formatos de logcat e evidência de alta confiança."""
+
+    def test_events_brief_format_is_attributed(self):
+        """Linha do buffer events em formato brief cita o pid do alvo."""
+        lines = ["I/am_proc_died( 5678): [0,5678,com.app,1]"]
+        res = analyze_logcat(lines, package="com.app", pid=5678)
+        assert res["death"]["detected"] is True
+
+    def test_renamed_loader_marker_in_crash_is_instrumentation(self):
+        """Marcador libloader no backtrace aponta a instrumentação."""
+        lines = [
+            "10-16 10:00:00.000  1234  1234 F DEBUG   : pid: 1234, tid: 1234",
+            "10-16 10:00:00.000  1234  1234 F DEBUG   : #00 pc 0000000000012345  "
+            "/data/local/tmp/libloader64_v8.so",
+        ]
+        assert classify_crash_origin(lines, pid=1234) == "instrumentation"
+
+    def test_renamed_loader_marker_is_agent_crash(self):
+        """Crash citando o loader renomeado é falha da instrumentação."""
+        lines = [
+            "10-16 10:00:00.000  1234  1234 F libc    : Fatal signal 11 "
+            "(SIGSEGV), code 1, fault addr 0x0 in tid 99 "
+            "(com.app), pid 1234 (com.app), libloader64_v8.so",
+        ]
+        res = analyze_logcat(lines, package="com.app", pid=1234)
+        assert res["agent_terminated"] is True
+
+    def test_tls_bare_class_without_error_is_not_evidence(self):
+        """Log de startup citando CertificatePinner não é falha de TLS."""
+        lines = [
+            "10-16 10:00:00.000  1234  1234 I com.app : CertificatePinner initialized",
+            "10-16 10:00:00.000  1234  1234 I com.app : TrustManager ready",
+        ]
+        res = analyze_logcat(lines, package="com.app", pid=1234)
+        assert res["tls_errors"] == []
+        assert res["has_rasp_evidence"] is False
+
+    def test_tls_bare_class_with_error_is_evidence(self):
+        """Nome de classe com contexto de erro sustenta evidência de TLS."""
+        lines = [
+            "10-16 10:00:00.000  1234  1234 E com.app : CertificatePinner: "
+            "pin verification failed",
+        ]
+        res = analyze_logcat(lines, package="com.app", pid=1234)
+        assert res["tls_errors"]
+        assert res["has_rasp_evidence"] is True
+
+    def test_vendor_token_requires_word_boundary(self):
+        """Palavra comum contendo token curto não vira log de vendor."""
+        lines = [
+            "10-16 10:00:00.000  1234  1234 I com.app : linkage initialized",
+        ]
+        res = analyze_logcat(lines, package="com.app", pid=1234)
+        assert res["vendor_signals"] == []
+
+
 class TestHelpers:
     """Helpers tolerantes a DeviceManager fake."""
-
     def test_get_logcat_mark_missing_api(self):
         """DeviceManager sem logcat_mark devolve None."""
         assert get_logcat_mark(object()) is None

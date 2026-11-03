@@ -399,7 +399,7 @@ class SSLPinningCheck:
                     ).start()
             for elapsed in range(max(1, int(window))):
                 time.sleep(OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     died_after = elapsed + 1
                     logger.info(
                         "Processo %s encerrou durante o bypass SSL (~%ss)",

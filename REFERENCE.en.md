@@ -698,7 +698,24 @@ signature change, installer or apktool rebuild. In addition to the
 `resigned` control, apktool variants get a `rebuilt` control (decoded
 and rebuilt with no change). The result separates `original`, `resigned`,
 `rebuilt` and each variant, with `attribution` (`signature`, `content`,
-`signature/content`, `tooling`, `environment`, `inconclusive` or `none`).
+`signature/content`, `tooling`, `environment`, `baseline`, `inconclusive`
+or `none`).
+
+The test refuses a contaminated baseline: if the original APK already
+contains markers from a previous repack (asset, `Probe` class,
+meta-data, provider or Gadget), the result is `SKIP` with
+`attribution=baseline` without uninstalling the app. In debug mode, if
+the re-signed control certificate matches the installed APK (for
+example, the app was already installed by a previous run with the same
+key), the result is also `SKIP`, because the signer change was not
+exercised. With `--tamper-key` (same signer), a dead control is
+attributed to `tooling`, not `signature`. When `--apk` is provided, the
+APK is installed before observing the `original` control and the package
+name is validated. `--apk` requires `aapt2` and, for split apps, the full
+set (base + splits); a directory without `base.apk` is rejected. Signing
+uses `zipalign -p` (and `-P 16` when the local binary supports it), with
+an alignment check after signing. `run_check` and repack refuse sessions
+that are still running.
 
 ```bash
 python main.py --package com.example.app \
@@ -1162,10 +1179,13 @@ Before implementing MCP:
   `{session_id, status, ...}` and `raspilot://sessions/...` resources.
   It is a transport-free facade; the MCP server (`mcp_server.py`) is a
   thin adapter over it.
-- [x] **Repack confirmation:** `request_repack` persists
-  `pending_action` in `session.json`; `run_repack` consumes a single-use
-  token scoped to the session/device, with expiry. It cannot be reused
-  across sessions or devices.
+- [x] **Repack confirmation:** `request_repack` stores the pending action
+  in its own sidecar; the token exists only as a SHA-256 hash, bound to
+  the session, device, variants and gadget. `run_repack` validates the
+  original payload and consumes the token under a file lock (single
+  use), with expiry. Keystore passwords live in `secrets.json` mode
+  `0600`, and neither they nor the token hash appear in `session.json`,
+  `--show-session` or MCP resources.
 - [x] **Concurrency:** simultaneous calls on the same device fail fast
   with `SessionBusy` (on-disk lock + in-process registry); different
   devices run in parallel.

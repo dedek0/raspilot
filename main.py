@@ -790,7 +790,7 @@ def run_show_session(args: argparse.Namespace) -> int:
     """Mostra o estado completo e os recursos de uma sessão."""
     store = SessionStore(getattr(args, "state_dir", None))
     state = store.load(args.show_session)
-    doc = state.to_dict()
+    doc = store.public_state(state)
     doc["resources"] = store.resources(state)
     print(json.dumps(doc, ensure_ascii=False, indent=2))
     return 0

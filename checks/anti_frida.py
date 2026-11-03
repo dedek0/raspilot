@@ -18,12 +18,13 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 
 from checks.static import vector_view
 from checks.stealth import load_stealth, unload_stealth
+from device_manager import frida_port_replacements
 from logcat_analyzer import (
-    HIGH_CONFIDENCE_CATEGORIES,
     analyze_since,
     classify_failure,
     format_detection_signals,
     format_evidence,
+    has_high_confidence,
 )
 from script_loader import (
     enumerate_module_names,
@@ -428,8 +429,7 @@ class AntiFridaCheck:
     def _script_replacements(self, java_only: bool = False) -> Dict[str, str]:
         """Placeholders de configuração injetados nos scripts Frida."""
         return {
-            "__RASPILOT_FRIDA_PORT__": str(self._frida_port()),
-            "__RASPILOT_FRIDA_PORT_HEX__": f"{self._frida_port():04X}",
+            **frida_port_replacements(self.dm),
             "__RASPILOT_JAVA_ONLY__": "true" if java_only else "false",
             "__RASPILOT_PACKAGE_NAME__": getattr(self.dm, "last_spawn_package", None) or "",
         }
@@ -737,6 +737,15 @@ class AntiFridaCheck:
                             found.append(entry)
                             logger.info("App encerrou via kill trace -> %s", entry)
                         return
+                    if payload.get("type") != "frida-detection":
+                        # Mensagens de ciclo de vida do prelude
+                        # (raspilot-java-ready, bootstrap, script-error)
+                        # não são detecção do app. Payloads sem ``type`` são
+                        # aceitos por compatibilidade com scripts antigos.
+                        if payload.get("type") is not None or not (
+                            payload.get("method") or payload.get("detail")
+                        ):
+                            return
                     method = payload.get("method", "?")
                     detail = payload.get("detail", "")
                     entry = f"{method}: {detail}"
@@ -800,7 +809,7 @@ class AntiFridaCheck:
                     logger.debug("kill_trace.js indisponível no anti-frida", exc_info=True)
             for elapsed in range(max(1, int(window))):
                 time.sleep(OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     died_after = elapsed + 1
                     logger.info(
                         "Processo %s encerrou durante a observação (~%ss)", pid, died_after
@@ -916,7 +925,7 @@ class AntiFridaCheck:
         # o carregamento Java que estourou timeout).
         if died_after is None and pid is not None:
             try:
-                if not self.dm.is_app_alive(pid):
+                if self.dm.is_app_alive(pid) is False:
                     died_after = max(1, int(window))
                     logger.info("Processo %s morreu após a janela de observação", pid)
             except Exception:
@@ -976,10 +985,7 @@ class AntiFridaCheck:
             except Exception:
                 logger.debug("Falha ao capturar causa da morte", exc_info=True)
             logcat_death = logcat.get("death") or {}
-            logcat_rasp = any(
-                category in (logcat.get("categories") or {})
-                for category in HIGH_CONFIDENCE_CATEGORIES
-            )
+            logcat_rasp = has_high_confidence(logcat)
             kill_traced = any(item.startswith("app_kill") for item in found)
 
             if kill_traced:
@@ -1182,12 +1188,13 @@ class AntiFridaCheck:
                     logger.debug("kill_trace indisponível no bypass anti-Frida", exc_info=True)
             for _ in range(max(1, int(window))):
                 time.sleep(OBSERVATION_POLL_INTERVAL)
-                if pid is not None and not self.dm.is_app_alive(pid):
+                # None = estado desconhecido: continua observando.
+                if pid is not None and self.dm.is_app_alive(pid) is False:
                     break
             app_alive = None
             if pid is not None:
                 try:
-                    app_alive = bool(self.dm.is_app_alive(pid))
+                    app_alive = self.dm.is_app_alive(pid)
                 except Exception:
                     app_alive = None
         except Exception as exc:
@@ -1238,11 +1245,24 @@ class AntiFridaCheck:
             success = False
             reason = "logcat registrou reação de RASP durante o bypass"
         elif app_alive is True:
-            success = True
-            reason = (
-                "app sobreviveu à evasão"
-                + (" com ações neutralizadas" if neutralized else "")
+            # "App vivo" sozinho não prova que a evasão foi instalada:
+            # sem nenhuma camada de stealth carregada e sem evidência de
+            # neutralização/detecção, o resultado é inconclusivo.
+            evidence = bool(stealth_loaded) or bool(neutralized) or bool(
+                detection_signals
             )
+            if evidence:
+                success = True
+                reason = (
+                    "app sobreviveu à evasão"
+                    + (" com ações neutralizadas" if neutralized else "")
+                )
+            else:
+                success = None
+                reason = (
+                    "bypass não exercitado: nenhuma camada de stealth "
+                    "carregada e nenhuma evidência de neutralização/detecção"
+                )
         else:
             success = None
             reason = "não foi possível confirmar o estado do app"
@@ -1251,6 +1271,9 @@ class AntiFridaCheck:
             "success": success,
             "method": "stealth",
             "app_alive_at_end": app_alive,
+            "stealth_loaded": [
+                os.path.basename(path) for path, _ in stealth_loaded
+            ],
             "neutralized": neutralized,
             "bypass_logs": bypass_logs,
             "detection_signals": detection_signals,

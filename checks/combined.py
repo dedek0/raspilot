@@ -24,11 +24,11 @@ from checks.stealth import (  # noqa: E402
     unload_stealth,
 )
 from logcat_analyzer import (
-    HIGH_CONFIDENCE_CATEGORIES,
     analyze_since,
     classify_failure,
     format_detection_signals,
     format_evidence,
+    has_high_confidence,
 )
 from script_loader import (
     load_java_bundle_files,
@@ -163,10 +163,9 @@ def _frida_detection(
 
     if not app_alive:
         logcat_death = logcat.get("death") or {}
-        logcat_rasp = any(
-            category in (logcat.get("categories") or {})
-            for category in HIGH_CONFIDENCE_CATEGORIES
-        ) or bool(logcat.get("vendor_signals"))
+        logcat_rasp = has_high_confidence(logcat) or bool(
+            logcat.get("vendor_signals")
+        )
         kill_traced = any(item.startswith("app_kill") for item in found)
         if kill_traced:
             death_classification = "rasp_kill"
@@ -310,10 +309,9 @@ def _hooking_detection(
 
     if not app_alive:
         logcat_death = logcat.get("death") or {}
-        logcat_rasp = any(
-            category in (logcat.get("categories") or {})
-            for category in HIGH_CONFIDENCE_CATEGORIES
-        ) or bool(logcat.get("vendor_signals"))
+        logcat_rasp = has_high_confidence(logcat) or bool(
+            logcat.get("vendor_signals")
+        )
         hook_logcat = any(
             isinstance(item, dict)
             and item.get("category") == "hooking"
@@ -599,7 +597,7 @@ def run_combined_observation(
 
         for elapsed in range(max(1, int(window))):
             time.sleep(OBSERVATION_POLL_INTERVAL)
-            if pid is not None and not dm.is_app_alive(pid):
+            if pid is not None and dm.is_app_alive(pid) is False:
                 died_after = elapsed + 1
                 break
     except Exception as exc:
@@ -617,7 +615,7 @@ def run_combined_observation(
 
     if died_after is None and pid is not None:
         try:
-            if not dm.is_app_alive(pid):
+            if dm.is_app_alive(pid) is False:
                 died_after = max(1, int(window))
         except Exception:
             logger.debug("Falha na rechecagem de vida", exc_info=True)
@@ -906,7 +904,7 @@ def run_combined_bypass(
 
         for elapsed in range(max(1, int(window))):
             time.sleep(OBSERVATION_POLL_INTERVAL)
-            if pid is not None and not dm.is_app_alive(pid):
+            if pid is not None and dm.is_app_alive(pid) is False:
                 died_after = elapsed + 1
                 break
     except Exception as exc:

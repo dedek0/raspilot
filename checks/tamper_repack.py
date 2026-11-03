@@ -11,11 +11,17 @@ suporta listen/wait/script. A observação separa app, UI, logcat e payload.
 A instalação é sempre opt-in (``allow_reinstall``). O fluxo salva os APKs
 originais, testa um controle re-assinado sem alteração de conteúdo e, por
 fim, restaura o APK original. Dados do app são perdidos no uninstall.
+
+O teste recusa uma base contaminada (APK já com marcadores de um repack
+anterior) e, no modo debug, um controle cujo certificado não difere do
+APK instalado. Com ``apk_path``, o APK informado é instalado antes de ser
+usado como controle ``original``.
 """
 
 from __future__ import annotations
 
 import glob
+import inspect
 import json
 import logging
 import os
@@ -30,7 +36,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import paths
-from checks.apk_utils import pull_apk
+from checks.apk_utils import contains_bytes, pull_apk
 from logcat_analyzer import analyze_since
 
 logger = logging.getLogger("raspilot.checks.tamper_repack")
@@ -342,6 +348,22 @@ def _run(
     return proc.returncode == 0, output
 
 
+def _operation_timeout(base: int, apk: str) -> int:
+    """Escala o timeout de uma operação com o tamanho do APK.
+
+    O valor configurado é sempre o piso. APKs grandes ganham um segundo
+    extra por MiB acima de 32 MiB, limitado a quatro vezes o piso, para
+    que ``apktool``/assinatura não sejam interrompidos cedo em builds
+    maiores sem aumentar a espera de APKs pequenos.
+    """
+    try:
+        size_mb = os.path.getsize(apk) / (1024 * 1024)
+    except OSError:
+        return base
+    extra = max(0.0, size_mb - 32.0)
+    return min(int(base * 4), int(base + extra))
+
+
 def _keystore(path: Optional[str] = None) -> Tuple[Optional[str], str]:
     """Garante um keystore de debug e devolve ``(caminho, erro)``."""
     target = path or str(paths.keys_dir() / "raspilot-debug.jks")
@@ -409,32 +431,40 @@ def _add_asset(apk: str, output: str) -> Tuple[bool, str]:
         return False, str(exc)
 
 
-def _apktool_modify(
+def _apktool_decode(
     apk: str,
-    output: str,
     work_dir: str,
-    variant: str,
+    tag: str,
     apktool: Optional[str],
     timeout: int,
-    package_name: str = "",
-    gadget_mode: str = "listen",
-) -> Tuple[bool, str]:
-    """Decodifica com apktool, injeta a alteração e reconstrói o APK."""
+    preserve_resources: bool = True,
+) -> Tuple[Optional[str], str]:
+    """Decodifica o APK uma única vez e devolve a árvore de trabalho."""
     if not apktool:
-        return False, "apktool não encontrado"
-    decoded = os.path.join(work_dir, f"decoded-{variant}")
+        return None, "apktool não encontrado"
+    decoded = os.path.join(work_dir, f"decoded-{tag}")
     if os.path.isdir(decoded):
         shutil.rmtree(decoded)
     decode_args = _apktool_prefix(apktool) + [
         "d", "-f", "-j", "4", "-o", decoded, apk,
     ]
-    if variant in ("dex", "rebuilt-dex"):
+    if not preserve_resources:
         # O DEX é a única parte alterada: mantém recursos e manifesto
         # originais intactos no rebuild.
         decode_args.insert(3, "-r")
     ok, text = _run(decode_args, timeout=timeout)
     if not ok:
-        return False, f"apktool d: {text}"
+        return None, f"apktool d: {text}"
+    return decoded, ""
+
+
+def _apktool_apply(
+    decoded: str,
+    variant: str,
+    package_name: str = "",
+    gadget_mode: str = "listen",
+) -> Tuple[bool, str]:
+    """Aplica a alteração de conteúdo na árvore já decodificada."""
     try:
         if variant in ("rebuilt", "rebuilt-dex"):
             pass
@@ -521,20 +551,121 @@ def _apktool_modify(
                 handle.write(text)
         else:
             return False, f"variante desconhecida: {variant}"
-        build_args = _apktool_prefix(apktool) + [
-            "b", "-j", "4",
-        ]
-        if variant in ("dex", "rebuilt-dex"):
-            build_args.append("--copy-original")
-        build_args.extend([decoded, "-o", output])
-        ok, text = _run(build_args, timeout=timeout)
-        if not ok:
-            return False, f"apktool b: {text}"
         return True, ""
+    except OSError as exc:
+        return False, str(exc)
+
+
+def _apktool_build(
+    decoded: str,
+    output: str,
+    variant: str,
+    apktool: Optional[str],
+    timeout: int,
+) -> Tuple[bool, str]:
+    """Reconstrói um APK a partir de uma árvore já decodificada."""
+    if not apktool:
+        return False, "apktool não encontrado"
+    build_args = _apktool_prefix(apktool) + [
+        "b", "-j", "4",
+    ]
+    if variant in ("dex", "rebuilt-dex"):
+        build_args.append("--copy-original")
+    build_args.extend([decoded, "-o", output])
+    ok, text = _run(build_args, timeout=timeout)
+    if not ok:
+        return False, f"apktool b: {text}"
+    return True, ""
+
+
+def _apktool_modify(
+    apk: str,
+    output: str,
+    work_dir: str,
+    variant: str,
+    apktool: Optional[str],
+    timeout: int,
+    package_name: str = "",
+    gadget_mode: str = "listen",
+) -> Tuple[bool, str]:
+    """Decodifica com apktool, injeta a alteração e reconstrói o APK."""
+    decoded, text = _apktool_decode(
+        apk, work_dir, variant, apktool, timeout,
+        preserve_resources=variant not in ("dex", "rebuilt-dex"),
+    )
+    if decoded is None:
+        return False, text
+    try:
+        ok, text = _apktool_apply(
+            decoded, variant, package_name, gadget_mode
+        )
+        if not ok:
+            return False, text
+        return _apktool_build(decoded, output, variant, apktool, timeout)
     finally:
         if os.path.isdir(decoded):
             # O diretório decodificado é grande; libera assim que possível.
             shutil.rmtree(decoded, ignore_errors=True)
+
+
+def _apktool_modify_pair(
+    apk: str,
+    control_output: str,
+    output: str,
+    work_dir: str,
+    variant: str,
+    apktool: Optional[str],
+    timeout: int,
+    package_name: str = "",
+) -> Tuple[bool, str]:
+    """Gera controle e variante DEX a partir de uma única decodificação.
+
+    O controle ``rebuilt-dex`` e a variante ``dex`` compartilham a mesma
+    árvore: o controle é reconstruído sem alterações e, em seguida, o
+    mesmo diretório recebe o smali da variante. Somente ``dex`` é
+    suportado; as demais variantes seguem usando :func:`_apktool_modify`
+    (e pagam uma decodificação própria).
+    """
+    if variant != "dex":
+        return False, f"par não suportado para variante: {variant}"
+    decoded, text = _apktool_decode(
+        apk, work_dir, f"{variant}-pair", apktool, timeout,
+        preserve_resources=False,
+    )
+    if decoded is None:
+        return False, text
+    try:
+        ok, text = _apktool_build(
+            decoded, control_output, "rebuilt-dex", apktool, timeout
+        )
+        if not ok:
+            return False, text
+        ok, text = _apktool_apply(decoded, variant, package_name)
+        if not ok:
+            return False, text
+        return _apktool_build(decoded, output, variant, apktool, timeout)
+    finally:
+        if os.path.isdir(decoded):
+            shutil.rmtree(decoded, ignore_errors=True)
+
+
+def _zipalign_supports_page_align(zipalign: str) -> bool:
+    """Informa se o ``zipalign`` local anuncia a opção ``-P``."""
+    _, text = _run([zipalign, "-h"], timeout=30)
+    return bool(re.search(r"(?:^|\s)-P(?:\s|,|$)", text or ""))
+
+
+def _zipalign_sign_args(zipalign: str, apk: str, output: str) -> List[str]:
+    """Monta os argumentos de alinhamento para a assinatura.
+
+    ``-P 16`` só é usado quando o binário local o suporta; caso contrário
+    o alinhamento continua no modo clássico de página (``-p 4``).
+    """
+    args = [zipalign]
+    if _zipalign_supports_page_align(zipalign):
+        args.extend(["-P", "16"])
+    args.extend(["-p", "-f", "4", apk, output])
+    return args
 
 
 def _sign_apk(
@@ -550,10 +681,13 @@ def _sign_apk(
     if not zipalign or not apksigner:
         return False, "zipalign/apksigner não encontrados"
     aligned = output + ".aligned"
-    ok, text = _run([zipalign, "-f", "4", apk, aligned], timeout=180)
-    if not ok:
-        return False, f"zipalign: {text}"
     try:
+        ok, text = _run(
+            _zipalign_sign_args(zipalign, apk, aligned),
+            timeout=_operation_timeout(180, apk),
+        )
+        if not ok:
+            return False, f"zipalign: {text}"
         ok, text = _run([
             apksigner, "sign",
             "--ks", keystore,
@@ -561,15 +695,22 @@ def _sign_apk(
             "--key-pass", f"pass:{key_pass}",
             "--ks-key-alias", alias,
             "--out", output, aligned,
-        ], timeout=180)
+        ], timeout=_operation_timeout(180, apk))
+        if not ok:
+            return False, f"apksigner: {text}"
+        ok, text = _run(
+            [zipalign, "-c", "-p", "4", output],
+            timeout=_operation_timeout(120, output),
+        )
+        if not ok:
+            return False, f"zipalign -c: {text}"
+        return True, ""
     finally:
+        # Remove o alinhado parcial mesmo quando zipalign/apksigner falham.
         try:
             os.remove(aligned)
         except OSError:
             pass
-    if not ok:
-        return False, f"apksigner: {text}"
-    return True, ""
 
 
 def _signature(apk: str, apksigner: Optional[str]) -> str:
@@ -577,6 +718,165 @@ def _signature(apk: str, apksigner: Optional[str]) -> str:
         return ""
     ok, text = _run([apksigner, "verify", "--print-certs", apk], timeout=120)
     return text if ok else ""
+
+
+def _cert_digest(signature_text: str) -> str:
+    """Extrai o SHA-256 do certificado de ``apksigner verify --print-certs``."""
+    for line in (signature_text or "").splitlines():
+        match = re.search(
+            r"certificate SHA-256 digest:\s*([0-9a-fA-F]+)", line
+        )
+        if match:
+            return match.group(1).lower()
+    return ""
+
+
+def _apk_package(apk: str, aapt2: Optional[str]) -> str:
+    """Lê o package name de um APK via aapt2 (vazio se indisponível)."""
+    if not aapt2:
+        return ""
+    ok, output = _run([aapt2, "dump", "badging", apk], timeout=120)
+    if not ok:
+        return ""
+    match = re.search(r"package: name='([^']+)'", output)
+    return match.group(1) if match else ""
+
+
+def _split_types(manifest_text: str) -> List[str]:
+    """Extrai os tipos de split declarados no manifesto (se houver)."""
+    match = re.search(
+        r"splittypes[^=]*=\s*\"([^\"]*)\"", manifest_text, re.IGNORECASE
+    )
+    if not match:
+        match = re.search(
+            r"splittypes[^=]*=\s*([^\s]+)", manifest_text, re.IGNORECASE
+        )
+    if not match:
+        return []
+    raw = match.group(1).strip("\"'")
+    return [
+        item for item in re.split(r"[,;:\s]+", raw)
+        if item and item.lower() not in ("null", "none")
+    ]
+
+
+def _apk_split_requirements(
+    apk: str, aapt2: Optional[str]
+) -> Tuple[bool, List[str]]:
+    """Detecta se um APK base declara splits obrigatórios.
+
+    Devolve ``(exige_splits, tipos)``. A detecção é conservadora: em caso
+    de dúvida devolve ``(False, [])`` para não bloquear apps de APK único.
+    ``isSplitRequired``/``splitTypes`` no manifesto base são a evidência
+    positiva; o ``pm path`` é usado apenas como corroboração no fluxo.
+    """
+    output = ""
+    if aapt2:
+        ok, text = _run(
+            [aapt2, "dump", "xmltree", "--file", "AndroidManifest.xml", apk],
+            timeout=120,
+        )
+        if ok:
+            output = text
+    if not output:
+        try:
+            with zipfile.ZipFile(apk, "r") as archive:
+                blob = archive.read("AndroidManifest.xml")
+        except (OSError, KeyError, zipfile.BadZipFile):
+            return False, []
+        # O XML binário preserva os nomes dos atributos como strings.
+        required = contains_bytes(blob, b"isSplitRequired") or contains_bytes(
+            blob, b"splitTypes"
+        )
+        return required, []
+    lowered = output.lower()
+    match = re.search(r"issplitrequired[^=]*=\s*([^\s]+)", lowered)
+    if match and match.group(1) in ("true", "1", "0xffffffff"):
+        return True, _split_types(output)
+    types = _split_types(output)
+    if types:
+        return True, types
+    if "splittypes" in lowered:
+        return True, []
+    return False, []
+
+
+def _split_name(apk: str, aapt2: Optional[str]) -> str:
+    """Obtém o nome de um split pelo badging ou pelo nome do arquivo."""
+    if aapt2:
+        ok, output = _run([aapt2, "dump", "badging", apk], timeout=120)
+        if ok:
+            match = re.search(r"\bsplit='([^']+)'", output)
+            if match:
+                return match.group(1)
+    name = os.path.basename(apk)
+    if name.endswith(".apk"):
+        name = name[:-4]
+    if name.startswith("split_"):
+        name = name[len("split_"):]
+    return name
+
+
+BASELINE_DEX_NEEDLES = (
+    b"Lcom/raspilot/repack/Probe;",
+    b"raspilot-repack-probe",
+    b"Lcom/raspilot/repack/GadgetProvider;",
+    b"Lcom/raspilot/repack/GadgetLoader;",
+)
+
+
+def _baseline_markers(apk: str) -> List[str]:
+    """Procura marcadores de um repack anterior dentro do APK.
+
+    O APK instalado é usado como controle ``original``. Se ele já contiver
+    artefatos de uma execução anterior, o controle não representa uma base
+    limpa e variantes como ``dex`` podem virar no-op.
+    """
+    markers: List[str] = []
+    try:
+        with zipfile.ZipFile(apk, "r") as archive:
+            names = set(archive.namelist())
+            if ASSET_NAME in names:
+                markers.append(ASSET_NAME)
+            if "assets/raspilot_gadget.js" in names:
+                markers.append("assets/raspilot_gadget.js")
+            for name in names:
+                if name.startswith("lib/") and name.endswith(
+                    ("libgadget.so", "libgadget.config.so")
+                ):
+                    markers.append(name)
+            if not markers:
+                for name in names:
+                    if not (
+                        name.startswith("classes") and name.endswith(".dex")
+                    ):
+                        continue
+                    blob = archive.read(name)
+                    for needle in BASELINE_DEX_NEEDLES:
+                        if needle in blob:
+                            markers.append(
+                                f"{name}:{needle.decode('ascii', 'ignore')}"
+                            )
+                            break
+                    if markers:
+                        break
+            if "AndroidManifest.xml" in names and not markers:
+                if contains_bytes(
+                    archive.read("AndroidManifest.xml"),
+                    b"raspilot.repack.probe",
+                ):
+                    markers.append(
+                        "AndroidManifest.xml:raspilot.repack.probe"
+                    )
+            if "resources.arsc" in names and not markers:
+                if contains_bytes(
+                    archive.read("resources.arsc"),
+                    b"raspilot_repack_probe",
+                ):
+                    markers.append("resources.arsc:raspilot_repack_probe")
+    except (OSError, zipfile.BadZipFile) as exc:
+        logger.debug("Falha ao procurar marcadores em %s: %s", apk, exc)
+    return sorted(set(markers))
 
 
 def _gadget_config(
@@ -691,6 +991,27 @@ def _inject_gadget_libs(
         return False, str(exc)
 
 
+def _parse_ps_pids(output: str, package_name: str) -> List[int]:
+    """Extrai PIDs cujo nome é exatamente o pacote ou ``pkg:...``.
+
+    Aceita tanto ``ps -A -o PID,NAME`` (nome na segunda coluna) quanto
+    ``ps -A`` (nome na última coluna). Comparações por substring são
+    rejeitadas para não confundir ``com.example.appother`` com o alvo.
+    """
+    pids: List[int] = []
+    for line in (output or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        for candidate in (parts[1], parts[-1]):
+            if candidate == package_name or candidate.startswith(
+                package_name + ":"
+            ):
+                pids.append(int(parts[0]))
+                break
+    return pids
+
+
 class RepackTester:
     """Executa o teste destrutivo de repack com controles e restore."""
 
@@ -739,16 +1060,84 @@ class RepackTester:
         self.key_pass = key_pass or KEYSTORE_PASSWORD
         self.store_pass = store_pass or KEYSTORE_PASSWORD
         self._resolved_installer: Optional[str] = None
+        self._input_error = ""
 
     def _apks(self, dest: str) -> List[str]:
         if self.apk_path:
             if os.path.isdir(self.apk_path):
                 paths = sorted(glob.glob(os.path.join(self.apk_path, "*.apk")))
+                if not any(
+                    os.path.basename(item) == "base.apk" for item in paths
+                ):
+                    self._input_error = (
+                        "o diretório --apk não contém base.apk; informe o "
+                        "conjunto completo de splits (base + splits)"
+                    )
+                    return []
             else:
                 paths = [self.apk_path]
         else:
             paths = pull_apk(self.dm, self.package_name, dest)
+        paths.sort(
+            key=lambda item: (
+                os.path.basename(item) != "base.apk",
+                os.path.basename(item),
+            )
+        )
         return _copy_apks(paths, dest)
+
+    def _validate_apk_input(
+        self, original: Sequence[str], aapt2: Optional[str]
+    ) -> str:
+        """Recusa um ``--apk`` incompleto para apps que exigem splits.
+
+        A checagem é conservadora: só bloqueia quando o manifesto base
+        declara splits obrigatórios ou quando o ``pm path`` mostra que o
+        pacote instalado usa splits e o usuário passou apenas a base.
+        """
+        if not self.apk_path or not original:
+            return ""
+        base = next(
+            (
+                item for item in original
+                if os.path.basename(item) == "base.apk"
+            ),
+            original[0],
+        )
+        is_directory = os.path.isdir(self.apk_path)
+        requires, required_types = _apk_split_requirements(base, aapt2)
+        provided = {
+            _split_name(item, aapt2) for item in original[1:]
+        }
+        missing = [
+            item for item in required_types if item not in provided
+        ]
+        if requires and missing:
+            return (
+                "o --apk não contém o conjunto completo de splits; a base "
+                "exige splits e faltam: " + ", ".join(missing)
+            )
+        if requires and not original[1:]:
+            kind = "diretório" if is_directory else "arquivo"
+            return (
+                f"o {kind} --apk contém apenas a base de um app com splits; "
+                "informe todos os splits junto com a base"
+            )
+        if not requires and len(original) == 1:
+            res = self.dm.run_shell(
+                f"pm path {self.package_name}", timeout=15
+            )
+            installed = [
+                line.split(":", 1)[1].strip()
+                for line in (res.get("stdout") or "").splitlines()
+                if line.startswith("package:")
+            ]
+            if len(installed) > 1 and os.path.basename(base) == "base.apk":
+                return (
+                    "o --apk informado é apenas a base; o pacote instalado "
+                    "usa splits e o conjunto completo é obrigatório"
+                )
+        return ""
 
     def _installer_name(self) -> Optional[str]:
         if self.installer is not None:
@@ -787,9 +1176,11 @@ class RepackTester:
     def _uninstall(self) -> Tuple[bool, str]:
         try:
             output = self.dm._run_adb(["uninstall", self.package_name], timeout=120)
-            return True, output
         except Exception as exc:  # noqa: BLE001
             return False, str(exc)
+        lowered = (output or "").lower()
+        missing = "not installed" in lowered or "unknown package" in lowered
+        return ("Success" in output) or missing, output
 
     def _launch(self) -> Optional[int]:
         self.dm.run_shell(f"am force-stop {self.package_name}", timeout=20)
@@ -800,8 +1191,9 @@ class RepackTester:
         deadline = time.monotonic() + 20
         pid = None
         while time.monotonic() < deadline:
-            pid = self.dm.get_app_pid(self.package_name)
-            if pid is not None:
+            pids = self._app_pids()
+            if pids:
+                pid = pids[0]
                 break
             time.sleep(1)
         return pid
@@ -818,7 +1210,13 @@ class RepackTester:
         return (res.get("stdout") or "").strip()
 
     def _app_pids(self) -> List[int]:
-        """Lista todos os processos do app (apps podem ter vários)."""
+        """Lista todos os processos do app (apps podem ter vários).
+
+        Não usa ``get_app_pid`` como fallback: ele pode devolver um PID
+        antigo (por exemplo, do último spawn do Frida) e mascarar um app
+        morto. Quando ``pidof`` está vazio, ``ps`` é consultado e apenas
+        nomes exatos do pacote (ou ``pkg:...``) são aceitos.
+        """
         pids: List[int] = []
         res = self.dm.run_shell(
             f"pidof {self.package_name} 2>/dev/null", timeout=10
@@ -828,11 +1226,62 @@ class RepackTester:
                 pids.append(int(token))
             except ValueError:
                 continue
-        if not pids:
-            pid = self.dm.get_app_pid(self.package_name)
-            if pid is not None:
-                pids.append(pid)
-        return pids
+        if pids:
+            return pids
+        res = self.dm.run_shell("ps -A -o PID,NAME 2>/dev/null", timeout=10)
+        parsed = _parse_ps_pids(res.get("stdout") or "", self.package_name)
+        if parsed:
+            return parsed
+        res = self.dm.run_shell("ps -A 2>/dev/null", timeout=10)
+        return _parse_ps_pids(
+            res.get("stdout") or "", self.package_name
+        )
+
+    def _focused_package(self) -> str:
+        """Devolve o package em foco, quando o ``dumpsys`` permite saber."""
+        res = self.dm.run_shell(
+            "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+            timeout=8,
+        )
+        text = res.get("stdout") or ""
+        match = re.search(
+            r"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/[A-Za-z0-9_.$]+",
+            text,
+        )
+        return match.group(1) if match else ""
+
+    def _wait_for_app_ready(
+        self, timeout: float, pid: Optional[int] = None
+    ) -> bool:
+        """Aguarda o foco usando ``pid`` quando o DeviceManager suportar."""
+        method = getattr(self.dm, "wait_for_app_ready", None)
+        if method is None:
+            return False
+        try:
+            parameters = inspect.signature(method).parameters
+            supports_pid = "pid" in parameters or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_pid = False
+        try:
+            if supports_pid:
+                ready = bool(
+                    method(self.package_name, timeout=timeout, pid=pid)
+                )
+            else:
+                ready = bool(method(self.package_name, timeout=timeout))
+        except Exception:
+            logger.debug("wait_for_app_ready falhou no repack", exc_info=True)
+            return False
+        if not ready:
+            return False
+        focused = self._focused_package()
+        # Se o dumpsys não informar o foco, confia no DeviceManager; se
+        # informar, exige o package exato para não aceitar um app que
+        # apenas contém o nome do alvo como substring.
+        return not focused or focused == self.package_name
 
     def _gadget_loaded(self, pid: Optional[int] = None) -> bool:
         pids = [pid] if pid is not None else self._app_pids()
@@ -901,10 +1350,21 @@ class RepackTester:
             return False
 
     def _ui_snapshot(self) -> dict:
-        """Captura texto da UI para detectar telas de bloqueio."""
+        """Captura texto da UI para detectar telas de bloqueio.
+
+        O dump usa um caminho único e é removido antes da captura, para
+        não ler um arquivo antigo. O package em foco é registrado junto
+        com o texto: uma tela de bloqueio de outro app não é atribuída ao
+        alvo.
+        """
         dump = (
-            f"/sdcard/raspilot_repack_ui.xml"
+            f"/sdcard/raspilot_repack_ui_{os.getpid()}_"
+            f"{time.monotonic_ns()}.xml"
         )
+        try:
+            self.dm.run_shell(f"rm -f {dump}", timeout=10)
+        except Exception:
+            pass
         res = self.dm.run_shell(
             f"uiautomator dump {dump} >/dev/null 2>&1 && cat {dump}",
             timeout=30,
@@ -928,10 +1388,15 @@ class RepackTester:
             "não é possível continuar", "ambiente não confiável",
         )
         matched = [token for token in strong if token in lowered]
+        focus = self._focused_package()
+        foreign = bool(focus and focus != self.package_name)
         return {
             "ui_text": merged,
             "ui_signals": matched,
-            "ui_blocked": bool(matched),
+            "ui_blocked": bool(matched) and not foreign,
+            "package": self.package_name,
+            "focus_package": focus,
+            "foreign_ui": foreign,
         }
 
     def _observe(self, label: str) -> dict:
@@ -946,12 +1411,7 @@ class RepackTester:
             # O foco é medido logo após o launch. A navegação posterior
             # pode abrir outra tela/app; isso não significa que o app foi
             # bloqueado pelo anti-tampering.
-            try:
-                foreground = bool(self.dm.wait_for_app_ready(
-                    self.package_name, timeout=20
-                ))
-            except Exception:
-                foreground = False
+            foreground = self._wait_for_app_ready(20, pid)
             if foreground:
                 try:
                     self.dm.drive_ui(self.package_name, taps=3, timeout=90)
@@ -976,12 +1436,9 @@ class RepackTester:
         alive = bool(pids)
         foreground_end = False
         if alive:
-            try:
-                foreground_end = bool(self.dm.wait_for_app_ready(
-                    self.package_name, timeout=2
-                ))
-            except Exception:
-                foreground_end = False
+            foreground_end = self._wait_for_app_ready(
+                2, pids[0] if pids else pid
+            )
             if label == "gadget" and not gadget_loaded:
                 gadget_loaded = self._gadget_loaded()
                 if gadget_loaded:
@@ -1007,7 +1464,12 @@ class RepackTester:
             "alive": alive,
             "foreground": foreground,
             "foreground_at_end": foreground_end,
-            "usable": bool(alive and foreground and not ui.get("ui_blocked")),
+            "usable": bool(
+                alive
+                and foreground
+                and foreground_end
+                and not ui.get("ui_blocked")
+            ),
             "ui": ui,
             "signals": {
                 "death": bool((logcat or {}).get("death", {}).get("detected")),
@@ -1042,6 +1504,7 @@ class RepackTester:
         built: Dict[str, List[str]] = {}
         errors: Dict[str, str] = {}
         base = original[0]
+        expected_splits = len(original) - 1
         signed_splits: List[str] = []
         for index, split in enumerate(original[1:]):
             signed_split = os.path.join(
@@ -1052,9 +1515,17 @@ class RepackTester:
                 alias=key_alias, key_pass=key_pass, store_pass=store_pass,
             )
             if not ok:
+                # Sem todos os splits assinados, qualquer instalação
+                # parcial falharia e mascararia o resultado. Aborta o
+                # build inteiro sem produzir controle nem variantes.
                 errors["splits"] = text
-                break
+                return built, errors
             signed_splits.append(signed_split)
+        if len(signed_splits) != expected_splits:
+            errors["splits"] = (
+                f"assinados {len(signed_splits)} de {expected_splits} splits"
+            )
+            return built, errors
 
         signed_base = os.path.join(artifacts, "resigned-base.apk")
         ok, text = _sign_apk(
@@ -1070,6 +1541,8 @@ class RepackTester:
             item for item in self.variants
             if item in ("dex", "resource", "manifest")
         ]
+        operation_timeout = _operation_timeout(self.timeout, base)
+        dex_modified: Optional[str] = None
         if tool_variants:
             rebuilt = os.path.join(artifacts, "rebuilt-base.apk")
             rebuilt_mode = (
@@ -1077,10 +1550,28 @@ class RepackTester:
                 if all(item == "dex" for item in tool_variants)
                 else "rebuilt"
             )
-            ok, text = _apktool_modify(
-                base, rebuilt, artifacts, rebuilt_mode, apktool, self.timeout,
-                package_name=self.package_name,
-            )
+            if tool_variants == ["dex"] and "dex" in self.variants:
+                # Controle rebuilt-dex e variante dex compartilham a
+                # mesma árvore decodificada (uma única chamada a
+                # ``apktool d``).
+                dex_modified = os.path.join(artifacts, "dex-base.apk")
+                ok, text = _apktool_modify_pair(
+                    base, rebuilt, dex_modified, artifacts, "dex", apktool,
+                    operation_timeout, package_name=self.package_name,
+                )
+                if not ok:
+                    # Sem o par, mantém o caminho antigo como fallback;
+                    # o custo extra de decodificação só ocorre na falha.
+                    dex_modified = None
+                    ok, text = _apktool_modify(
+                        base, rebuilt, artifacts, rebuilt_mode, apktool,
+                        operation_timeout, package_name=self.package_name,
+                    )
+            else:
+                ok, text = _apktool_modify(
+                    base, rebuilt, artifacts, rebuilt_mode, apktool,
+                    operation_timeout, package_name=self.package_name,
+                )
             if ok:
                 signed_rebuilt = os.path.join(artifacts, "rebuilt-signed.apk")
                 ok, text = _sign_apk(
@@ -1096,7 +1587,7 @@ class RepackTester:
             control_apk = os.path.join(artifacts, "gadget-control-base.apk")
             ok, text = _apktool_modify(
                 base, control_apk, artifacts, "gadget-control", apktool,
-                self.timeout, package_name=self.package_name,
+                operation_timeout, package_name=self.package_name,
             )
             if ok:
                 control_injected = os.path.join(
@@ -1123,12 +1614,15 @@ class RepackTester:
 
         for variant in self.variants:
             modified = os.path.join(artifacts, f"{variant}-base.apk")
-            if variant == "asset":
+            if variant == "dex" and dex_modified:
+                modified = dex_modified
+                ok, text = True, ""
+            elif variant == "asset":
                 ok, text = _add_asset(base, modified)
             else:
                 ok, text = _apktool_modify(
                     base, modified, artifacts, variant, apktool,
-                    self.timeout, package_name=self.package_name,
+                    operation_timeout, package_name=self.package_name,
                     gadget_mode=gadget_mode,
                 )
             if not ok:
@@ -1159,7 +1653,14 @@ class RepackTester:
             built[variant] = [signed] + signed_splits
         return built, errors
 
-    def _interpret(self, observations: Dict[str, dict], errors: Dict[str, str]) -> dict:
+    def _interpret(
+        self,
+        observations: Dict[str, dict],
+        errors: Dict[str, str],
+        signature_mode: str = "debug",
+        cert_before: str = "",
+        cert_control: str = "",
+    ) -> dict:
         original = observations.get("original") or {}
         resigned = observations.get("resigned") or {}
         variants = [item for item in self.variants if item in observations]
@@ -1179,6 +1680,26 @@ class RepackTester:
                 "status_hint": "SKIP",
                 "verdict_reason": "não foi possível testar o controle re-assinado",
             }
+        signature_changed: Optional[bool] = None
+        if cert_before and cert_control:
+            signature_changed = cert_before != cert_control
+        control_tests_signature = (
+            signature_changed
+            if signature_changed is not None
+            else signature_mode == "debug"
+        )
+        if signature_mode == "debug" and signature_changed is False:
+            return {
+                "tamper_detected": None,
+                "bypass_successful": None,
+                "attribution": "baseline",
+                "status_hint": "SKIP",
+                "signature_changed": False,
+                "verdict_reason": (
+                    "o APK instalado já usa a mesma chave do controle "
+                    "re-assinado; a troca de assinante não foi exercitada"
+                ),
+            }
         resigned_usable = bool(resigned.get("usable"))
         resigned_alive = bool(resigned.get("alive"))
         content = {
@@ -1186,9 +1707,17 @@ class RepackTester:
             for name in variants
             if name in observations
         }
+        def _ui_blocks_target(item: dict) -> bool:
+            """Bloqueio forte só conta se a UI em foco for do alvo."""
+            ui = item.get("ui") or {}
+            focus = ui.get("focus_package")
+            return bool(ui.get("ui_blocked")) and (
+                not focus or focus == self.package_name
+            )
+
         detected = [
             name for name, item in content.items()
-            if item.get("alive") is False
+            if item.get("alive") is False or _ui_blocks_target(item)
         ]
         usable = [
             name for name, item in content.items()
@@ -1204,9 +1733,14 @@ class RepackTester:
                 )
             )
         ]
+        non_gadget_usable = [name for name in usable if name != "gadget"]
+        # A falha do gadget (carregar/conectar) não invalida variantes de
+        # conteúdo que já sobreviveram. Só entra como inconclusiva quando
+        # o gadget é a única evidência disponível.
         inconclusive = [
             name for name, item in content.items()
             if item.get("alive") is True and name not in usable
+            and (name != "gadget" or not non_gadget_usable)
         ]
         tool_variants = [
             item for item in self.variants
@@ -1214,6 +1748,43 @@ class RepackTester:
             and item in observations
         ]
         rebuilt = observations.get("rebuilt") or {}
+        if not resigned_usable:
+            if resigned_alive:
+                return {
+                    "tamper_detected": None,
+                    "bypass_successful": None,
+                    "attribution": "inconclusive",
+                    "status_hint": "SKIP",
+                    "signature_changed": signature_changed,
+                    "verdict_reason": (
+                        "o controle re-assinado ficou vivo, mas não em foco; "
+                        "resultado inconclusivo"
+                    ),
+                }
+            if not control_tests_signature:
+                return {
+                    "tamper_detected": None,
+                    "bypass_successful": None,
+                    "attribution": "tooling",
+                    "status_hint": "SKIP",
+                    "signature_changed": signature_changed,
+                    "verdict_reason": (
+                        "o controle foi assinado com a mesma chave do APK "
+                        "original; a falha não pode ser atribuída à troca "
+                        "de assinante"
+                    ),
+                }
+            attribution = "signature" if not detected else "signature/content"
+            return {
+                "tamper_detected": True,
+                "bypass_successful": False,
+                "attribution": attribution,
+                "status_hint": "OK",
+                "signature_changed": signature_changed,
+                "verdict_reason": (
+                    "o app rejeitou o APK re-assinado sem alteração de conteúdo"
+                ),
+            }
         if tool_variants and not rebuilt.get("usable"):
             if rebuilt.get("alive") is True:
                 return {
@@ -1236,28 +1807,6 @@ class RepackTester:
                     "o rebuild isolado não pode ser atribuído ao app"
                 ),
             }
-        if not resigned_usable:
-            if resigned_alive:
-                return {
-                    "tamper_detected": None,
-                    "bypass_successful": None,
-                    "attribution": "inconclusive",
-                    "status_hint": "SKIP",
-                    "verdict_reason": (
-                        "o controle re-assinado ficou vivo, mas não em foco; "
-                        "resultado inconclusivo"
-                    ),
-                }
-            attribution = "signature" if not detected else "signature/content"
-            return {
-                "tamper_detected": True,
-                "bypass_successful": False,
-                "attribution": attribution,
-                "status_hint": "OK",
-                "verdict_reason": (
-                    "o app rejeitou o APK re-assinado sem alteração de conteúdo"
-                ),
-            }
         gadget_control = observations.get("gadget-control") or {}
         if gadget_control:
             if gadget_control.get("alive") is False:
@@ -1272,7 +1821,7 @@ class RepackTester:
                     ),
                     "payload_failure": False,
                 }
-            if not gadget_control.get("usable"):
+            if not gadget_control.get("usable") and not non_gadget_usable:
                 return {
                     "tamper_detected": None,
                     "bypass_successful": None,
@@ -1314,7 +1863,7 @@ class RepackTester:
                 ),
                 "payload_failure": payload_failed,
             }
-        if payload_failed:
+        if payload_failed and not non_gadget_usable:
             return {
                 "tamper_detected": None,
                 "bypass_successful": None,
@@ -1350,7 +1899,7 @@ class RepackTester:
 
     def run(self) -> dict:
         if not self.allow_reinstall:
-            return {
+            result = {
                 "tamper_detected": None,
                 "bypass_successful": None,
                 "probe_method": "repack",
@@ -1361,8 +1910,9 @@ class RepackTester:
                 ),
                 "timestamp": _now_iso(),
             }
+            return result
         if not self.variants:
-            return {
+            result = {
                 "tamper_detected": None,
                 "bypass_successful": None,
                 "probe_method": "repack",
@@ -1370,11 +1920,12 @@ class RepackTester:
                 "skipped_reason": "nenhuma variante de repack selecionada",
                 "timestamp": _now_iso(),
             }
+            return result
         keystore, signature_mode, error = _resolve_keystore(
             self.key_path, self.key_alias, self.key_pass, self.store_pass
         )
         if not keystore:
-            return {
+            result = {
                 "tamper_detected": None,
                 "bypass_successful": None,
                 "probe_method": "repack",
@@ -1382,11 +1933,16 @@ class RepackTester:
                 "skipped_reason": error,
                 "timestamp": _now_iso(),
             }
+            return result
         zipalign = _find_tool("zipalign", "ANDROID_SDK_ROOT")
         apksigner = _find_tool("apksigner", "ANDROID_SDK_ROOT")
         apktool = shutil.which("apktool")
+        aapt2 = (
+            _find_tool("aapt2", "ANDROID_SDK_ROOT")
+            if self.apk_path else None
+        )
         if not zipalign or not apksigner:
-            return {
+            result = {
                 "tamper_detected": None,
                 "bypass_successful": None,
                 "probe_method": "repack",
@@ -1394,6 +1950,20 @@ class RepackTester:
                 "skipped_reason": "zipalign/apksigner não encontrados",
                 "timestamp": _now_iso(),
             }
+            return result
+        if self.apk_path and not aapt2:
+            result = {
+                "tamper_detected": None,
+                "bypass_successful": None,
+                "probe_method": "repack",
+                "status_hint": "ERROR",
+                "skipped_reason": (
+                    "--apk exige aapt2 para validar o package name e o "
+                    "conjunto de splits"
+                ),
+                "timestamp": _now_iso(),
+            }
+            return result
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         base_dir = os.path.join(self.output_dir, "repack")
         os.makedirs(base_dir, exist_ok=True)
@@ -1414,20 +1984,122 @@ class RepackTester:
         try:
             original = self._apks(os.path.join(artifacts, "original"))
             if not original:
-                return {
+                result = {
                     "tamper_detected": None,
                     "bypass_successful": None,
                     "probe_method": "repack",
                     "status_hint": "ERROR",
-                    "skipped_reason": "APK original indisponível",
+                    "skipped_reason": (
+                        self._input_error or "APK original indisponível"
+                    ),
                     "timestamp": _now_iso(),
                 }
+                return result
+            base_apk = next(
+                (
+                    item for item in original
+                    if os.path.basename(item) == "base.apk"
+                ),
+                original[0],
+            )
+            markers = _baseline_markers(base_apk)
+            if markers:
+                result = {
+                    "tamper_detected": None,
+                    "bypass_successful": None,
+                    "probe_method": "repack",
+                    "status_hint": "SKIP",
+                    "attribution": "baseline",
+                    "verdict_reason": (
+                        "o APK original já contém marcadores de um repack "
+                        "anterior; use um APK limpo"
+                    ),
+                    "skipped_reason": (
+                        "baseline contaminada: " + ", ".join(markers)
+                    ),
+                    "baseline_markers": markers,
+                    "signature_changed": None,
+                    "timestamp": _now_iso(),
+                }
+                return result
+            if self.apk_path:
+                package = _apk_package(base_apk, aapt2)
+                if not package:
+                    result = {
+                        "tamper_detected": None,
+                        "bypass_successful": None,
+                        "probe_method": "repack",
+                        "status_hint": "ERROR",
+                        "skipped_reason": (
+                            "não foi possível ler o package name do --apk"
+                        ),
+                        "timestamp": _now_iso(),
+                    }
+                    return result
+                if package != self.package_name:
+                    result = {
+                        "tamper_detected": None,
+                        "bypass_successful": None,
+                        "probe_method": "repack",
+                        "status_hint": "ERROR",
+                        "skipped_reason": (
+                            f"--apk pertence a {package}, não a "
+                            f"{self.package_name}"
+                        ),
+                        "timestamp": _now_iso(),
+                    }
+                    return result
+            input_error = self._validate_apk_input(original, aapt2)
+            if input_error:
+                result = {
+                    "tamper_detected": None,
+                    "bypass_successful": None,
+                    "probe_method": "repack",
+                    "status_hint": "ERROR",
+                    "skipped_reason": input_error,
+                    "timestamp": _now_iso(),
+                }
+                return result
             self._resolved_installer = self._installer_name()
-            signature_before = _signature(original[0], apksigner)
+            signature_before = _signature(base_apk, apksigner)
+            if self.apk_path:
+                # Garante que o controle "original" seja exatamente o APK
+                # informado; o app instalado pode ter outro assinante.
+                touched = True
+                uninstalled, text = self._uninstall()
+                if not uninstalled:
+                    result = {
+                        "tamper_detected": None,
+                        "bypass_successful": None,
+                        "probe_method": "repack",
+                        "status_hint": "ERROR",
+                        "skipped_reason": (
+                            "não foi possível preparar o --apk: " + text
+                        ),
+                        "timestamp": _now_iso(),
+                    }
+                    return result
+                installed, text = self._install(original, replace=False)
+                if not installed:
+                    result = {
+                        "tamper_detected": None,
+                        "bypass_successful": None,
+                        "probe_method": "repack",
+                        "status_hint": "ERROR",
+                        "skipped_reason": (
+                            "não foi possível instalar o --apk: " + text
+                        ),
+                        "timestamp": _now_iso(),
+                    }
+                    return result
             observations["original"] = self._observe("original")
             if not observations["original"].get("usable"):
-                verdict = self._interpret(observations, errors)
-                return {
+                verdict = self._interpret(
+                    observations, errors,
+                    signature_mode=signature_mode,
+                    cert_before=_cert_digest(signature_before),
+                )
+                result = {
                     **verdict,
                     "probe_method": "repack",
                     "observations": observations,
@@ -1435,6 +2107,7 @@ class RepackTester:
                     "artifacts": {"directory": None},
                     "timestamp": _now_iso(),
                 }
+                return result
             gadget_path = None
             gadget_abi = ""
             gadget_script: Optional[bytes] = None
@@ -1445,7 +2118,7 @@ class RepackTester:
                 )
                 if not gadget_path:
                     if self.variants == ["gadget"]:
-                        return {
+                        result = {
                             "tamper_detected": None,
                             "bypass_successful": None,
                             "probe_method": "repack",
@@ -1455,13 +2128,14 @@ class RepackTester:
                             "errors": errors,
                             "timestamp": _now_iso(),
                         }
+                        return result
                     errors["gadget"] = gadget_error
                     self.variants = [
                         item for item in self.variants if item != "gadget"
                     ]
                 if gadget_path and self.gadget_mode == "script":
                     if not self.gadget_script:
-                        return {
+                        result = {
                             "tamper_detected": None,
                             "bypass_successful": None,
                             "probe_method": "repack",
@@ -1473,11 +2147,12 @@ class RepackTester:
                             "errors": errors,
                             "timestamp": _now_iso(),
                         }
+                        return result
                     try:
                         with open(self.gadget_script, "rb") as handle:
                             gadget_script = handle.read()
                     except OSError as exc:
-                        return {
+                        result = {
                             "tamper_detected": None,
                             "bypass_successful": None,
                             "probe_method": "repack",
@@ -1489,6 +2164,7 @@ class RepackTester:
                             "errors": errors,
                             "timestamp": _now_iso(),
                         }
+                        return result
             if signature_mode == "original":
                 build_alias = self.key_alias
                 build_key_pass = self.key_pass
@@ -1506,7 +2182,7 @@ class RepackTester:
                 store_pass=build_store_pass,
             )
             if "resigned" not in built:
-                return {
+                result = {
                     "tamper_detected": None,
                     "bypass_successful": None,
                     "probe_method": "repack",
@@ -1519,16 +2195,40 @@ class RepackTester:
                     "errors": errors,
                     "timestamp": _now_iso(),
                 }
+                return result
+            signature_control = _signature(
+                built["resigned"][0], apksigner
+            )
+            cert_before = _cert_digest(signature_before)
+            cert_control = _cert_digest(signature_control)
+            signature_changed = (
+                cert_before != cert_control
+                if cert_before and cert_control
+                else None
+            )
+            touched = True
             uninstalled, text = self._uninstall()
             if not uninstalled:
                 errors["uninstall"] = text
+                result = {
+                    "tamper_detected": None,
+                    "bypass_successful": None,
+                    "probe_method": "repack",
+                    "status_hint": "ERROR",
+                    "skipped_reason": (
+                        "não foi possível desinstalar o app; repack abortado: "
+                        + text
+                    ),
+                    "observations": observations,
+                    "errors": errors,
+                    "timestamp": _now_iso(),
+                }
+                return result
+            installed, text = self._install(built["resigned"], replace=False)
+            if installed:
+                observations["resigned"] = self._observe("resigned")
             else:
-                touched = True
-                installed, text = self._install(built["resigned"], replace=False)
-                if installed:
-                    observations["resigned"] = self._observe("resigned")
-                else:
-                    errors["resigned_install"] = text
+                errors["resigned_install"] = text
             if "rebuilt" in built:
                 installed, text = self._install(built["rebuilt"], replace=True)
                 if installed:
@@ -1558,7 +2258,12 @@ class RepackTester:
                     errors[variant + "_install"] = text
                     continue
                 observations[variant] = self._observe(variant)
-            verdict = self._interpret(observations, errors)
+            verdict = self._interpret(
+                observations, errors,
+                signature_mode=signature_mode,
+                cert_before=cert_before,
+                cert_control=cert_control,
+            )
             result = {
                 **verdict,
                 "probe_method": "repack",
@@ -1567,18 +2272,26 @@ class RepackTester:
                 "details": verdict.get("verdict_reason"),
                 "original_alive": (observations.get("original") or {}).get("alive"),
                 "control_alive": (observations.get("resigned") or {}).get("alive"),
-                "tamper_alive": (observations.get(variant) or {}).get("alive")
-                if self.variants else None,
+                "tamper_alive": next(
+                    (
+                        (observations.get(name) or {}).get("alive")
+                        for name in self.variants
+                        if name in observations
+                    ),
+                    None,
+                ),
+                "variant_alive": {
+                    name: (observations.get(name) or {}).get("alive")
+                    for name in self.variants
+                },
                 "observations": observations,
                 "errors": errors,
                 "signature_mode": signature_mode,
                 "signature_before": signature_before,
-                "signature_after": _signature(
-                    (built.get("asset") or built.get("dex")
-                     or built.get("resource") or built.get("manifest")
-                     or built.get("resigned") or [""])[0],
-                    apksigner,
-                ),
+                "signature_after": signature_control,
+                "signature_changed": signature_changed,
+                "apk_path": self.apk_path,
+                "baseline_markers": [],
                 "installer": self._installer_name(),
                 "splits": [os.path.basename(item) for item in original[1:]],
                 "ui_blocked": [
@@ -1632,9 +2345,25 @@ class RepackTester:
                     restore_result = {"ok": restored, "detail": text}
                 except Exception as exc:  # noqa: BLE001
                     restore_result = {"ok": False, "detail": str(exc)}
-            if not self.keep_artifacts:
+            restore_failed = bool(restore_result) and not bool(
+                restore_result.get("ok")
+            )
+            if not self.keep_artifacts and not restore_failed:
                 shutil.rmtree(artifacts, ignore_errors=True)
+            elif restore_failed:
+                logger.warning(
+                    "Restore falhou; artefatos mantidos em %s", artifacts
+                )
             if result:
                 result["restore"] = restore_result
+                if restore_failed:
+                    # O diretório é a única cópia dos APKs/artefatos após
+                    # um restore malsucedido; não pode ser apagado.
+                    result["restore_failed"] = True
+                    artifacts_info = result.setdefault("artifacts", {})
+                    artifacts_info["directory"] = artifacts
+                    artifacts_info["temporary"] = False
+                    artifacts_info["retained"] = True
+                    result["restore"]["artifacts_retained"] = True
             if restore_result:
                 logger.info("Restore do repack: %s", restore_result)

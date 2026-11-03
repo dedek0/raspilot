@@ -217,15 +217,17 @@ def test_bypass_modulo_com_instalacao_e_ocultacao_verificadas_sem_consulta_do_ap
 
 
 def test_bypass_modulo_com_app_morto(clean_dm):
-    """App encerrado durante o bypass: a proteção resistiu."""
+    """Morte não atribuível ao RASP durante o bypass é inconclusiva."""
     manager = FakeXposed(phases={
         ("observe", "off"): _run(),
         ("bypass", "off"): _run(alive=False),
     })
     check = AntiHookingCheck(clean_dm, method="module", xposed=manager)
     result = check.attempt_module_bypass("com.example.app")
-    assert result["success"] is False
+    assert result["success"] is None
+    assert result["blocked"] is False
     assert result["app_alive_at_end"] is False
+    assert "encerrou durante o bypass" in result["skipped_reason"]
 
 
 def test_bypass_modulo_sem_gerenciador(clean_dm):

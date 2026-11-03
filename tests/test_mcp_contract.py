@@ -230,6 +230,7 @@ def test_repack_em_duas_etapas_e_token_de_uso_unico(tmp_path):
     )
     svc = RaspilotService.create(config, store=store, device=FakeDevice())
     svc.state.device = {"serial": "SER1"}
+    svc.state.status = "succeeded"
     store.save(svc.state)
     tools = RaspilotTools(
         store=store, service_factory=_factory(store), device_id="SER1"
@@ -267,6 +268,7 @@ def test_repack_executa_apos_confirmacao(tmp_path, monkeypatch):
             return {
                 "tamper_detected": True,
                 "bypass_successful": False,
+                "probe_method": "repack",
                 "variants": ["dex"],
                 "skipped_reason": None,
             }
@@ -284,6 +286,7 @@ def test_repack_executa_apos_confirmacao(tmp_path, monkeypatch):
     )
     svc = RaspilotService.create(config, store=store, device=FakeDevice())
     svc.state.device = {"serial": "SER1"}
+    svc.state.status = "succeeded"
     store.save(svc.state)
     tools = RaspilotTools(
         store=store, service_factory=_factory(store), device_id="SER1"
@@ -299,6 +302,9 @@ def test_repack_executa_apos_confirmacao(tmp_path, monkeypatch):
     assert result["status"] == "succeeded"
     assert result["checks"]["anti_tampering"]["outcome"] == "ok"
     assert result["reports"]["report_json"]
+    assert result["summary"]["anti_tampering"]["probe_method"] == "repack"
+    assert result["summary"]["anti_tampering"]["bypass"]["method"] == "repack"
+    assert result["reports"]["last_run_json"]
     assert store.load(svc.state.session_id).pending_action is None
 
 
@@ -310,3 +316,42 @@ def test_safe_call_devolve_codigo_estavel():
     assert payload["ok"] is False
     assert payload["code"] == "session_not_found"
     assert "sumiu" in payload["message"]
+
+
+def test_run_cancelled_maps_to_cancelled_code():
+    from service import RunCancelled
+
+    payload = safe_call(lambda: (_ for _ in ()).throw(RunCancelled("parou")))
+    assert payload["ok"] is False
+    assert payload["code"] == "cancelled"
+
+
+def test_resume_applies_secret_sidecar_without_exposing_it(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    config = RunConfig(
+        package="com.example.app",
+        device_id="SER1",
+        stage="detect",
+        output_dir=str(tmp_path / "out"),
+        state_dir=str(tmp_path / "sessions"),
+        static_engine="off",
+        tamper_key_pass="chave-sidecar",
+        tamper_store_pass="store-sidecar",
+    )
+    svc = RaspilotService.create(config, store=store)
+    sid = svc.state.session_id
+
+    resumed_config = RunConfig(
+        package="com.example.app",
+        state_dir=str(tmp_path / "sessions"),
+        session_id=sid,
+        static_engine="off",
+    )
+    resumed = RaspilotService.resume(resumed_config, store=store)
+    assert resumed.config.tamper_key_pass == "chave-sidecar"
+    assert resumed.config.tamper_store_pass == "store-sidecar"
+    raw = (Path(svc.state.directory) / "session.json").read_text(
+        encoding="utf-8"
+    )
+    assert "chave-sidecar" not in raw
+    assert "store-sidecar" not in raw

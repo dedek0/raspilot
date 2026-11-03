@@ -845,7 +845,7 @@ class XposedManager:
         while elapsed < max(1, int(window)):
             time.sleep(POLL_INTERVAL)
             elapsed += 1
-            if pid is not None and not self.dm.is_app_alive(pid):
+            if pid is not None and self.dm.is_app_alive(pid) is False:
                 died_after = elapsed
                 break
 

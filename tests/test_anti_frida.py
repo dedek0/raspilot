@@ -269,6 +269,22 @@ class TestAppDetection:
         assert res["vulnerable"] is True
         assert res["detection_methods_found"] == []
 
+    def test_prelude_lifecycle_messages_not_counted(self):
+        """Mensagens do prelude Java/erro de script não são detecção do app."""
+        check = AntiFridaCheck(mock.MagicMock())
+        session = FakeSession(messages=[
+            {"type": "send", "payload": {"type": "raspilot-java-ready"}},
+            {"type": "send", "payload": {"type": "raspilot-java-bootstrap"}},
+            {"type": "send", "payload": {
+                "type": "raspilot-java-unavailable", "message": "sem Java"}},
+            {"type": "send", "payload": {
+                "type": "raspilot-script-error", "message": "hook falhou"}},
+        ])
+        with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_frida_detection_in_app(session)
+        assert res["vulnerable"] is True
+        assert res["detection_methods_found"] == []
+
     def test_app_death_during_observation_without_evidence_is_inconclusive(self):
         """Morte na janela sem logcat/baseline => inconclusivo, não RASP confirmado."""
         dm = mock.MagicMock()
@@ -538,12 +554,53 @@ class TestBypassPhase:
         dm.last_spawn_pid = 321
         dm.is_app_alive.return_value = True
         check = AntiFridaCheck(dm, mode="bypass", no_java=True)
-        with mock.patch("checks.anti_frida.load_stealth", return_value=[]), \
-             mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+        with mock.patch(
+            "checks.anti_frida.load_stealth",
+            return_value=[("proc_filter.js", object())],
+        ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
             result = check.attempt_bypass("com.example.app", window=1)
         assert result["success"] is True
         assert result["method"] == "stealth"
+        assert result["stealth_loaded"] == ["proc_filter.js"]
         dm.resume_app.assert_called_once()
+
+    def test_neutralization_is_evidence_even_without_stealth_list(self):
+        """Neutralização real é evidência de bypass, mesmo sem lista de stealth."""
+        dm = mock.MagicMock()
+        dm.logcat_mark = None
+        dm.last_spawn_package = "com.example.app"
+        dm.last_spawn_pid = 321
+        dm.is_app_alive.return_value = True
+        check = AntiFridaCheck(dm, mode="bypass", no_java=True)
+
+        def fake_load(session, on_message=None, **kwargs):
+            if on_message is not None:
+                on_message({"type": "send", "payload": {
+                    "type": "raspilot-neutralized",
+                    "message": "libc.memcmp neutralizado",
+                }}, None)
+            return []
+
+        with mock.patch(
+            "checks.anti_frida.load_stealth", side_effect=fake_load
+        ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            result = check.attempt_bypass("com.example.app", window=1)
+        assert result["success"] is True
+        assert result["neutralized"]
+
+    def test_alive_without_stealth_or_evidence_is_inconclusive(self):
+        """App vivo sem stealth e sem evidência => success=None."""
+        dm = mock.MagicMock()
+        dm.logcat_mark = None
+        dm.last_spawn_package = "com.example.app"
+        dm.last_spawn_pid = 321
+        dm.is_app_alive.return_value = True
+        check = AntiFridaCheck(dm, mode="bypass", no_java=True)
+        with mock.patch("checks.anti_frida.load_stealth", return_value=[]), \
+             mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            result = check.attempt_bypass("com.example.app", window=1)
+        assert result["success"] is None
+        assert "não exercitado" in result["skipped_reason"]
 
     def test_death_during_bypass_is_resistance(self):
         dm = mock.MagicMock()

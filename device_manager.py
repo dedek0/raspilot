@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from typing import Deque, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 from logcat_analyzer import analyze_logcat, analyze_since
 
@@ -42,6 +42,12 @@ CONNECT_TIMEOUT = 15
 
 # Intervalo entre as tentativas de conexão.
 CONNECT_RETRY_INTERVAL = 1.0
+
+# TTL do cache de saúde do frida-server. Dentro da janela, o spawn não
+# paga um novo `frida-ps`; fora dela, um health check curto confirma que
+# o servidor sobreviveu ao check anterior (apps com anti-Frida podem
+# derrubá-lo durante uma fase).
+FRIDA_HEALTH_TTL = 10.0
 
 # Intervalo entre as consultas de pid durante o baseline.
 BASELINE_POLL_INTERVAL = 1.0
@@ -73,6 +79,32 @@ MEMFD_RENAMES: Tuple[bytes, bytes] = (
     (b"frida-agent-64.so", b"libloader64_v8.so"),
     (b"frida-agent-32.so", b"libloader32_v7.so"),
 )
+
+
+def frida_port_replacements(dm: object) -> Dict[str, str]:
+    """Monta os placeholders de porta do frida-server para scripts Frida.
+
+    Centraliza a injeção da porta stealth real (decimal e hexadecimal)
+    usada por ``proc_filter.js`` e pelos scripts de evasão. A porta vem
+    de ``dm.frida_port`` quando disponível; caso contrário, usa
+    :data:`FRIDA_PORT`.
+
+    Args:
+        dm: Instância de ``DeviceManager`` (ou fake compatível).
+
+    Returns:
+        Dict com ``__RASPILOT_FRIDA_PORT__`` e
+        ``__RASPILOT_FRIDA_PORT_HEX__``.
+    """
+    value = getattr(dm, "frida_port", None)
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        port = FRIDA_PORT
+    return {
+        "__RASPILOT_FRIDA_PORT__": str(port),
+        "__RASPILOT_FRIDA_PORT_HEX__": f"{port:04X}",
+    }
 
 
 class DeviceConnectionError(Exception):
@@ -130,6 +162,9 @@ class DeviceManager:
         self._pending_resume: Optional[tuple] = None
         self.frida_ready: bool = False
         self.frida_port: int = FRIDA_PORT
+        # Instante (monotonic) do último health check bem-sucedido do
+        # frida-server. O TTL evita pagar `frida-ps` em cada fase.
+        self._frida_health_checked_at: float = 0.0
 
         # Baseline sem instrumentação (preenchido por run_app_baseline).
         self.baseline: Optional[dict] = None
@@ -167,6 +202,8 @@ class DeviceManager:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )
@@ -385,8 +422,16 @@ class DeviceManager:
             cmd += ["-s", self.device_id]
         # O buffer "crash" traz o backtrace completo do tombstone: é o
         # que permite distinguir "o app se protegeu" de "a instrumentação
-        # derrubou o app". Não exige root.
-        cmd += ["logcat", "-b", "main", "-b", "crash", "-v", "threadtime"]
+        # derrubou o app". O buffer "events" traz am_proc_died/am_kill
+        # (o ActivityManager reporta mortes lá antes do buffer main).
+        # Nenhum deles exige root.
+        cmd += [
+            "logcat",
+            "-b", "main",
+            "-b", "crash",
+            "-b", "events",
+            "-v", "threadtime",
+        ]
 
         try:
             proc = subprocess.Popen(
@@ -415,6 +460,15 @@ class DeviceManager:
                         self._logcat_count += 1
             except Exception:  # noqa: BLE001 - leitura encerrada é esperada
                 logger.debug("Thread de logcat encerrou", exc_info=True)
+            finally:
+                # O leitor morreu (adb caiu, buffer fechou): a captura
+                # deixa de ser confiável. Marcar sob o lock evita que um
+                # `logcat_since` concorrente continue devolvendo [] como
+                # se o processo ainda estivesse vivo.
+                with self._logcat_lock:
+                    if self._logcat_proc is proc:
+                        self._logcat_proc = None
+                        self._logcat_available = False
 
         self._logcat_thread = threading.Thread(
             target=_reader, name="raspilot-logcat", daemon=True
@@ -594,9 +648,17 @@ class DeviceManager:
 
         if captured:
             return captured
-        if self._logcat_proc is not None:
-            return []
+        proc = self._logcat_proc
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    # Captura viva, mas sem linhas novas no intervalo.
+                    return []
+            except Exception:
+                logger.debug("Falha ao consultar o processo de logcat", exc_info=True)
 
+        # Leitor morreu (ou nunca houve captura): cai para o snapshot em
+        # vez de devolver [] como se não houvesse evidência.
         res = self.run_shell("logcat -d -v threadtime -t 5000 2>/dev/null", timeout=10)
         if res.get("ok") and res.get("stdout"):
             return res["stdout"].splitlines()
@@ -697,7 +759,9 @@ class DeviceManager:
             died_after: Optional[int] = None
             for elapsed in range(max(1, int(window))):
                 time.sleep(BASELINE_POLL_INTERVAL)
-                if not self.is_app_alive(pid):
+                # None = estado desconhecido (adb falhou/timeout): não é
+                # morte confirmada; continua observando.
+                if self.is_app_alive(pid) is False:
                     died_after = elapsed + 1
                     break
             result["died_after"] = died_after
@@ -1096,6 +1160,7 @@ class DeviceManager:
             )
 
         self.frida_ready = True
+        self._frida_health_checked_at = time.monotonic()
         logger.info("frida-server ativo e validado (porta %s)", FRIDA_PORT)
         return True
 
@@ -1119,13 +1184,48 @@ class DeviceManager:
         """
         if self._wait_frida_ready(timeout=ready_timeout):
             self.frida_ready = True
+            self._frida_health_checked_at = time.monotonic()
             return True
         logger.warning("frida-server sem resposta; reinstalando...")
         try:
-            return self.setup_frida_server()
+            result = self.setup_frida_server()
+            self._frida_health_checked_at = time.monotonic()
+            return result
         except FridaSetupError:
             self.frida_ready = False
+            self._frida_health_checked_at = 0.0
             raise
+
+    def _refresh_frida_health(self, force: bool = False) -> bool:
+        """Confirma (ou reinstala) o frida-server antes de um spawn.
+
+        O health check é caro (``frida-ps`` no host); por isso o resultado
+        fica em cache por :data:`FRIDA_HEALTH_TTL`. ``force=True`` ignora
+        o cache e é usado depois de uma falha de spawn, quando o estado
+        anterior deixou de ser confiável.
+
+        Args:
+            force: Se True, ignora o cache de saúde.
+
+        Returns:
+            True se o servidor está saudável; False se não há servidor
+            configurado e o cache não foi forçado.
+        """
+        if not force and self._frida_health_checked_at:
+            age = time.monotonic() - self._frida_health_checked_at
+            if self.frida_ready and age < FRIDA_HEALTH_TTL:
+                return True
+        if not self.frida_ready and not force:
+            # Nenhum servidor foi configurado nesta sessão: instalar
+            # agora seria uma surpresa (e um download) no caminho do
+            # spawn. O setup explícito continua sendo responsabilidade
+            # do pipeline.
+            return False
+        return self.ensure_frida_server()
+
+    def _invalidate_frida_health(self) -> None:
+        """Descarta o cache de saúde para forçar rechecagem no próximo uso."""
+        self._frida_health_checked_at = 0.0
 
     def _wait_frida_ready(self, timeout: int = 15) -> bool:
         """Aguarda o frida-server ficar acessível pelo host (via forward).
@@ -1176,6 +1276,7 @@ class DeviceManager:
         except Exception:
             logger.debug("adb forward já removido ou inexistente", exc_info=True)
         self.frida_ready = False
+        self._frida_health_checked_at = 0.0
 
     # ------------------------------------------------------------------
     # Integração Frida (host)
@@ -1237,6 +1338,10 @@ class DeviceManager:
         para observar/burlar detecções de RASP que executam na inicialização).
         Chame :meth:`resume_app` depois de carregar os scripts.
 
+        A saúde do frida-server é confirmada antes do spawn (com cache de
+        curta duração) e revalidada após uma falha, para o caso de o app
+        ter derrubado o servidor na fase anterior.
+
         Args:
             package_name: Package name do app alvo (ex: ``com.example.app``).
             resume: Se True (default), retoma o processo imediatamente.
@@ -1248,6 +1353,9 @@ class DeviceManager:
             FridaSetupError: se o spawn falhar.
         """
         f = self._require_frida()
+        # Health check barato (servidor morto por um RASP na fase anterior
+        # impediria o spawn). O TTL evita `frida-ps` em toda fase.
+        self._refresh_frida_health()
         device = self._frida_device()
         logger.info("Spawning %s... (resume=%s)", package_name, resume)
 
@@ -1277,6 +1385,16 @@ class DeviceManager:
                     device.resume(pid)
                 except Exception:
                     logger.debug("Falha ao retomar pid %s após erro de attach", pid, exc_info=True)
+            # O servidor pode ter morrido durante o spawn (anti-Frida):
+            # revalida sem mascarar o erro original do spawn.
+            self._invalidate_frida_health()
+            try:
+                self._refresh_frida_health(force=True)
+            except FridaSetupError as health_exc:
+                logger.warning(
+                    "frida-server não pôde ser restaurado após falha de spawn: %s",
+                    health_exc,
+                )
             raise FridaSetupError(f"Falha ao spawna {package_name}: {exc}") from exc
         self.last_spawn_pid = pid
         self.last_spawn_package = package_name
@@ -1420,16 +1538,17 @@ class DeviceManager:
             except Exception:
                 logger.debug("Falha ao consultar a activity em foco", exc_info=True)
 
-            # O app já morreu: ele não vai chegar a ficar em foco, e
-            # insistir só consome a janela de observação.
-            if pid is not None and not self.is_app_alive(pid):
+            # O app já morreu (morte confirmada): ele não vai chegar a
+            # ficar em foco, e insistir só consome a janela de
+            # observação. Estado desconhecido (None) mantém a espera.
+            if pid is not None and self.is_app_alive(pid) is False:
                 return False
 
             if time.monotonic() >= deadline:
                 return False
             time.sleep(poll)
 
-    def is_app_alive(self, pid: int) -> bool:
+    def is_app_alive(self, pid: int) -> Optional[bool]:
         """Verifica se um processo continua em execução no dispositivo.
 
         A verificação usa o **estado** do processo em ``/proc/<pid>/stat``,
@@ -1445,21 +1564,35 @@ class DeviceManager:
             pid: PID do processo alvo.
 
         Returns:
-            True se o processo existe e não está em estado zumbi ou morto.
+            ``True`` se o processo está vivo, ``False`` se a morte foi
+            confirmada (``/proc/<pid>`` ausente ou estado Z/X) e ``None``
+            quando o estado não pôde ser determinado (adb offline,
+            timeout ou saída vazia sem rc de sucesso). O chamador deve
+            tratar ``None`` como "continuar observando", nunca como
+            morte.
         """
         # O campo ``state`` é o terceiro campo de /proc/<pid>/stat, mas o
         # nome do processo (campo 2) pode conter espaços e parênteses: a
         # posição é obtida a partir do último ')' da linha.
-        res = self.run_shell(
+        command = (
             f"if [ -r /proc/{pid}/stat ]; then "
-            f"sed 's/.*) //' /proc/{pid}/stat | cut -d' ' -f1; fi",
-            timeout=5,
+            f"sed 's/.*) //' /proc/{pid}/stat | cut -d' ' -f1; fi"
         )
-        state = (res.get("stdout") or "").strip().split()
-        if not state:
-            return False
-        # 'Z' = zumbi (terminado, aguardando reaping), 'X' = morto.
-        return state[0] not in ("Z", "X", "x")
+        # Uma retentativa curta cobre blips de adbd sem transformar uma
+        # falha persistente em "morto".
+        for attempt in range(2):
+            res = self.run_shell(command, timeout=5)
+            state = (res.get("stdout") or "").strip().split()
+            if state:
+                # 'Z' = zumbi (terminado, aguardando reaping), 'X' = morto.
+                return state[0] not in ("Z", "X", "x")
+            if res.get("ok"):
+                # Comando executou e não encontrou o stat: morte confirmada.
+                return False
+            if attempt == 0:
+                time.sleep(0.2)
+        logger.debug("Estado do pid %s desconhecido (adb falhou/timeout)", pid)
+        return None
 
     def capture_death_cause(
         self, pid: Optional[int] = None, package: Optional[str] = None

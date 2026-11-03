@@ -81,6 +81,19 @@ HIGH_CONFIDENCE_PATTERNS = {
     ),
 }
 
+# Classes de TLS comuns aparecem em logs de inicialização sem qualquer
+# erro ("CertificatePinner inicializado"). Sozinhas não são evidência de
+# falha de pinning: exigem contexto de erro/exceção na mesma linha.
+TLS_BARE_CLASS_PATTERN = re.compile(
+    r"\b(certificatepinner|certificate pinning|sslpinning|trust manager)\b",
+    re.I,
+)
+TLS_ERROR_CONTEXT_PATTERN = re.compile(
+    r"\b(exception|error|failed|failure|unable|invalid|mismatch|rejected|"
+    r"reject|violation|threw|caught|denied|untrusted)\b",
+    re.I,
+)
+
 # Evidência de segurança com confiança baixa: contexto, nunca veredito.
 #
 # São termos que aparecem em logs de aplicação sem qualquer relação com
@@ -178,6 +191,10 @@ CRASH_INSTRUMENTATION_MARKERS = (
     "artjniu",
     "artquickgenericjni",
     "frida_agent",
+    # Nomes opacos do memfd do agente após o patch de stealth: o
+    # backtrace continua apontando para a instrumentação.
+    "libloader64_v8",
+    "libloader32_v7",
 )
 
 # Quantos frames do backtrace são lidos para decidir a origem da falha.
@@ -219,6 +236,34 @@ def _is_operator_framework_line(line: str) -> bool:
     return False
 
 
+def _contains_token(text: str, token: str) -> bool:
+    """Indica se ``token`` aparece em ``text`` isolado por fronteiras.
+
+    A busca por substring fazia tokens curtos casarem no meio de palavras
+    comuns (``inka`` dentro de ``linkage``), transformando log normal do
+    app em evidência de vendor.
+
+    Args:
+        text: Texto já em minúsculas.
+        token: Token do catálogo, já em minúsculas.
+
+    Returns:
+        True se o token aparece como unidade isolada.
+    """
+    if not token:
+        return False
+    start = 0
+    while True:
+        idx = text.find(token, start)
+        if idx == -1:
+            return False
+        before = text[idx - 1] if idx > 0 else ""
+        after = text[idx + len(token)] if idx + len(token) < len(text) else ""
+        if not (before.isalnum() or after.isalnum()):
+            return True
+        start = idx + 1
+
+
 def _vendor_signals(
     lines: List[str],
     package: Optional[str] = None,
@@ -250,7 +295,7 @@ def _vendor_signals(
             continue
         low = line.lower()
         for vendor in RASP_VENDOR_TAGS:
-            if vendor in low:
+            if _contains_token(low, vendor):
                 if line not in found:
                     found.append(line)
                 break
@@ -276,12 +321,19 @@ _LOGCAT_HEADER_PATTERN = re.compile(
     r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+(\d+)\s+\d+\s+[VDIWEF]"
 )
 
+# Formato "brief" do buffer de events: ``I/am_proc_died( 1234): ...``.
+_EVENT_BRIEF_PATTERN = re.compile(
+    r"^[VDIWEF]/(?:am_|ActivityManager|WindowManager)[^()]*\(\s*(\d+)\):"
+)
+
 
 def _line_log_pid(line: str) -> Optional[int]:
     """Extrai o pid do processo **emissor** da linha de logcat.
 
     O primeiro número da linha é o pid do processo que emitiu a linha,
-    e não um pid citado no corpo da mensagem.
+    e não um pid citado no corpo da mensagem. Entende tanto o formato
+    ``-v threadtime`` (main/crash/events) quanto o ``brief`` do buffer
+    de events.
 
     Args:
         line: Linha de logcat (normalizada por :func:`_clip`).
@@ -292,6 +344,9 @@ def _line_log_pid(line: str) -> Optional[int]:
     match = _LOGCAT_HEADER_PATTERN.match(line)
     if match:
         return int(match.group(1))
+    event = _EVENT_BRIEF_PATTERN.match(line)
+    if event:
+        return int(event.group(1))
     return None
 
 
@@ -453,6 +508,7 @@ def analyze_logcat(
     security: List[Dict[str, str]] = []
     tls_errors: List[str] = []
     categories: Dict[str, int] = {}
+    high_categories: Dict[str, int] = {}
     target_lines: List[str] = []
 
     for raw in lines:
@@ -486,6 +542,14 @@ def analyze_logcat(
                 continue
             confidence = "high" if category.startswith("high:") else "low"
             base = category.split(":", 1)[1] if ":" in category else category
+            # Nome de classe TLS sem erro/exceção é ruído de startup, não
+            # evidência de falha de pinning.
+            if (
+                base == "tls"
+                and TLS_BARE_CLASS_PATTERN.search(line)
+                and not TLS_ERROR_CONTEXT_PATTERN.search(line)
+            ):
+                continue
             # Termo genérico acompanhado de verbo de detecção sobe para
             # confiança alta: "xposed detected" é reação do app, "xposed"
             # sozinho é apenas um nome em um log.
@@ -510,13 +574,27 @@ def analyze_logcat(
             # contando. Merece a categoria própria apenas quando a
             # linha descreve um crash, e não a simples menção ao
             # artefato.
-            if base == "frida" and (
+            lowered_line = line.lower()
+            loader_marker = (
+                "libloader64_v8" in lowered_line
+                or "libloader32_v7" in lowered_line
+            )
+            agent_crash_context = (
                 "runtime.cc" in line
-                or "frida_agent" in line
                 or re.search(
                     r"frida[-_]agent.*(signal|crash|abort|segv|backtrace)",
                     line, re.I,
                 )
+                or (
+                    loader_marker
+                    and re.search(
+                        r"(fatal|signal|crash|abort|segv|backtrace|#\d+\s+pc)",
+                        line, re.I,
+                    )
+                )
+            )
+            if base == "frida" and (
+                agent_crash_context or "frida_agent" in lowered_line
             ):
                 base = "frida_agent_crash"
                 confidence = "low"
@@ -528,6 +606,8 @@ def analyze_logcat(
             if entry not in security:
                 security.append(entry)
             categories[base] = categories.get(base, 0) + 1
+            if confidence == "high":
+                high_categories[base] = high_categories.get(base, 0) + 1
             if base == "tls" and confidence == "high" and line not in tls_errors:
                 tls_errors.append(line)
 
@@ -596,6 +676,7 @@ def analyze_logcat(
         "available": bool(lines),
         "lines_scanned": len(lines),
         "categories": categories,
+        "high_categories": high_categories,
         "death": {
             "detected": death_detected,
             "kind": death_kind,
@@ -721,6 +802,22 @@ def format_detection_signals(
     return output
 
 
+def has_high_confidence(analysis: Dict[str, object]) -> bool:
+    """Indica se a análise contém alguma categoria de confiança alta.
+
+    A análise atual expõe ``high_categories``. O fallback para
+    ``categories`` mantém compatibilidade com análises antigas e com
+    dublês de teste que só preenchem o mapa legado.
+    """
+    high = analysis.get("high_categories")
+    if isinstance(high, dict):
+        return bool(high)
+    categories = analysis.get("categories") or {}
+    return any(
+        category in categories for category in HIGH_CONFIDENCE_CATEGORIES
+    )
+
+
 def classify_failure(
     analysis: Dict[str, object], baseline: Optional[dict] = None
 ) -> Dict[str, object]:
@@ -740,10 +837,9 @@ def classify_failure(
         ``rasp_reaction``, ``instrumentation_crash``, ``unknown``),
         ``is_rasp``, ``is_instrumentation`` e ``summary``.
     """
-    categories = analysis.get("categories") or {}
-    rasp = any(
-        category in (categories or {}) for category in HIGH_CONFIDENCE_CATEGORIES
-    ) or bool(analysis.get("vendor_signals"))
+    rasp = has_high_confidence(analysis) or bool(
+        analysis.get("vendor_signals")
+    )
     death = analysis.get("death") or {}
     baseline_available = bool(baseline and baseline.get("available"))
     baseline_died = bool(

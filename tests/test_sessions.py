@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -653,6 +655,7 @@ def test_run_check_preserves_previous_results_and_stage(tmp_path, monkeypatch):
     store = SessionStore(str(tmp_path / "sessions"))
     state = store.create("com.example.app")
     state.stage = "detect"
+    state.status = "succeeded"
     state.static = {
         "available": True,
         "apk": {"sha256": "same"},
@@ -686,3 +689,409 @@ def test_run_check_preserves_previous_results_and_stage(tmp_path, monkeypatch):
     assert saved.results["anti_frida"]["vulnerable"] is True
     assert payload["check"] == "anti_frida"
     assert payload["result"]["vulnerable"] is True
+
+
+# ----------------------------------------------------------------------
+# Confirmação vinculada ao payload, concorrência e segredos
+# ----------------------------------------------------------------------
+def test_repack_token_binds_variants_and_gadget(tmp_path, monkeypatch):
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="detect"), store=store, device=FakeDevice()
+    )
+    svc.state.device = {"serial": "SER1"}
+    svc.state.status = "succeeded"
+    store.save(svc.state)
+
+    plan = svc.request_repack(variants=["dex"], gadget="/tmp/libgadget.so")
+    with pytest.raises(SessionConfirmationError) as excinfo:
+        svc.run_repack(plan["confirmation_token"], variants=["asset"])
+    assert excinfo.value.code == "confirmation_mismatch"
+
+    plan = svc.request_repack(variants=["dex"], gadget="/tmp/libgadget.so")
+    with pytest.raises(SessionConfirmationError) as excinfo:
+        svc.run_repack(plan["confirmation_token"], gadget="/tmp/outro.so")
+    assert excinfo.value.code == "confirmation_mismatch"
+
+    called = {}
+
+    def fake_run_repack(self, variants, gadget):
+        called["variants"] = list(variants)
+        called["gadget"] = gadget
+        return {"status": "ok"}
+
+    monkeypatch.setattr(RaspilotService, "_run_repack", fake_run_repack)
+    plan = svc.request_repack(variants=["dex"], gadget="/tmp/libgadget.so")
+    result = svc.run_repack(
+        plan["confirmation_token"],
+        variants=["dex"],
+        gadget="/tmp/libgadget.so",
+    )
+    assert result == {"status": "ok"}
+    assert called == {"variants": ["dex"], "gadget": "/tmp/libgadget.so"}
+
+
+def test_confirm_action_is_atomic_across_loaded_copies(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.device = {"serial": "SER1"}
+    store.save(state)
+    pending = store.request_action(
+        state, "repack", {"variants": ["dex"]}, device="SER1"
+    )
+
+    first = store.load(state.session_id)
+    second = store.load(state.session_id)
+    payload = store.confirm_action(
+        first, pending["token"], action="repack", device="SER1"
+    )
+    assert payload["variants"] == ["dex"]
+
+    with pytest.raises(SessionConfirmationError) as excinfo:
+        store.confirm_action(
+            second, pending["token"], action="repack", device="SER1"
+        )
+    assert excinfo.value.code == "confirmation_required"
+
+
+def test_secrets_and_token_never_reach_session_json_or_cli(tmp_path, capsys):
+    store = SessionStore(str(tmp_path / "sessions"))
+    config = _config(tmp_path, stage="detect")
+    config.tamper_key_pass = "chave-secreta"
+    config.tamper_store_pass = "store-secreto"
+    svc = RaspilotService.create(config, store=store, device=FakeDevice())
+    svc.state.device = {"serial": "SER1"}
+    svc.state.status = "succeeded"
+    store.save(svc.state)
+    plan = svc.request_repack(variants=["dex"])
+    token = plan["confirmation_token"]
+
+    session_dir = Path(svc.state.directory)
+    session_text = (session_dir / "session.json").read_text(encoding="utf-8")
+    assert "chave-secreta" not in session_text
+    assert "store-secreto" not in session_text
+    assert token not in session_text
+    assert "token_hash" not in session_text
+
+    secrets_path = session_dir / "secrets.json"
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secrets["tamper_key_pass"] == "chave-secreta"
+    assert secrets["tamper_store_pass"] == "store-secreto"
+    assert (secrets_path.stat().st_mode & 0o777) == 0o600
+
+    pending_text = (session_dir / "pending_action.json").read_text(
+        encoding="utf-8"
+    )
+    assert token not in pending_text
+    assert "token_hash" in pending_text
+
+    args = mainmod.parse_args([
+        "--show-session", svc.state.session_id,
+        "--state-dir", str(store.root),
+    ])
+    assert mainmod.run_show_session(args) == 0
+    output = capsys.readouterr().out
+    assert "chave-secreta" not in output
+    assert "store-secreto" not in output
+    assert token not in output
+    assert "token_hash" not in output
+
+
+def test_resume_loads_secret_sidecar_for_internal_use(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    config = _config(tmp_path, stage="detect")
+    config.tamper_key_pass = "chave-interna"
+    config.tamper_store_pass = "store-interno"
+    svc = RaspilotService.create(config, store=store)
+    sid = svc.state.session_id
+
+    resumed_config = _config(tmp_path, stage="report", session_id=sid)
+    resumed = RaspilotService.resume(resumed_config, store=store)
+    assert resumed.config.tamper_key_pass == "chave-interna"
+    assert resumed.config.tamper_store_pass == "store-interno"
+    # A cópia pública (sidecar/session.json) continua sem os segredos.
+    assert "chave-interna" not in (
+        Path(svc.state.directory) / "session.json"
+    ).read_text(encoding="utf-8")
+
+
+# ----------------------------------------------------------------------
+# Guarda de execução e atualizações concorrentes
+# ----------------------------------------------------------------------
+def test_run_check_refuses_during_running_assessment(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.stage = "detect"
+    state.status = "running"
+    state.progress = {"pid": os.getpid(), "heartbeat_at": state.updated_at}
+    store.save(state)
+    svc = RaspilotService.resume(
+        _config(tmp_path, stage="detect", session_id=state.session_id),
+        store=store,
+        device=FakeDevice(),
+    )
+    with pytest.raises(SessionBusy):
+        svc.run_check("anti_root")
+
+
+def test_run_check_refuses_when_registered_as_running(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "succeeded"
+    store.save(state)
+    svc = RaspilotService.resume(
+        _config(tmp_path, stage="detect", session_id=state.session_id),
+        store=store,
+        device=FakeDevice(),
+    )
+    service_mod._RUNNING_SERVICES[state.session_id] = object()
+    try:
+        with pytest.raises(SessionBusy):
+            svc.run_check("anti_root")
+    finally:
+        service_mod._RUNNING_SERVICES.pop(state.session_id, None)
+
+
+def test_run_repack_refuses_during_running_assessment_without_consuming(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.device = {"serial": "SER1"}
+    state.status = "running"
+    state.progress = {"pid": os.getpid(), "heartbeat_at": state.updated_at}
+    store.save(state)
+    pending = store.request_action(
+        state, "repack", {"variants": ["dex"]}, device="SER1"
+    )
+    svc = RaspilotService.resume(
+        _config(tmp_path, stage="detect", session_id=state.session_id),
+        store=store,
+        device=FakeDevice(),
+    )
+    with pytest.raises(SessionBusy):
+        svc.run_repack(pending["token"], variants=["dex"])
+    # A guarda roda antes do consumo: o token continua pendente.
+    assert store.load(state.session_id).pending_action is not None
+
+
+def test_external_cancel_and_pending_survive_runner_save(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.device = {"serial": "SER1"}
+    store.save(state)
+
+    runner = store.load(state.session_id)
+    external = store.load(state.session_id)
+    assert store.request_cancel(external) is True
+    store.request_action(
+        external, "repack", {"variants": ["dex"]}, device="SER1"
+    )
+
+    runner.results = {"anti_root": {"is_rooted": False}}
+    store.save(runner)
+
+    merged = store.load(state.session_id)
+    assert merged.cancel_requested is True
+    assert merged.pending_action is not None
+    assert merged.pending_action["action"] == "repack"
+    assert merged.results["anti_root"]["is_rooted"] is False
+
+
+# ----------------------------------------------------------------------
+# Ciclo de vida assíncrono
+# ----------------------------------------------------------------------
+def test_run_async_submit_failure_marks_session_failed(tmp_path, monkeypatch):
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="full"), store=store, device=FakeDevice()
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("executor indisponível")
+
+    monkeypatch.setattr(service_mod._EXECUTOR, "submit", boom)
+    with pytest.raises(RuntimeError):
+        svc.run_async()
+
+    state = store.load(svc.state.session_id)
+    assert state.status == "failed"
+    assert svc.state.session_id not in service_mod._RUNNING_SERVICES
+
+
+def test_run_async_validation_failure_marks_session_failed(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    svc = RaspilotService.resume(
+        _config(tmp_path, stage="bypass", session_id=state.session_id),
+        store=store,
+        device=FakeDevice(),
+    )
+    future = svc.run_async()
+    with pytest.raises(SessionStateError):
+        future.result(timeout=10)
+    saved = store.load(state.session_id)
+    assert saved.status == "failed"
+    assert saved.status != "running"
+
+
+def test_report_only_without_results_terminates_failed(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    svc = RaspilotService.resume(
+        _config(tmp_path, stage="report", session_id=state.session_id),
+        store=store,
+    )
+    future = svc.run_async()
+    future.result(timeout=10)
+    saved = store.load(state.session_id)
+    assert saved.status == "failed"
+
+
+def test_all_error_results_mark_failed_and_report_keeps_it(tmp_path, monkeypatch):
+    def error_checks(svc):
+        svc.reporter.collect("anti_root", {"error": "falha simulada"})
+
+    monkeypatch.setattr(RaspilotService, "_run_checks", error_checks)
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="full"), store=store, device=FakeDevice()
+    )
+    svc.run_dynamic()
+    sid = svc.state.session_id
+    assert store.load(sid).status == "failed"
+
+    report_svc = RaspilotService.resume(
+        _config(tmp_path, stage="report", session_id=sid), store=store
+    )
+    report_svc.generate_report()
+    assert store.load(sid).status == "failed"
+
+
+def test_skipped_check_does_not_increment_completed(tmp_path, monkeypatch):
+    def checks(svc):
+        svc._run_step(
+            "anti_root", lambda: {}, skipped=True, skip_reason="sem java"
+        )
+        svc._run_step("anti_frida", lambda: {"frida_present": True})
+
+    monkeypatch.setattr(RaspilotService, "_run_checks", checks)
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="full", skip=["anti_root"]),
+        store=store,
+        device=FakeDevice(),
+    )
+    svc.run_dynamic()
+    saved = store.load(svc.state.session_id)
+    assert saved.results["anti_root"]["skipped"] is True
+    assert saved.progress["completed"] == 1
+
+
+# ----------------------------------------------------------------------
+# Performance, listagem e validações pequenas
+# ----------------------------------------------------------------------
+def test_wait_for_status_polls_progress_sidecar(tmp_path, monkeypatch):
+    import threading
+
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "running"
+    state.progress = {"pid": os.getpid(), "heartbeat_at": state.updated_at}
+    store.save(state)
+
+    calls = []
+    original_load = store.load
+
+    def counting_load(session_id, reconcile=True):
+        calls.append(session_id)
+        return original_load(session_id, reconcile=reconcile)
+
+    monkeypatch.setattr(store, "load", counting_load)
+
+    def finish():
+        loaded = original_load(state.session_id)
+        loaded.status = "succeeded"
+        store.save(loaded)
+
+    timer = threading.Timer(0.05, finish)
+    timer.start()
+    try:
+        result = sessions_mod.wait_for_status(
+            store, state.session_id, timeout=2, poll=0.01
+        )
+    finally:
+        timer.cancel()
+        timer.join()
+    assert result.status == "succeeded"
+    # Só a leitura final (estado completo) usa load.
+    assert len(calls) == 1
+
+
+def test_list_prefers_meta_and_skips_malformed(tmp_path, caplog):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    assert (Path(state.directory) / "meta.json").is_file()
+
+    # meta.json basta: session.json pode estar corrompido sem quebrar a lista.
+    (Path(state.directory) / "session.json").write_text("{ inválido")
+    assert [item.session_id for item in store.list()] == [state.session_id]
+
+    bad = store.root / "sessao_quebrada"
+    bad.mkdir()
+    (bad / "meta.json").write_text("{")
+    (bad / "session.json").write_text("{")
+    with caplog.at_level(logging.WARNING, logger="raspilot.sessions"):
+        listed = store.list()
+    assert all(item.session_id != "sessao_quebrada" for item in listed)
+    assert any("ignorada" in record.message.lower() for record in caplog.records)
+
+    # E a criação continua funcionando apesar do diretório inválido.
+    another = store.create("com.example.outro")
+    assert another.session_id in {item.session_id for item in store.list()}
+
+
+@pytest.mark.parametrize("value", [".", "..", ".oculta", "foo/.bar"])
+def test_session_id_rejects_dot_path_components(tmp_path, value):
+    store = SessionStore(str(tmp_path / "sessions"))
+    with pytest.raises(SessionNotFound):
+        store.session_dir(value)
+
+
+def test_cancel_finished_session_is_a_noop(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "succeeded"
+    store.save(state)
+
+    payload = RaspilotService.cancel_session(state.session_id, store=store)
+    assert payload["cancel_requested"] is False
+    assert store.load(state.session_id).cancel_requested is False
+    assert not (Path(state.directory) / "cancel.json").exists()
+
+
+def test_list_reconciles_orphan_without_truncating_full_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(sessions_mod, "_pid_alive", lambda pid: False)
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "running"
+    state.results = {"anti_root": {"is_rooted": False}}
+    state.progress = {"pid": 424242, "heartbeat_at": state.updated_at}
+    store.save(state)
+
+    listed = store.list()
+    assert len(listed) == 1
+    assert listed[0].status == "interrupted"
+    # A reconciliação via list() usou o estado completo, não o meta parcial.
+    assert store.load(state.session_id).results["anti_root"]["is_rooted"] is False
+
+
+def test_confirmation_token_is_bound_to_its_action(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.device = {"serial": "SER1"}
+    store.save(state)
+    pending = store.request_action(state, "outra_acao", {}, device="SER1")
+    with pytest.raises(SessionConfirmationError) as excinfo:
+        store.confirm_action(
+            state, pending["token"], action="repack", device="SER1"
+        )
+    assert excinfo.value.code == "confirmation_mismatch"
