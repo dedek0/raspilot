@@ -270,6 +270,71 @@ class TestCaptureDeathCause:
         assert res["signal"] is None
         assert "sem registro externo" in res["summary"]
 
+    def test_mark_ignores_kill_before_phase_and_keeps_real_death(self):
+        """Um am_kill do setup não pode ser atribuído à morte da fase."""
+        dm = DeviceManager()
+        dm._logcat_lines.extend([
+            "01-01 00:00:01.000  900  900 I am_kill : "
+            "[0,1234,com.example.app,force stop]",
+            "01-01 00:00:02.000  1234  1234 F libc    : Fatal signal 11 "
+            "(SIGSEGV), code 1, fault addr 0x0 in tid 99 "
+            "(com.example.app), pid 1234 (com.example.app)",
+        ])
+        dm._logcat_count = 2
+        dm._logcat_proc = object()  # leitor ativo: usa o buffer contínuo
+
+        with mock.patch.object(dm, "run_shell", return_value={
+            "ok": True, "rc": 0, "stdout": "", "stderr": ""
+        }):
+            res = dm.capture_death_cause(
+                pid=1234, package="com.example.app", mark=1
+            )
+        assert res["signal"] == "SIGSEGV"
+        assert any("SIGSEGV" in line for line in res["evidence"])
+        assert not any("am_kill" in line for line in res["evidence"])
+
+    def test_mark_excludes_tool_authored_force_stop_after_mark(self):
+        """Force-stop emitido pela ferramenta durante a fase é descartado."""
+        dm = DeviceManager()
+        dm._logcat_lines.extend([
+            "01-01 00:00:01.000  900  900 I am_kill : "
+            "[0,1234,com.example.app,force stop]",
+            "01-01 00:00:02.000  900  900 I am_proc_died : "
+            "[0,1234,com.example.app,0,0]",
+            "01-01 00:00:03.000  900  900 I ActivityManager: "
+            "Force stopping com.example.app from shell",
+        ])
+        dm._logcat_count = 3
+        dm._logcat_proc = object()
+
+        with mock.patch.object(dm, "run_shell", return_value={
+            "ok": True, "rc": 0, "stdout": "", "stderr": ""
+        }):
+            res = dm.capture_death_cause(
+                pid=1234, package="com.example.app", mark=0
+            )
+        assert any("am_proc_died" in line for line in res["evidence"])
+        assert not any("am_kill" in line for line in res["evidence"])
+        assert not any("force stopping" in line.lower() for line in res["evidence"])
+
+    def test_since_filters_snapshot_to_phase_window(self):
+        """Snapshots sem leitor contínuo respeitam o timestamp da fase."""
+        dm = self._dm_with({
+            "logcat -d -b events": (
+                "01-01 00:00:01.000  900  900 I am_kill : "
+                "[0,1234,com.example.app,force stop]\n"
+                "01-01 00:00:02.000  900  900 I am_proc_died : "
+                "[0,1234,com.example.app,0,0]\n"
+            ),
+        })
+        res = dm.capture_death_cause(
+            pid=1234,
+            package="com.example.app",
+            since="01-01 00:00:02.000",
+        )
+        assert any("am_proc_died" in line for line in res["evidence"])
+        assert not any("am_kill" in line for line in res["evidence"])
+
     def test_sigkill_from_zygote_line(self):
         """Linha do Zygote 'exited due to signal 9' vira SIGKILL."""
         dm = self._dm_with({
@@ -568,6 +633,40 @@ class TestLogcatCapture:
         ) as shell:
             assert dm.logcat_since(0) == ["snap1", "snap2"]
         assert shell.called
+
+    def test_death_fallback_queries_crash_and_events_after_reader_death(self):
+        """Com o leitor morto, a captura usa snapshots de crash e events."""
+        dm = DeviceManager()
+        dm._logcat_proc = self._FakeProc(returncode=1)
+        dm._logcat_available = True
+        calls = []
+
+        def fake_shell(command, timeout=20):
+            calls.append(command)
+            if "-b crash" in command:
+                return {
+                    "ok": True, "rc": 0, "stdout": (
+                        "01-01 00:00:02.000 1234 1234 F libc : Fatal signal 11 "
+                        "(SIGSEGV), pid 1234 (com.example.app)\n"
+                    ), "stderr": "",
+                }
+            if "-b events" in command:
+                return {
+                    "ok": True, "rc": 0, "stdout": (
+                        "01-01 00:00:02.500  900  900 I am_proc_died : "
+                        "[0,1234,com.example.app,0,0]\n"
+                    ), "stderr": "",
+                }
+            return {"ok": True, "rc": 0, "stdout": "", "stderr": ""}
+
+        with mock.patch.object(dm, "run_shell", side_effect=fake_shell):
+            res = dm.capture_death_cause(
+                pid=1234, package="com.example.app", mark=0
+            )
+        assert any("-b crash" in cmd for cmd in calls)
+        assert any("-b events" in cmd for cmd in calls)
+        assert res["signal"] == "SIGSEGV"
+        assert any("am_proc_died" in line for line in res["evidence"])
 
 
 class TestBaseline:

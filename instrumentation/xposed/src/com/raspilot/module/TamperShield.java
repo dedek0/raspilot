@@ -1,21 +1,30 @@
 package com.raspilot.module;
 
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
 
 /**
  * Camada de anti-tampering.
  *
- * No modo observe, apenas registra quando o app consulta a assinatura do
- * proprio pacote. No modo bypass, devolve uma assinatura diferente e faz
- * {@code checkSignatures} falhar, sem reinstalar o APK. O app que checa a
- * integridade e reage a essa divergencia derruba o processo; o app que
- * continua vivo e utilizavel nao bloqueia a alteracao.
+ * A camada so trata leituras de assinatura: uma chamada generica como
+ * {@code getPackageInfo(pkg, 0)} continua intocada e nao gera evidencia.
+ * No modo observe, registra quando o app pede assinaturas; no modo
+ * bypass, devolve uma assinatura diferente e faz {@code checkSignatures}
+ * falhar, sem reinstalar o APK. O app que checa a integridade e reage a
+ * essa divergencia derruba o processo; o app que continua vivo e
+ * utilizavel nao bloqueia a alteracao.
  */
 public final class TamperShield {
 
@@ -26,6 +35,19 @@ public final class TamperShield {
 
     /** Codigo de SIGNATURE_MISMATCH do PackageManager. */
     private static final int SIGNATURE_MISMATCH = -3;
+
+    /** Flags que fazem o PackageManager carregar dados de assinatura. */
+    private static final long GET_SIGNATURES = 0x00000040L;
+    private static final long GET_SIGNING_CERTIFICATES = 0x08000000L;
+
+    /** Metodos que podem devolver PackageInfo/assinaturas. */
+    private static final String[] SIGNATURE_METHODS = {
+            "getPackageInfo",
+            "getPackageInfoAsUser",
+            "getPackageArchiveInfo",
+            "getInstalledPackages",
+            "getInstalledApplications",
+    };
 
     private TamperShield() {
     }
@@ -39,8 +61,17 @@ public final class TamperShield {
     public static void install(RaspilotConfig config, ClassLoader classLoader) {
         final boolean bypass = config.tamperBypass();
         final String target = config.targetPackage;
-        hookGetPackageInfo(bypass, target);
-        hookCheckSignatures(bypass, target);
+        int installed = hookPackageInfo(bypass, target);
+        installed += hookCheckSignatures(bypass, target);
+        // A sonda so existe quando pelo menos um hook foi realmente
+        // instalado. Sem isso, "probe-installed" viraria uma promessa
+        // vazia e a fase de tamper poderia ser tratada como exercitada.
+        if (installed > 0) {
+            Evidence.emit("probe", "tamper", "probe-installed",
+                    "hook-installed:" + installed);
+        } else {
+            Evidence.error("tamper.install", "nenhum hook de assinatura ativo");
+        }
     }
 
     private static boolean isTarget(String pkg, String target) {
@@ -62,13 +93,107 @@ public final class TamperShield {
         }
     }
 
-    private static void replaceSignatures(PackageInfo info, String pkg,
-                                          boolean bypass, String target) {
-        if (!isTarget(pkg, target)) {
-            return;
+    /**
+     * Le um argumento de flags, aceitando int e PackageInfoFlags (API 33).
+     *
+     * @param arg Argumento do metodo hookado.
+     * @return Valor das flags ou -1 quando o argumento nao e flags.
+     */
+    private static long flagsOf(Object arg) {
+        if (arg instanceof Integer) {
+            return ((Integer) arg).longValue();
         }
+        if (arg instanceof Long) {
+            return (Long) arg;
+        }
+        if (arg == null) {
+            return -1L;
+        }
+        try {
+            Method getValue = arg.getClass().getMethod("getValue");
+            Object value = getValue.invoke(arg);
+            if (value instanceof Number) {
+                return ((Number) value).longValue();
+            }
+        } catch (Throwable ignored) {
+            // O argumento nao e PackageInfoFlags.
+        }
+        return -1L;
+    }
+
+    private static boolean requestsSignatures(Object[] args) {
+        if (args == null) {
+            return false;
+        }
+        for (Object arg : args) {
+            long flags = flagsOf(arg);
+            if (flags < 0) {
+                continue;
+            }
+            if ((flags & GET_SIGNATURES) != 0
+                    || (flags & GET_SIGNING_CERTIFICATES) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String stringArg(Object[] args, int index) {
+        if (args == null || index < 0 || index >= args.length) {
+            return null;
+        }
+        Object value = args[index];
+        return value == null ? null : String.valueOf(value);
+    }
+
+    private static String packageNameOf(Object item) {
+        if (item instanceof PackageInfo) {
+            return ((PackageInfo) item).packageName;
+        }
+        if (item instanceof ApplicationInfo) {
+            return ((ApplicationInfo) item).packageName;
+        }
+        return null;
+    }
+
+    private static boolean hasSignatures(PackageInfo info) {
+        try {
+            return info != null && info.signatures != null
+                    && info.signatures.length > 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Mantem {@code signingInfo} coerente com a assinatura sintetica.
+     *
+     * A API publica de SigningInfo nao oferece construtor a partir de um
+     * Signature[]; anular o campo evita que o app receba o certificado
+     * original junto com signatures falsas.
+     *
+     * @param info PackageInfo alterado.
+     */
+    private static void clearSigningInfo(PackageInfo info) {
+        try {
+            Field field = PackageInfo.class.getField("signingInfo");
+            field.set(info, null);
+        } catch (Throwable ignored) {
+            // Campo ausente antes da API 28.
+        }
+    }
+
+    /**
+     * Registra a leitura e substitui as assinaturas quando em bypass.
+     *
+     * @param info PackageInfo do pacote alvo.
+     * @param api Metodo que devolveu o PackageInfo.
+     * @param bypass True no modo bypass.
+     */
+    private static void applySignatureRead(PackageInfo info, String api,
+                                           boolean bypass) {
         Evidence.emit(bypass ? "neutralize" : "observe", "tamper",
-                "getPackageInfo", pkg);
+                "signature-read:" + api, info.packageName);
         if (!bypass) {
             return;
         }
@@ -81,73 +206,145 @@ public final class TamperShield {
         } catch (Throwable error) {
             Evidence.error("tamper.PackageInfo.signatures", error);
         }
+        clearSigningInfo(info);
     }
 
-    private static void hookGetPackageInfo(final boolean bypass, final String target) {
-        Class<?> clazz;
-        try {
-            clazz = Class.forName("android.app.ApplicationPackageManager");
-        } catch (Throwable ignored) {
-            clazz = PackageManager.class;
+    private static void handlePackageInfo(PackageInfo info, String api,
+                                          boolean bypass, String target) {
+        if (info == null || !isTarget(info.packageName, target)) {
+            return;
         }
-        XC_MethodHook callback = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                Object result = param.getResult();
-                if (!(result instanceof PackageInfo)) {
-                    return;
-                }
-                String pkg = param.args.length > 0
-                        ? String.valueOf(param.args[0]) : null;
-                replaceSignatures((PackageInfo) result, pkg, bypass, target);
+        applySignatureRead(info, api, bypass);
+    }
+
+    private static void handleResult(XC_MethodHook.MethodHookParam param,
+                                     String api, boolean bypass, String target,
+                                     boolean signatureFlags) {
+        Object result = param.getResult();
+        if (result instanceof PackageInfo) {
+            PackageInfo info = (PackageInfo) result;
+            // Sem flags de assinatura, a chamada generica so e tratada se
+            // o PackageInfo ja veio com assinaturas carregadas.
+            if (signatureFlags || hasSignatures(info)) {
+                handlePackageInfo(info, api, bypass, target);
             }
-        };
-        // Overloads mais usados; a lista cobre as assinaturas estaveis
-        // entre API 21 e API 34.
-        try {
-            XposedHelpers.findAndHookMethod(clazz, "getPackageInfo",
-                    String.class, int.class, callback);
-        } catch (Throwable error) {
-            Evidence.error("tamper.getPackageInfo", error);
+            return;
         }
-        try {
-            XposedHelpers.findAndHookMethod(clazz, "getPackageInfo",
-                    String.class, int.class, int.class, callback);
-        } catch (Throwable error) {
-            Evidence.error("tamper.getPackageInfo", error);
+        if (!(result instanceof List)) {
+            return;
+        }
+        for (Object item : (List<?>) result) {
+            String pkg = packageNameOf(item);
+            if (!isTarget(pkg, target)) {
+                continue;
+            }
+            if (item instanceof PackageInfo) {
+                if (signatureFlags || hasSignatures((PackageInfo) item)) {
+                    handlePackageInfo((PackageInfo) item, api, bypass, target);
+                }
+            } else if (item instanceof ApplicationInfo && signatureFlags) {
+                // ApplicationInfo nao carrega assinaturas; a chamada pediu
+                // flags de assinatura, entao fica registrada como leitura
+                // (sem neutralizacao, pois nao ha assinatura a trocar).
+                Evidence.emit("observe", "tamper",
+                        "signature-read:" + api, pkg);
+            }
         }
     }
 
-    private static void hookCheckSignatures(final boolean bypass,
-                                            final String target) {
-        Class<?> clazz;
+    private static List<Method> candidateMethods(Class<?> clazz,
+                                                 String[] names) {
+        Set<String> wanted = new HashSet<>();
+        for (String name : names) {
+            wanted.add(name);
+        }
+        Set<String> seen = new HashSet<>();
+        List<Method> methods = new ArrayList<>();
+        for (Class<?> current = clazz; current != null
+                && current != Object.class; current = current.getSuperclass()) {
+            for (Method method : current.getDeclaredMethods()) {
+                if (!wanted.contains(method.getName())) {
+                    continue;
+                }
+                StringBuilder key = new StringBuilder(method.getName());
+                for (Class<?> type : method.getParameterTypes()) {
+                    key.append('|').append(type.getName());
+                }
+                if (seen.add(key.toString())) {
+                    methods.add(method);
+                }
+            }
+        }
+        return methods;
+    }
+
+    private static Class<?> packageManagerClass() {
         try {
-            clazz = Class.forName("android.app.ApplicationPackageManager");
+            return Class.forName("android.app.ApplicationPackageManager");
         } catch (Throwable ignored) {
-            clazz = PackageManager.class;
+            return PackageManager.class;
         }
-        try {
-            XposedHelpers.findAndHookMethod(clazz, "checkSignatures",
-                    String.class, String.class, new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            if (!bypass) {
-                                return;
-                            }
-                            String pkg1 = param.args.length > 0
-                                    ? String.valueOf(param.args[0]) : null;
-                            String pkg2 = param.args.length > 1
-                                    ? String.valueOf(param.args[1]) : null;
-                            if (!isTarget(pkg1, target) && !isTarget(pkg2, target)) {
-                                return;
-                            }
-                            Evidence.emit("neutralize", "tamper",
-                                    "checkSignatures", pkg1 + " / " + pkg2);
-                            param.setResult(SIGNATURE_MISMATCH);
+    }
+
+    private static int hookPackageInfo(final boolean bypass,
+                                       final String target) {
+        Class<?> clazz = packageManagerClass();
+        int hooked = 0;
+        for (final Method method : candidateMethods(clazz, SIGNATURE_METHODS)) {
+            try {
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            handleResult(param, method.getName(), bypass,
+                                    target, requestsSignatures(param.args));
+                        } catch (Throwable error) {
+                            Evidence.error("tamper." + method.getName(), error);
                         }
-                    });
-        } catch (Throwable error) {
-            Evidence.error("tamper.checkSignatures", error);
+                    }
+                });
+                hooked++;
+            } catch (Throwable error) {
+                Evidence.error("tamper." + method.getName(), error);
+            }
         }
+        return hooked;
+    }
+
+    private static int hookCheckSignatures(final boolean bypass,
+                                           final String target) {
+        Class<?> clazz = packageManagerClass();
+        int hooked = 0;
+        for (Method method : candidateMethods(
+                clazz, new String[]{"checkSignatures"})) {
+            try {
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            String pkg1 = stringArg(param.args, 0);
+                            String pkg2 = stringArg(param.args, 1);
+                            if (!isTarget(pkg1, target)
+                                    && !isTarget(pkg2, target)) {
+                                return;
+                            }
+                            Evidence.emit(bypass ? "neutralize" : "observe",
+                                    "tamper",
+                                    "signature-read:checkSignatures",
+                                    pkg1 + " / " + pkg2);
+                            if (bypass) {
+                                param.setResult(SIGNATURE_MISMATCH);
+                            }
+                        } catch (Throwable error) {
+                            Evidence.error("tamper.checkSignatures", error);
+                        }
+                    }
+                });
+                hooked++;
+            } catch (Throwable error) {
+                Evidence.error("tamper.checkSignatures", error);
+            }
+        }
+        return hooked;
     }
 }

@@ -31,6 +31,27 @@ PROC_FILTER_SCRIPT = os.path.join(SCRIPTS_DIR, "proc_filter.js")
 ANTI_FRIDA_BYPASS_SCRIPT = os.path.join(SCRIPTS_DIR, "anti_frida_bypass.js")
 
 
+class StealthLoadResult(list):
+    """Lista de scripts carregados, com as camadas que falharam.
+
+    O retorno continua sendo uma lista de ``(caminho, script)`` para os
+    chamadores existentes. ``missing`` e ``errors`` tornam explícita uma
+    falha de camada: antes, um script de stealth que não carregava era
+    apenas omitido da lista, e o chamador tratava "nenhuma camada" como
+    "stealth carregado".
+    """
+
+    def __init__(self, loaded=None, missing=None, errors=None):
+        super().__init__(loaded or [])
+        self.missing: List[str] = list(missing or [])
+        self.errors: Dict[str, str] = dict(errors or {})
+
+    @property
+    def ok(self) -> bool:
+        """True quando todas as camadas solicitadas carregaram."""
+        return not self.missing
+
+
 def load_stealth(
     session: object,
     on_message: Optional[Callable] = None,
@@ -38,11 +59,16 @@ def load_stealth(
     include_proc_filter: bool = True,
     load_native_frida: bool = True,
     load_timeout: float = 5.0,
-) -> List[Tuple[str, object]]:
-    """Instala o bootstrap nativo de stealth na sessão.
+    java_only: bool = False,
+    with_java_bridge: bool = False,
+) -> StealthLoadResult:
+    """Instala o bootstrap de stealth na sessão.
 
-    Deve ser chamado antes de ``resume``. Usa ``with_java_bridge=False``
-    e ``__RASPILOT_JAVA_ONLY__=false`` em todos os scripts.
+    Por padrão deve ser chamado antes de ``resume``: usa
+    ``with_java_bridge=False`` e ``__RASPILOT_JAVA_ONLY__=false`` para
+    instalar somente a camada nativa. A fase Java de um bypass (depois do
+    resume) pode reutilizar esta função com ``java_only=True`` e
+    ``with_java_bridge=True``.
 
     Args:
         session: Sessão Frida ativa.
@@ -51,13 +77,21 @@ def load_stealth(
         include_proc_filter: Se False, não carrega o filtro de ``/proc``.
         load_native_frida: Se False, não carrega a evasão anti-Frida
             nativa. Desligar mantém a reação do app visível, que é o
-            comportamento desejado na modo de observação pura.
+            comportamento desejado no modo de observação pura.
         load_timeout: Timeout por script.
+        java_only: Marca os scripts para instalar apenas a camada Java.
+            Só faz sentido junto com ``with_java_bridge=True`` após o
+            resume.
+        with_java_bridge: Se True, prepende a bridge Java (fase Java).
 
     Returns:
-        Lista de tuplas ``(caminho, script)`` carregadas com sucesso.
+        :class:`StealthLoadResult` (lista de tuplas ``(caminho, script)``)
+        com ``missing``/``errors`` preenchidos quando uma camada
+        solicitada não carregou.
     """
     loaded: List[Tuple[str, object]] = []
+    missing: List[str] = []
+    errors: Dict[str, str] = {}
     scripts: List[tuple] = []
     if include_proc_filter:
         scripts.append((PROC_FILTER_SCRIPT, "raspilot-stealth-proc"))
@@ -66,26 +100,32 @@ def load_stealth(
 
     for path, name in scripts:
         reps = dict(replacements or {})
-        reps["__RASPILOT_JAVA_ONLY__"] = "false"
+        reps["__RASPILOT_JAVA_ONLY__"] = "true" if java_only else "false"
         try:
             script = load_script_file(
                 session,
                 path,
                 on_message=on_message,
                 replacements=reps,
-                with_java_bridge=False,
+                with_java_bridge=with_java_bridge,
                 name=name,
                 load_timeout=load_timeout,
             )
             loaded.append((path, script))
-        except Exception:
-            logger.warning("Script de stealth %s indisponível", name, exc_info=True)
+        except Exception as exc:
+            missing.append(os.path.basename(path))
+            errors[os.path.basename(path)] = str(exc)
+            logger.error(
+                "Camada de stealth %s não carregou: %s", name, exc, exc_info=True
+            )
 
+    result = StealthLoadResult(loaded, missing=missing, errors=errors)
     logger.debug(
-        "Bootstrap stealth carregado: %s",
+        "Bootstrap stealth carregado: %s (faltando: %s)",
         [os.path.basename(path) for path, _ in loaded],
+        missing,
     )
-    return loaded
+    return result
 
 
 def unload_stealth(loaded: List[Tuple[str, object]]) -> None:

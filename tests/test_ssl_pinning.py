@@ -6,6 +6,8 @@ import os
 import zipfile
 from unittest import mock
 
+import pytest
+
 from checks.ssl_pinning import SSL_BYPASS_SCRIPT, SSLPinningCheck
 
 
@@ -23,6 +25,60 @@ def _make_apk(path: str, entries: dict) -> str:
         for name, data in entries.items():
             zf.writestr(name, data)
     return path
+
+
+def _pinning_finding(
+    value: str, evidence: str = "", confidence: str = "medium"
+) -> dict:
+    """Achado estático mínimo do vetor pinning."""
+    return {
+        "vector": "pinning",
+        "source": "apk_bytes",
+        "kind": "signature",
+        "value": value,
+        "evidence": evidence or f"[APK] {value}",
+        "confidence": confidence,
+        "label": value,
+    }
+
+
+def _static_pinning_profile(
+    findings: list,
+    confidence: str = "medium",
+    app_evidence: bool = False,
+    gaps: list | None = None,
+) -> dict:
+    """Perfil estático mínimo para exercitar a interpretação do check."""
+    return {
+        "available": True,
+        "engine": "asc",
+        "version": "test",
+        "package": "com.example.app",
+        "vectors": {
+            "pinning": {
+                "present": bool(findings),
+                "confidence": confidence if findings else "none",
+                "findings": findings if findings else [],
+                "total": len(findings),
+                "sources": ["apk_bytes"],
+                "techniques": [item.get("value", "") for item in findings],
+                "app_evidence": app_evidence,
+            }
+        },
+        "coverage": {
+            "pinning": {
+                "bypass_hooks": [],
+                "possible_gaps": gaps or [],
+                "static_present": bool(findings),
+                "app_evidence": app_evidence,
+            }
+        },
+        "manifest": {"available": True, "package": "com.example.app"},
+        "rasp_sdks": [],
+        "classes_count": 1,
+        "limitations": [],
+        "errors": [],
+    }
 
 
 class TestDetectPinning:
@@ -135,17 +191,24 @@ class TestAttemptBypass:
             pass
 
     def test_success_with_host_evidence(self):
-        """Bypass com host interceptado => success=True."""
+        """Bypass com caminho pin-específico e host => success=True."""
         dm = mock.MagicMock()
         dm.spawn_app.return_value = self._FakeSession([
             {"type": "send", "payload": {"type": "ssl-bypass",
                                           "message": "OkHttp CertificatePinner.check bypass (api.x.com)"}},
-            {"type": "send", "payload": {"type": "ssl-bypass-host", "host": "api.x.com"}},
+            {"type": "send", "payload": {"type": "ssl-bypass-pin",
+                                          "host": "api.x.com",
+                                          "kind": "okhttp-certificate-pinner"}},
         ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
         with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
             res = SSLPinningCheck(dm).attempt_bypass("com.app")
         assert res["success"] is True
         assert res["intercepted_hosts"] == ["api.x.com"]
+        assert res["pin_bypassed"] == ["api.x.com"]
+        assert res["tls_host_seen"] == ["api.x.com"]
+        assert res["evidence_strength"] == "pin"
 
     def test_failure_without_evidence(self):
         """Apenas logs de instalação (sem bypass real) => success=False."""
@@ -296,8 +359,12 @@ class TestRunAll:
         dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
             {"type": "send", "payload": {"type": "ssl-bypass",
                                           "message": "CertificatePinner.check bypass (api.x.com)"}},
-            {"type": "send", "payload": {"type": "ssl-bypass-host", "host": "api.x.com"}},
+            {"type": "send", "payload": {"type": "ssl-bypass-pin",
+                                          "host": "api.x.com",
+                                          "kind": "okhttp-certificate-pinner"}},
         ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
         with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
             res = SSLPinningCheck(dm).run_all("com.app", apk_path=apk)
         assert res["pinning_detected"] is True
@@ -412,10 +479,12 @@ class TestReliability:
         assert "não exercido" in res["bypass_skipped_reason"]
 
     def test_success_requires_alive_app_and_host(self):
-        """Host interceptado com app morto não é sucesso."""
+        """Host pin-específico com app morto não é sucesso."""
         dm = mock.MagicMock()
         dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
-            {"type": "send", "payload": {"type": "ssl-bypass-host", "host": "api.x.com"}},
+            {"type": "send", "payload": {"type": "ssl-bypass-pin",
+                                          "host": "api.x.com",
+                                          "kind": "okhttp-certificate-pinner"}},
         ])
         dm.last_spawn_pid = 42
         dm.is_app_alive.return_value = False
@@ -426,12 +495,15 @@ class TestReliability:
             res = SSLPinningCheck(dm).attempt_bypass("com.app", window=2)
         assert res["success"] is False
         assert res["intercepted_hosts"] == ["api.x.com"]
+        assert res["pin_bypassed"] == ["api.x.com"]
 
     def test_logcat_evidence_is_attached(self):
         """O logcat do intervalo é anexado ao resultado do bypass."""
         dm = mock.MagicMock()
         dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
-            {"type": "send", "payload": {"type": "ssl-bypass-host", "host": "api.x.com"}},
+            {"type": "send", "payload": {"type": "ssl-bypass-pin",
+                                          "host": "api.x.com",
+                                          "kind": "okhttp-certificate-pinner"}},
         ])
         dm.last_spawn_pid = 42
         dm.is_app_alive.return_value = True
@@ -443,3 +515,239 @@ class TestReliability:
         assert res["success"] is True
         assert res["logcat"]["tls_errors"]
         assert res["logcat_evidence"]
+
+
+class TestEvidenceSplit:
+    """Tráfego TLS genérico não é vitória de pinning."""
+
+    def test_non_pinning_https_is_not_a_pin_bypass(self):
+        """App HTTPS normal: TLS observado, mas nenhum pin contornado."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
+            {"type": "send", "payload": {
+                "type": "ssl-bypass",
+                "message": "TrustManagerImpl.checkServerTrusted bypass (api.example)",
+            }},
+            {"type": "send", "payload": {
+                "type": "ssl-bypass",
+                "message": "OkHttp OkHostnameVerifier.verify bypass (api.example)",
+            }},
+            {"type": "send", "payload": {
+                "type": "ssl-bypass",
+                "message": "libssl.so: SSL_get_verify_result -> X509_V_OK (api.example)",
+            }},
+            {"type": "send", "payload": {
+                "type": "ssl-bypass-host", "host": "api.example",
+            }},
+        ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).attempt_bypass("com.example.app", window=2)
+        assert res["tls_observed"] is True
+        assert res["tls_host_seen"] == ["api.example"]
+        assert res["pin_bypassed"] == []
+        assert res["success"] is False
+        assert res["evidence_strength"] != "host"
+
+    @pytest.mark.parametrize("kind", [
+        "okhttp-certificate-pinner",
+        "trustkit",
+        "nsc-pin-set",
+        "native-custom-verify",
+        "webview-ssl-error",
+        "flutter",
+    ])
+    def test_pin_specific_hook_counts_as_bypass(self, kind):
+        """Cada caminho pin-específico pode sustentar success=True."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
+            {"type": "send", "payload": {
+                "type": "ssl-bypass-pin",
+                "host": "api.example",
+                "kind": kind,
+            }},
+        ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).attempt_bypass("com.example.app", window=2)
+        assert res["pin_bypassed"] == ["api.example"]
+        assert res["success"] is True
+        assert res["evidence_strength"] == "pin"
+
+    def test_tls_error_without_pin_evidence_prevents_success(self):
+        """Erro de TLS no logcat sem caminho pin-específico não é sucesso."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
+            {"type": "send", "payload": {
+                "type": "ssl-bypass",
+                "message": "TrustManagerImpl.checkServerTrusted bypass (api.example)",
+            }},
+            {"type": "send", "payload": {
+                "type": "ssl-bypass-host", "host": "api.example",
+            }},
+        ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        dm.logcat_since.return_value = [
+            "10-16 10:00:00.000 42 42 E com.example.app: "
+            "SSLHandshakeException: pinning failed",
+        ]
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).attempt_bypass("com.example.app", window=2)
+        assert res["success"] is False
+        assert res["logcat"]["tls_errors"]
+        assert "TLS" in res["error"] or "pinning" in res["error"].lower()
+
+    def test_run_all_generic_tls_is_inconclusive(self, tmp_path):
+        """Pinning estático + só TLS genérico => inconclusivo, não vitória."""
+        apk = _make_apk(str(tmp_path / "ok.apk"), {
+            "classes.dex": b"okhttp3/CertificatePinner\x00",
+        })
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
+            {"type": "send", "payload": {
+                "type": "ssl-bypass-host", "host": "api.example",
+            }},
+        ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).run_all("com.example.app", apk_path=apk)
+        assert res["tls_observed"] is True
+        assert res["bypass_successful"] is None
+        assert res["bypass_details"]["success"] is False
+        assert res["bypass_details"]["evidence_strength"] != "host"
+
+    def test_webview_and_late_module_hooks_extract_hosts(self):
+        """WebView/Flutter usam URL/SNI e módulos tardios são cobertos."""
+        with open(SSL_BYPASS_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        for marker in (
+            "webViewHost", "getUrl()", "SSL_get_servername",
+            "ssl-bypass-pin", "ClassLoader.loadClass",
+            "android_dlopen_ext", "System.loadLibrary",
+            "cronet", "quic", "sslModuleNames",
+        ):
+            assert marker in source, f"cobertura ausente: {marker}"
+
+
+class TestStaticWeakEvidence:
+    """Tecnologia presente não é o mesmo que pinning configurado."""
+
+    def test_flutter_only_is_suspected(self):
+        profile = _static_pinning_profile(
+            [_pinning_finding(
+                "libflutter.so",
+                "[APK] flutter: biblioteca libflutter.so empacotada",
+                confidence="low",
+            )],
+            confidence="low",
+        )
+        res = SSLPinningCheck(mock.MagicMock(), mode="detect").run_all(
+            "com.example.app", static_profile=profile
+        )
+        assert res["pinning_detected"] is False
+        assert res["pinning_suspected"] is True
+        assert res["status_hint"] == "SKIP"
+        assert res["bypass_skipped_reason"]
+
+    def test_nsc_without_pin_set_is_suspected(self):
+        profile = _static_pinning_profile([
+            _pinning_finding(
+                "networkSecurityConfig",
+                "[APK] networkSecurityConfig no Manifest",
+            ),
+            _pinning_finding(
+                "NetworkSecurityTrustManager",
+                "[APK] NetworkSecurityTrustManager",
+            ),
+        ])
+        res = SSLPinningCheck(mock.MagicMock(), mode="detect").run_all(
+            "com.example.app", static_profile=profile
+        )
+        assert res["pinning_detected"] is False
+        assert res["pinning_suspected"] is True
+        assert res["status_hint"] == "SKIP"
+
+    def test_network_security_trust_manager_only_is_suspected(self):
+        profile = _static_pinning_profile([
+            _pinning_finding(
+                "NetworkSecurityTrustManager",
+                "[APK] NetworkSecurityTrustManager",
+            ),
+        ])
+        res = SSLPinningCheck(mock.MagicMock(), mode="detect").run_all(
+            "com.example.app", static_profile=profile
+        )
+        assert res["pinning_detected"] is False
+        assert res["pinning_suspected"] is True
+        assert res["status_hint"] == "SKIP"
+
+    def test_pin_set_remains_detected(self):
+        profile = _static_pinning_profile([
+            _pinning_finding(
+                "<pin-set>",
+                "[APK] elemento <pin-set> em network security config",
+                confidence="high",
+            ),
+        ], confidence="high")
+        res = SSLPinningCheck(mock.MagicMock(), mode="detect").run_all(
+            "com.example.app", static_profile=profile
+        )
+        assert res["pinning_detected"] is True
+        assert not res.get("pinning_suspected")
+
+
+class TestEnvironmentAndLiveness:
+    """Morte por instrumentação não é veredito de pinning."""
+
+    def test_anti_instrumentation_death_is_environment_inconclusive(
+        self, tmp_path
+    ):
+        apk = _make_apk(str(tmp_path / "ok.apk"), {
+            "classes.dex": b"okhttp3/CertificatePinner\x00",
+        })
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = False
+        dm.capture_death_cause.return_value = {
+            "evidence": [], "signal": "SIGSEGV", "summary": "SIGSEGV",
+        }
+        dm.logcat_since.return_value = [
+            "10-16 10:00:00.000 42 42 E com.example.app: "
+            "frida-agent crash SIGSEGV",
+            "10-16 10:00:00.000 42 42 I ActivityManager: "
+            "Process com.example.app (pid 42) has died",
+        ]
+        dm.baseline = {"available": True, "alive_at_end": True}
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).run_all(
+                "com.example.app", apk_path=apk
+            )
+        assert res["bypass_successful"] is None
+        assert res["bypass_details"]["blocked"] is False
+        assert res["bypass_details"]["environment_blocked"] is True
+        assert "ambiente" in res["bypass_skipped_reason"].lower() or \
+            "instrument" in res["bypass_skipped_reason"].lower()
+
+    def test_unknown_liveness_is_not_success(self):
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([
+            {"type": "send", "payload": {
+                "type": "ssl-bypass-pin",
+                "host": "api.example",
+                "kind": "okhttp-certificate-pinner",
+            }},
+        ])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = None
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).attempt_bypass(
+                "com.example.app", window=2
+            )
+        assert res["app_alive_at_end"] is None
+        assert res["success"] is False
+        assert "liveness" in res["error"].lower()

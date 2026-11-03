@@ -238,6 +238,10 @@ class XposedManager:
         self.enabled_by_us = False
         self.original_scope: List[str] = []
         self.scope_applied = False
+        # Distingue "escopo nunca tocado" de "tentou aplicar e falhou":
+        # uma falha no meio da preparação também precisa restaurar o
+        # escopo, senão o alvo fica preso no escopo do módulo.
+        self.scope_touched = False
         self.last_error: Optional[str] = None
         self.apk_built: Optional[str] = None
 
@@ -394,13 +398,13 @@ class XposedManager:
         """Substitui o escopo de um módulo.
 
         Args:
-            packages: Pacotes que passam a receber o módulo.
+            packages: Pacotes que passam a receber o módulo. Uma lista
+                vazia limpa o escopo (necessário para não deixar o alvo
+                preso após uma auditoria).
 
         Returns:
             Dict ``{'ok', 'detail'}``.
         """
-        if not packages:
-            return {"ok": False, "detail": "escopo vazio"}
         entries = [f"{pkg}/0" for pkg in packages]
         res = self._cli(["scope", "set", MODULE_PACKAGE] + entries)
         return {
@@ -782,6 +786,7 @@ class XposedManager:
             return {"ok": False, "steps": steps, "error": enable["detail"]}
         self.enabled_by_us = True
 
+        self.scope_touched = True
         scope = self.set_scope([self.package_name])
         self.scope_applied = scope["ok"]
         steps.append({"step": "scope", "ok": scope["ok"], "detail": scope["detail"]})
@@ -856,7 +861,8 @@ class XposedManager:
         neutralized, observed, contexts = partition_evidence(evidence)
         probes = probe_evidence(evidence)
 
-        alive = died_after is None
+        # Tri-state: sem PID não há como afirmar que o app está vivo.
+        alive: Optional[bool] = None if pid is None else (died_after is None)
         result = {
             "pid": pid,
             "app_alive_at_end": alive,
@@ -938,14 +944,14 @@ class XposedManager:
             Lista de detalhes das ações executadas.
         """
         actions: List[Dict[str, object]] = []
-        if self.scope_applied:
-            if self.original_scope:
-                restore = self.set_scope(self.original_scope)
-            else:
-                restore = self.set_scope([])
+        if self.scope_applied or self.scope_touched:
+            # Mesmo que a aplicação do escopo tenha falhado no meio, o
+            # alvo pode ter ficado registrado: restaura sempre.
+            restore = self.set_scope(list(self.original_scope))
             actions.append({"step": "scope_restore", "ok": restore["ok"],
                             "detail": restore["detail"]})
             self.scope_applied = False
+            self.scope_touched = False
         if self.enabled_by_us:
             disable = self.disable_module()
             actions.append({"step": "disable", "ok": disable["ok"],
@@ -1000,11 +1006,16 @@ class XposedManager:
         prepared = self.prepare(config)
         steps.extend(prepared.get("steps", []))
         if not prepared.get("ok"):
+            # A preparação pode ter habilitado o módulo e colocado o
+            # alvo no escopo antes de falhar (ex: config indisponível).
+            # Sem este cleanup, o escopo do app fica alterado após a
+            # auditoria.
+            cleanup = self.cleanup()
             return {
                 "ok": False,
                 "steps": steps,
                 "run": {},
-                "cleanup": [],
+                "cleanup": cleanup,
                 "error": prepared.get("error") or "preparação do módulo falhou",
             }
 

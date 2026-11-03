@@ -239,7 +239,7 @@ def test_module_bypass_rasp_death_is_blocked():
         },
     ]
     lines = [
-        "10-29 13:00:00.000 123 456 I com.example.app: frida-server detected",
+        "10-29 13:00:00.000 123 456 I com.example.app: vpn detected: blocking access",
     ]
     check = AntiProxyCheck(
         object(), method="module",
@@ -248,6 +248,48 @@ def test_module_bypass_rasp_death_is_blocked():
     result = check.attempt_module_bypass("com.example.app", window=1)
     assert result["blocked"] is True
     assert result["success"] is False
+
+
+def test_module_bypass_frida_death_is_not_proxy_protection():
+    """Morte por Frida/TLS pertence a outro vetor, não a proxy/VPN."""
+    evidence = [
+        {
+            "kind": "mask", "channel": "proxy:vpn",
+            "method": "NetworkCapabilities.hasTransport", "detail": "TRANSPORT_VPN=false",
+        },
+    ]
+    lines = [
+        "10-29 13:00:00.000 123 456 I com.example.app: frida-server detected",
+    ]
+    check = AntiProxyCheck(
+        object(), method="module",
+        xposed=FakeXposed(evidence, lines=lines, alive=False),
+    )
+    result = check.attempt_module_bypass("com.example.app", window=1)
+    assert result["blocked"] is False
+    assert result["success"] is None
+    assert result["inconclusive"] is True
+
+
+def test_module_probe_tls_line_is_not_proxy_reaction():
+    """Erro de TLS não é reação de proxy/VPN."""
+    evidence = [
+        {
+            "kind": "observe", "channel": "proxy:proxy",
+            "method": "ProxySelector.select", "detail": "https://example.test",
+        },
+    ]
+    lines = [
+        "10-29 13:00:00.000 123 456 E com.example.app: "
+        "SSLHandshakeException: pinning failed",
+    ]
+    check = AntiProxyCheck(
+        object(), method="module", xposed=FakeXposed(evidence, lines=lines)
+    )
+    result = check.attempt_module_probe("com.example.app", window=1)
+    assert result["detected"] is False
+    assert result["reaction_observed"] is False
+    assert result["query_only"] is True
 
 
 def test_query_only_is_skip_not_failure():
@@ -273,6 +315,34 @@ def test_query_only_is_skip_not_failure():
     assert result["protection_detected"] is False
     assert result["query_only"] is True
     assert result["status_hint"] == "SKIP"
+
+
+def test_query_only_does_not_run_bypass():
+    """Consulta sem reação não habilita a fase de bypass."""
+    from unittest import mock
+
+    detection = {
+        "detected": False,
+        "indicated": True,
+        "query_only": True,
+        "detection_methods_found": ["ProxySelector.select: consulta"],
+        "strong_signals": [],
+        "weak_signals": [],
+        "channels": {"proxy": ["ProxySelector.select: consulta"]},
+        "app_alive_at_end": True,
+        "observed": True,
+        "observation_status": "ok",
+    }
+    check = AntiProxyCheck(object(), mode="bypass")
+    with mock.patch.object(check, "attempt_bypass") as bypass:
+        result = check.run_all(
+            "com.example.app",
+            precomputed_detection=detection,
+            static_profile=_clean_profile(),
+        )
+    bypass.assert_not_called()
+    assert result["status_hint"] == "SKIP"
+    assert result["bypass_successful"] is None
 
 
 def _clean_profile():
@@ -432,3 +502,29 @@ class TestScriptReplacements:
         assert "12345" in rendered
         assert "3039" in rendered
         assert "__RASPILOT_FRIDA_PORT" not in rendered
+
+
+class TestDeathClassification:
+    """Morte genérica não é reação de proxy/VPN."""
+
+    def test_generic_crash_without_proxy_evidence_is_unclassified(self):
+        from unittest import mock
+
+        check = AntiProxyCheck(mock.MagicMock())
+        logcat = {
+            "available": True,
+            "categories": {},
+            "high_categories": {},
+            "target_lines": [],
+            "vendor_signals": [],
+            "death": {
+                "detected": True,
+                "kind": "crash",
+                "signal": "SIGABRT",
+            },
+            "security_signals": [],
+        }
+        res = check._classify_death(
+            logcat, {"available": True, "alive_at_end": True}, False
+        )
+        assert res == "unclassified_death"

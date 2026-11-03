@@ -23,9 +23,10 @@ public final class HookShield {
 
     /** Termos que identificam frameworks de hooking. */
     private static final String[] TOKENS = {
-            "xposed", "lsposed", "edxposed", "substrate", "sandhook", "yahfa",
-            "lsplant", "dobby", "andhook", "shadowhook", "bytehook", "xhook",
-            "whale", "epic", "riru", "frida", "gadget", "zygisk",
+            "xposed", "lsposed", "lspd", "edxposed", "substrate", "sandhook",
+            "yahfa", "lsplant", "dobby", "andhook", "shadowhook", "bytehook",
+            "xhook", "whale", "epic", "riru", "zygisk", "lspatch", "taichi",
+            "pine",
     };
 
     /** Pacotes de gerenciadores e modulos de frameworks conhecidos. */
@@ -60,7 +61,9 @@ public final class HookShield {
         hookLoadClass(bypass);
         hookFileExists(bypass);
         hookFileAttributes(bypass);
+        hookFileListing(bypass);
         hookProcStreams(bypass);
+        hookStackTrace(bypass);
         hookRuntimeExec(bypass);
         hookProcessBuilder(bypass);
         hookSystemProperty(bypass);
@@ -375,6 +378,159 @@ public final class HookShield {
                     });
         } catch (Throwable error) {
             Evidence.error("File.length", error);
+        }
+    }
+
+    /**
+     * Observa listagens de diretorio (``File.list``/``File.listFiles``).
+     *
+     * Uma checagem anti-hook pode procurar entradas de framework no
+     * conteudo de um diretorio em vez de testar cada caminho com
+     * ``File.exists``. No bypass, as entradas correspondentes saem da
+     * listagem devolvida ao app.
+     *
+     * @param bypass True para neutralizar as consultas.
+     */
+    private static void hookFileListing(final boolean bypass) {
+        String[] methods = {"list", "listFiles"};
+        for (String method : methods) {
+            try {
+                XposedHelpers.findAndHookMethod(
+                        "java.io.File", XposedBridge.BOOTCLASSLOADER, method,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param)
+                                    throws Throwable {
+                                Object raw = param.getResult();
+                                String directory = fileOf(param);
+                                if (raw instanceof String[]) {
+                                    String[] entries = (String[]) raw;
+                                    List<String> kept = new ArrayList<>();
+                                    boolean removed = false;
+                                    for (String entry : entries) {
+                                        if (isFrameworkPath(entry)
+                                                || isFrameworkName(entry)) {
+                                            removed = true;
+                                            continue;
+                                        }
+                                        kept.add(entry);
+                                    }
+                                    if (!removed) {
+                                        return;
+                                    }
+                                    Evidence.emit(
+                                            bypass ? "neutralize" : "observe",
+                                            "hook", "File." + method,
+                                            (directory == null ? "" : directory)
+                                                    + " -> entrada(s) de framework");
+                                    if (bypass) {
+                                        param.setResult(
+                                                kept.toArray(new String[0]));
+                                    }
+                                } else if (raw instanceof File[]) {
+                                    File[] entries = (File[]) raw;
+                                    List<File> kept = new ArrayList<>();
+                                    boolean removed = false;
+                                    for (File entry : entries) {
+                                        String path = null;
+                                        String name = null;
+                                        try {
+                                            path = entry.getAbsolutePath();
+                                            name = entry.getName();
+                                        } catch (Throwable ignored) {
+                                            // Entrada invalida continua na lista.
+                                        }
+                                        if ((path != null && isFrameworkPath(path))
+                                                || (name != null
+                                                && isFrameworkName(name))) {
+                                            removed = true;
+                                            continue;
+                                        }
+                                        kept.add(entry);
+                                    }
+                                    if (!removed) {
+                                        return;
+                                    }
+                                    Evidence.emit(
+                                            bypass ? "neutralize" : "observe",
+                                            "hook", "File." + method,
+                                            (directory == null ? "" : directory)
+                                                    + " -> entrada(s) de framework");
+                                    if (bypass) {
+                                        param.setResult(
+                                                kept.toArray(new File[0]));
+                                    }
+                                }
+                            }
+                        });
+            } catch (Throwable error) {
+                Evidence.error("File." + method, error);
+            }
+        }
+    }
+
+    /**
+     * Observa stack traces em busca de frames de frameworks de hooking.
+     *
+     * A pilha de ``Throwable``/``Thread`` e a tecnica classica para
+     * detectar Xposed/LSPosed mesmo quando a classe nao e consultada
+     * diretamente. No bypass, os frames de framework sao removidos.
+     *
+     * @param bypass True para neutralizar as consultas.
+     */
+    private static void hookStackTrace(final boolean bypass) {
+        hookStackTraceMethod("java.lang.Throwable",
+                "Throwable.getStackTrace", bypass);
+        hookStackTraceMethod("java.lang.Thread",
+                "Thread.getStackTrace", bypass);
+    }
+
+    private static void hookStackTraceMethod(final String owner,
+                                             final String label,
+                                             final boolean bypass) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    owner, XposedBridge.BOOTCLASSLOADER, "getStackTrace",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param)
+                                throws Throwable {
+                            Object raw = param.getResult();
+                            if (!(raw instanceof StackTraceElement[])) {
+                                return;
+                            }
+                            StackTraceElement[] frames =
+                                    (StackTraceElement[]) raw;
+                            String found = null;
+                            for (StackTraceElement frame : frames) {
+                                if (frame != null
+                                        && isFrameworkName(frame.getClassName())) {
+                                    found = frame.getClassName();
+                                    break;
+                                }
+                            }
+                            if (found == null) {
+                                return;
+                            }
+                            Evidence.emit(bypass ? "neutralize" : "observe",
+                                    "hook", label, "frame=" + found);
+                            if (bypass) {
+                                List<StackTraceElement> kept = new ArrayList<>();
+                                for (StackTraceElement frame : frames) {
+                                    if (frame != null
+                                            && isFrameworkName(
+                                            frame.getClassName())) {
+                                        continue;
+                                    }
+                                    kept.add(frame);
+                                }
+                                param.setResult(kept.toArray(
+                                        new StackTraceElement[0]));
+                            }
+                        }
+                    });
+        } catch (Throwable error) {
+            Evidence.error(label, error);
         }
     }
 

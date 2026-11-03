@@ -110,6 +110,57 @@ class TestFrida17Compat:
                     f"{name} sem helper de camada Java"
 
 
+class TestStealthLoadFailures:
+    """Falha de uma camada de stealth é explícita, não silenciosa."""
+
+    def test_missing_layer_is_reported(self):
+        from checks import stealth
+
+        class _Session:
+            def create_script(self, source, **kwargs):
+                raise RuntimeError("camada não carregou")
+
+        loaded = stealth.load_stealth(
+            _Session(), replacements={"__RASPILOT_FRIDA_PORT__": "27999"}
+        )
+        assert len(loaded) == 0
+        assert set(loaded.missing) == {"proc_filter.js", "anti_frida_bypass.js"}
+        assert loaded.ok is False
+        assert loaded.errors["proc_filter.js"] == "camada não carregou"
+
+    def test_java_phase_uses_bridge(self):
+        from checks import stealth
+
+        sources = []
+
+        class _Script:
+            def on(self, event, cb):
+                pass
+
+            def load(self):
+                pass
+
+            def unload(self):
+                pass
+
+        class _Session:
+            def create_script(self, source, **kwargs):
+                sources.append(source)
+                return _Script()
+
+        loaded = stealth.load_stealth(
+            _Session(),
+            replacements={"__RASPILOT_FRIDA_PORT__": "27999"},
+            include_proc_filter=False,
+            java_only=True,
+            with_java_bridge=True,
+        )
+        assert loaded.ok is True
+        assert sources and "var Java = bridge;" in sources[0]
+        assert "var RASPILOT_JAVA_ONLY" in sources[0]
+        assert "__RASPILOT_JAVA_ONLY__" not in sources[0]
+
+
 class TestSafeUnload:
     """``safe_unload`` tolera scripts destruídos (processo alvo morreu)."""
 
@@ -154,3 +205,24 @@ class TestScriptReplacements:
         )
         prepared = fake_session.create_script.call_args[0][0]
         assert prepared.endswith("send(27999);")
+
+    def test_package_name_is_rendered_as_json_string(self):
+        """O pacote vira um literal JS válido, não um identificador cru."""
+        source = "var pkg = __RASPILOT_PACKAGE_NAME__;"
+        rendered = script_loader.render_script(
+            source, {"__RASPILOT_PACKAGE_NAME__": "com.example.app"}
+        )
+        assert rendered == 'var pkg = "com.example.app";'
+
+    def test_known_placeholders_have_safe_defaults(self):
+        """Placeholders ausentes não chegam crus ao dispositivo."""
+        rendered = script_loader.render_script(
+            "var pkg = __RASPILOT_PACKAGE_NAME__;"
+            "var port = __RASPILOT_FRIDA_PORT__;"
+            "var javaOnly = __RASPILOT_JAVA_ONLY__;",
+            {},
+        )
+        assert "__RASPILOT_" not in rendered
+        assert 'var pkg = "";' in rendered
+        assert "var port = 27999;" in rendered
+        assert "var javaOnly = false;" in rendered

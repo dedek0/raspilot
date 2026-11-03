@@ -39,6 +39,41 @@ var FRIDA_MARKERS = [
 
 var FRIDA_THREADS = ['gum-js-loop', 'gmain', 'pool-frida', 'frida'];
 
+// Nome do próprio app sob auditoria (literal JSON substituído no load).
+var RASPILOT_PACKAGE_NAME = (typeof __RASPILOT_PACKAGE_NAME__ !== 'undefined')
+    ? ('' + __RASPILOT_PACKAGE_NAME__).toLowerCase()
+    : '';
+
+function withoutTargetPackage(lower) {
+    var pkg = RASPILOT_PACKAGE_NAME;
+    if (!pkg) { return lower; }
+    var out = lower;
+    var idx = out.indexOf(pkg);
+    while (idx !== -1) {
+        out = out.substring(0, idx) + out.substring(idx + pkg.length);
+        idx = out.indexOf(pkg);
+    }
+    return out;
+}
+
+function tokenBoundary(ch) {
+    return ch === '' ||
+        !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'));
+}
+
+// Casa o termo como token: o nome de um pacote que apenas contém o
+// termo (ex: com.example.frida-1) não é artefato de instrumentação.
+function containsToken(lower, term) {
+    var idx = lower.indexOf(term);
+    while (idx !== -1) {
+        var before = idx === 0 ? '' : lower.charAt(idx - 1);
+        var after = lower.charAt(idx + term.length);
+        if (tokenBoundary(before) && tokenBoundary(after)) { return true; }
+        idx = lower.indexOf(term, idx + 1);
+    }
+    return false;
+}
+
 // Limite de caracteres inspecionados por chamada nos ganchos de string.
 // Buffers maiores não são verificados: a chance de um marcador estar
 // neles é desprezível, e o custo de ler tudo não é.
@@ -70,9 +105,9 @@ function reportNeutralized(msg) {
 function looksLikeFrida(str) {
     try {
         if (str === null || str === undefined) { return false; }
-        var lower = ('' + str).toLowerCase();
+        var lower = withoutTargetPackage(('' + str).toLowerCase());
         for (var i = 0; i < FRIDA_MARKERS.length; i++) {
-            if (lower.indexOf(FRIDA_MARKERS[i]) !== -1) { return true; }
+            if (containsToken(lower, FRIDA_MARKERS[i])) { return true; }
         }
         return false;
     } catch (e) { return false; }
@@ -110,9 +145,10 @@ function initMarkerTables() {
     }
 }
 
-// Procura um marcador numa string, sem alocar uma cópia em minúsculas.
+// Procura um marcador numa string, como token isolado.
 function containsMarkerInString(str) {
-    var len = str.length;
+    var lower = withoutTargetPackage(('' + str).toLowerCase());
+    var len = lower.length;
     if (len > MAX_SCAN_CHARS) { len = MAX_SCAN_CHARS; }
     for (var k = 0; k < MARKER_BYTES.length; k++) {
         var marker = MARKER_BYTES[k];
@@ -120,11 +156,15 @@ function containsMarkerInString(str) {
         for (var i = 0; i <= limit; i++) {
             var match = true;
             for (var j = 0; j < marker.length; j++) {
-                var c = str.charCodeAt(i + j);
-                if (c >= 65 && c <= 90) { c += 32; } // A-Z -> a-z
-                if (c !== marker[j]) { match = false; break; }
+                if (lower.charCodeAt(i + j) !== marker[j]) {
+                    match = false;
+                    break;
+                }
             }
-            if (match) { return true; }
+            if (!match) { continue; }
+            var before = i === 0 ? '' : lower.charAt(i - 1);
+            var after = lower.charAt(i + marker.length);
+            if (tokenBoundary(before) && tokenBoundary(after)) { return true; }
         }
     }
     return false;
@@ -470,11 +510,18 @@ function hookThreadNames() {
 // Os sinais são neutralizados apenas quando o alvo é o próprio processo:
 // kill para outros processos continua intacto.
 var SELF_SIGNALS = {
+    4: 'SIGILL',
+    5: 'SIGTRAP',
     6: 'SIGABRT',
+    7: 'SIGBUS',
+    8: 'SIGFPE',
     9: 'SIGKILL',
+    11: 'SIGSEGV',
+    13: 'SIGPIPE',
     19: 'SIGSTOP',
     24: 'SIGXCPU',
-    25: 'SIGXFSZ'
+    25: 'SIGXFSZ',
+    31: 'SIGSYS'
 };
 
 function signalName(sig) {
@@ -577,25 +624,28 @@ function hookSelfTermination() {
         report('falha ao substituir abort: ' + e);
     }
 
-    // exit()/_exit(): o app pode encerrar o processo por conta própria
-    // depois de identificar a instrumentação — System.exit e
-    // Runtime.exit chegam aqui. Sem neutralizar, a janela de observação
-    // termina antes de produzir sinal algum.
-    try {
-        var exitAddr = raspilotFindExport('libc.so', 'exit');
-        if (exitAddr !== null) {
-            var origExit = new NativeFunction(exitAddr, 'void', ['int']);
+    // exit()/_exit()/_Exit()/exit_group(): o app pode encerrar o
+    // processo por conta própria depois de identificar a instrumentação
+    // — System.exit, Runtime.exit e chamadas nativas diretas chegam
+    // aqui. Sem neutralizar, a janela de observação termina antes de
+    // produzir sinal algum.
+    ['exit', '_exit', '_Exit', 'exit_group'].forEach(function (name) {
+        try {
+            var exitAddr = raspilotFindExport('libc.so', name);
+            if (exitAddr === null) { return; }
             Interceptor.replace(exitAddr, new NativeCallback(function (code) {
                 // A saída não é entregue: o app continua vivo até o fim
                 // da janela de observação. O gancho é removido no fim
                 // da execução, e o encerramento normal volta a valer.
-                reportNeutralized('auto-destruição neutralizada: exit(' + code + ')');
+                reportNeutralized(
+                    'auto-destruição neutralizada: ' + name + '(' + code + ')'
+                );
             }, 'void', ['int']));
-            report('libc.exit substituído (auto-destruição)');
+            report('libc.' + name + ' substituído (auto-destruição)');
+        } catch (e) {
+            report('falha ao substituir ' + name + ': ' + e);
         }
-    } catch (e) {
-        report('falha ao substituir exit: ' + e);
-    }
+    });
 
     // A entrega de sinal por syscall direta não é interceptada.
     //
@@ -614,24 +664,16 @@ function hookSelfTermination() {
 // Bootstrap — idempotente
 // ----------------------------------------------------------------------
 
-// Indica que o script foi carregado apenas com a camada nativa (sem
-// bridge Java). Nesse caso os hooks Java são omitidos: a bridge é o
-// que torna a injeção visível para o app.
+// true = segunda fase (após o resume), com bridge Java: instala apenas
+// os hooks Java. false = primeira fase (antes do resume), sem bridge:
+// instala apenas a camada nativa. A separação evita duplicar hooks e,
+// principalmente, fazia a fase Java nunca rodar quando o valor era
+// invertido.
 var RASPILOT_JAVA_ONLY = (typeof __RASPILOT_JAVA_ONLY__ !== 'undefined')
     ? __RASPILOT_JAVA_ONLY__
     : false;
 
-function main() {
-    initMarkerTables();
-    hookLibcStringHooks();
-    hookConnectPorts();
-    hookSelfTermination();
-
-    if (RASPILOT_JAVA_ONLY) {
-        report('anti_frida_bypass.js carregado (somente nativo)');
-        return;
-    }
-
+function installJavaLayer() {
     var attachJava = function () {
         raspilotDeferJava(function () {
             hookFileExists();
@@ -640,8 +682,20 @@ function main() {
         }, 'anti-frida-bypass');
     };
     attachJava();
+}
 
-    report('anti_frida_bypass.js carregado');
+function main() {
+    if (RASPILOT_JAVA_ONLY) {
+        installJavaLayer();
+        report('anti_frida_bypass.js carregado (camada Java)');
+        return;
+    }
+
+    initMarkerTables();
+    hookLibcStringHooks();
+    hookConnectPorts();
+    hookSelfTermination();
+    report('anti_frida_bypass.js carregado (camada nativa)');
 }
 
 main();

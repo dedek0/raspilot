@@ -47,6 +47,7 @@ var HOOK_KEYWORDS = [
     'cydia.substrate', 'com.saurik.substrate',
     'sandhook', 'yahfa', 'lsplant', 'dobby', 'riru', 'zygisk',
     'frida', 'libfrida', 'gum-js', 'linjector', 'andhook', 'shadowhook',
+    'bytehook', 'xhook', 'lspatch', 'taichi', 'pine',
     'libloader64_v8', 'libloader32_v7'
 ];
 
@@ -65,6 +66,23 @@ var HOOK_PATHS = [
     'frida-server',
     're.frida.server'
 ];
+
+// Nome do app auditado (literal JSON substituído no load).
+var RASPILOT_PACKAGE_NAME = (typeof __RASPILOT_PACKAGE_NAME__ !== 'undefined')
+    ? ('' + __RASPILOT_PACKAGE_NAME__).toLowerCase()
+    : '';
+
+function withoutTargetPackage(lower) {
+    var pkg = RASPILOT_PACKAGE_NAME;
+    if (!pkg) { return lower; }
+    var out = lower;
+    var idx = out.indexOf(pkg);
+    while (idx !== -1) {
+        out = out.substring(0, idx) + out.substring(idx + pkg.length);
+        idx = out.indexOf(pkg);
+    }
+    return out;
+}
 
 // Casa um termo como TOKEN, e não como substring solta.
 //
@@ -129,7 +147,7 @@ function notFoundException(className) {
 function matchesHookPath(str) {
     try {
         if (str === null || str === undefined) { return false; }
-        var lower = ('' + str).toLowerCase();
+        var lower = withoutTargetPackage(('' + str).toLowerCase());
         if (matchesHookFramework(lower)) { return true; }
         for (var i = 0; i < HOOK_PATH_KEYWORDS.length; i++) {
             if (containsToken(lower, HOOK_PATH_KEYWORDS[i])) { return true; }
@@ -141,7 +159,7 @@ function matchesHookPath(str) {
 function matchesHookFramework(str) {
     try {
         if (str === null || str === undefined) { return false; }
-        var lower = ('' + str).toLowerCase();
+        var lower = withoutTargetPackage(('' + str).toLowerCase());
         for (var i = 0; i < HOOK_KEYWORDS.length; i++) {
             if (containsToken(lower, HOOK_KEYWORDS[i])) { return true; }
         }

@@ -10,6 +10,8 @@ from logcat_analyzer import (
     classify_crash_origin,
     format_evidence,
     get_logcat_mark,
+    has_high_confidence,
+    high_categories_for,
 )
 
 
@@ -200,6 +202,58 @@ class TestParsingFormatsAndEvidence:
         ]
         res = analyze_logcat(lines, package="com.app", pid=1234)
         assert res["vendor_signals"] == []
+
+
+class TestVectorSpecificHighConfidence:
+    """Categoria de alta confiança só vale no vetor que a aceita."""
+
+    def test_tls_does_not_sustain_proxy_or_emulator(self):
+        lines = [
+            "10-16 10:00:00.000  1234  1234 E com.app : "
+            "SSLHandshakeException: Certificate pinning failure",
+        ]
+        analysis = analyze_logcat(lines, package="com.app", pid=1234)
+        assert has_high_confidence(analysis) is True
+        assert has_high_confidence(
+            analysis, allowed_categories=("proxy", "vpn")
+        ) is False
+        assert has_high_confidence(
+            analysis, allowed_categories=("emulator",)
+        ) is False
+        assert high_categories_for(analysis) == ["tls"]
+
+    def test_tls_still_counts_for_ssl_pinning(self):
+        lines = [
+            "10-16 10:00:00.000  1234  1234 E com.app : "
+            "CertificatePinner: pin verification failed",
+        ]
+        analysis = analyze_logcat(lines, package="com.app", pid=1234)
+        assert has_high_confidence(
+            analysis, allowed_categories=("tls",)
+        ) is True
+
+    def test_proxy_reaction_is_high_for_proxy_vector(self):
+        lines = [
+            "10-16 10:00:00.000  1234  1234 E com.app : "
+            "proxy detected: blocking access",
+        ]
+        analysis = analyze_logcat(lines, package="com.app", pid=1234)
+        assert has_high_confidence(
+            analysis, allowed_categories=("proxy", "vpn")
+        ) is True
+
+    def test_frida_line_does_not_sustain_emulator(self):
+        lines = [
+            "10-16 10:00:00.000  1234  1234 I com.app : "
+            "module libfrida-agent.so loaded",
+        ]
+        analysis = analyze_logcat(lines, package="com.app", pid=1234)
+        assert has_high_confidence(
+            analysis, allowed_categories=("emulator",)
+        ) is False
+        assert has_high_confidence(
+            analysis, allowed_categories=("frida",)
+        ) is True
 
 
 class TestHelpers:

@@ -14,18 +14,20 @@ técnica usada está fora do alcance dos hooks.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import tempfile
 import zipfile
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import paths
 from checks.apk_utils import pull_apk, scan_apk
-from checks.static.engine import AscEngine, apk_digest, asc_available
+from checks.static.engine import AscEngine, asc_available
 from checks.taxonomy import is_app_evidence, marker_owner, owner_counts
 from checks.static.queries import (
     ASC_QUERIES,
@@ -43,6 +45,28 @@ from rasp_vendors import VENDORS
 logger = logging.getLogger("raspilot.static.profile")
 
 _CONFIDENCE_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
+
+# Confiança alta só é útil quando o achado tem contexto do próprio vetor.
+# getPackageInfo(pkg, 0), networkSecurityConfig isolado ou um TrustManager
+# genérico não provam checagem de assinatura/pinning.
+_CONTEXT_TOKENS: Dict[str, Tuple[str, ...]] = {
+    "tamper": (
+        "get_signatures", "get_signing_certificates", "checksignatures",
+        "signinginfo", "packageinfo;->signatures", "packageinfo.signatures",
+        "signing certificates", "messagedigest", "crc32", "checksum",
+        "integrity", "integritytoken", "safetynet", "play integrity",
+        "tamper", "digest",
+    ),
+    "pinning": (
+        "pin", "trustkit", "pinningtrustmanager", "networksecuritytrustmanager",
+        "roottrustmanager", "networksecurityconfig", "certificate",
+        "x509trustmanager", "flutter", "conscrypt", "boringssl",
+    ),
+}
+
+# Owners que não representam código do app/RASP não sustentam confiança
+# média/alta sozinhos: a biblioteca pode estar empacotada sem ser usada.
+_LOW_CONFIDENCE_OWNERS = ("library", "third_party_sdk", "framework", "unknown")
 
 # Marcadores de frameworks/SDKs que não estão no catálogo de vendors.
 _KNOWN_MARKERS: Tuple[Tuple[str, str, str], ...] = (
@@ -77,7 +101,53 @@ _KNOWN_MARKERS: Tuple[Tuple[str, str, str], ...] = (
     ("proxy", "VpnService", "referência a VpnService"),
 )
 
-_PROFILE_MEMO: Dict[tuple, dict] = {}
+_PROFILE_MEMO: "OrderedDict[tuple, dict]" = OrderedDict()
+# Sessões MCP vivem por horas e podem analisar dezenas de APKs; o cache em
+# memória precisa de teto para não crescer sem limite.
+_PROFILE_MEMO_LIMIT = 32
+
+
+def _memo_get(key: tuple) -> Optional[dict]:
+    """Lê do cache LRU em memória, movendo a chave para o fim."""
+    value = _PROFILE_MEMO.get(key)
+    if value is None:
+        return None
+    _PROFILE_MEMO.move_to_end(key)
+    return value
+
+
+def _memo_put(key: tuple, value: dict) -> None:
+    """Grava no cache LRU em memória respeitando o teto configurado."""
+    _PROFILE_MEMO[key] = value
+    _PROFILE_MEMO.move_to_end(key)
+    while len(_PROFILE_MEMO) > _PROFILE_MEMO_LIMIT:
+        _PROFILE_MEMO.popitem(last=False)
+
+
+def _apk_digest_and_singles(apks: List[str]) -> Tuple[str, Dict[str, str]]:
+    """Calcula o digest combinado e os digests por APK em uma só leitura.
+
+    O algoritmo é idêntico ao de :func:`checks.static.engine.apk_digest`
+    (nome do arquivo + conteúdo, em ordem), mas cada byte é lido uma única
+    vez para alimentar o hash combinado e o hash individual. O hash
+    individual semeia o cache interno do ``AscEngine``, evitando que o
+    mesmo APK seja lido de novo pelo adaptador.
+    """
+    combined = hashlib.sha256()
+    singles: Dict[str, str] = {}
+    for path in sorted(apks):
+        single = hashlib.sha256()
+        name = os.path.basename(path).encode("utf-8", errors="replace")
+        single.update(name)
+        single.update(b"\0")
+        combined.update(name)
+        combined.update(b"\0")
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                single.update(chunk)
+                combined.update(chunk)
+        singles[path] = single.hexdigest()
+    return combined.hexdigest(), singles
 
 
 def _now_iso() -> str:
@@ -146,20 +216,29 @@ def _dedupe(findings: List[dict]) -> List[dict]:
     return out
 
 
-def _builtin_signatures() -> List[tuple]:
+def _builtin_signatures(
+    requested: Optional[Iterable[str]] = None,
+) -> List[tuple]:
     """Combina as assinaturas de bytes de todos os checks em uma lista.
 
     A varredura é feita uma única vez por APK; cada assinatura leva o
-    nome do vetor a que pertence.
+    nome do vetor a que pertence. Quando ``requested`` é informado,
+    apenas os vetores pedidos entram na varredura.
+
+    Args:
+        requested: Vetores solicitados; ``None`` significa todos.
 
     Returns:
         Lista ``(vetor, [(needle, descrição), ...])``.
     """
-    signatures: List[tuple] = [
-        ("frida", FRIDA_SIGNATURES),
-        ("root", ROOT_SIGNATURES),
-        ("tamper", TAMPER_SIGNATURES),
-    ]
+    wanted = set(requested) if requested is not None else set(VECTORS)
+    signatures: List[tuple] = []
+    if "frida" in wanted:
+        signatures.append(("frida", FRIDA_SIGNATURES))
+    if "root" in wanted:
+        signatures.append(("root", ROOT_SIGNATURES))
+    if "tamper" in wanted:
+        signatures.append(("tamper", TAMPER_SIGNATURES))
     try:
         from checks.anti_hooking import STATIC_SIGNATURES as hook_signatures
         from checks.anti_emulator import STATIC_SIGNATURES as emulator_signatures
@@ -173,7 +252,7 @@ def _builtin_signatures() -> List[tuple]:
         # O grupo "frida" do anti-hooking descreve um artefato de
         # instrumentação, não uma checagem anti-hook. Ele é coberto pelo
         # vetor frida; misturar os dois contamina o veredito.
-        if signature_type == "frida":
+        if signature_type == "frida" or "hooking" not in wanted:
             continue
         signatures.append(
             (
@@ -184,48 +263,52 @@ def _builtin_signatures() -> List[tuple]:
                 ],
             )
         )
-    for signature_type, needles in emulator_signatures:
-        signatures.append(
-            (
-                "emulator",
-                [
-                    (needle, f"{signature_type}: {description}")
-                    for needle, description in needles
-                ],
+    if "emulator" in wanted:
+        for signature_type, needles in emulator_signatures:
+            signatures.append(
+                (
+                    "emulator",
+                    [
+                        (needle, f"{signature_type}: {description}")
+                        for needle, description in needles
+                    ],
+                )
             )
-        )
-    for signature_type, needles in ssl_signatures:
+    if "pinning" in wanted:
+        for signature_type, needles in ssl_signatures:
+            signatures.append(
+                (
+                    "pinning",
+                    [
+                        (needle, f"{signature_type}: {description}")
+                        for needle, description in needles
+                    ],
+                )
+            )
+    if "proxy" in wanted:
+        for signature_type, needles in proxy_signatures:
+            signatures.append(
+                (
+                    "proxy",
+                    [
+                        (needle, f"{signature_type}: {description}")
+                        for needle, description in needles
+                    ],
+                )
+            )
+    # O bloco <pin-set> é o sinal forte de pinning no network security
+    # config; o atributo networkSecurityConfig sozinho só indica que o
+    # app usa a configuração (pode não ter pin).
+    if "pinning" in wanted:
         signatures.append(
             (
                 "pinning",
                 [
-                    (needle, f"{signature_type}: {description}")
-                    for needle, description in needles
+                    (b"pin-set", "elemento <pin-set> em network security config"),
+                    (b"certificate-pinning", "certificate-pinning em configuração de rede"),
                 ],
             )
         )
-    for signature_type, needles in proxy_signatures:
-        signatures.append(
-            (
-                "proxy",
-                [
-                    (needle, f"{signature_type}: {description}")
-                    for needle, description in needles
-                ],
-            )
-        )
-    # O bloco <pin-set> é o sinal forte de pinning no network security
-    # config; o atributo networkSecurityConfig sozinho só indica que o
-    # app usa a configuração (pode não ter pin).
-    signatures.append(
-        (
-            "pinning",
-            [
-                (b"pin-set", "elemento <pin-set> em network security config"),
-                (b"certificate-pinning", "certificate-pinning em configuração de rede"),
-            ],
-        )
-    )
     return signatures
 
 
@@ -257,18 +340,32 @@ def _builtin_confidence(vector: str, description: str) -> str:
             return "high"
         return "low"
     if vector == "tamper":
-        if any(token in text for token in ("get_signatures", "get_signing_certificates", "checksignatures", "signinginfo", "play integrity", "safetynet", "integritytoken")):
+        if any(token in text for token in (
+            "get_signatures", "get_signing_certificates", "checksignatures",
+            "signinginfo", "packageinfo;->signatures", "packageinfo.signatures",
+            "signing certificates", "play integrity", "safetynet",
+            "integritytoken",
+        )):
             return "high"
-        if any(token in text for token in ("messagedigest", "getpackagecodepath", "getpackageresourcepath", "crc32", "checksum")):
+        if any(token in text for token in (
+            "messagedigest", "getpackagecodepath", "getpackageresourcepath",
+            "crc32", "checksum", "digest",
+        )):
             return "medium"
         return "low"
     if vector == "pinning":
-        if any(token in text for token in ("trustkit", "pinningtrustmanager", "ssl_ctx_set_custom_verify", "publickeypinner", "pin-set", "certificate-pinning")):
+        if any(token in text for token in (
+            "trustkit", "pinningtrustmanager", "ssl_ctx_set_custom_verify",
+            "publickeypinner", "pin-set", "certificate-pinning",
+        )):
             return "high"
-        if any(token in text for token in ("networksecuritytrustmanager", "roottrustmanager")):
-            return "medium"
-        # okhttp3/CertificatePinner, Flutter e Conscrypt podem estar
-        # empacotados sem que o app faça pinning.
+        # NetworkSecurityTrustManager/RootTrustManager são classes do
+        # próprio Android NSC: provam que o app usa a configuração, não
+        # que existe um pin. Flutter/Conscrypt/okhttp idem.
+        if any(token in text for token in (
+            "networksecuritytrustmanager", "roottrustmanager",
+        )):
+            return "low"
         return "low"
     if vector == "proxy":
         if any(token in text for token in (
@@ -288,15 +385,21 @@ def _builtin_confidence(vector: str, description: str) -> str:
     return "medium"
 
 
-def _scan_builtin(apks: List[str]) -> List[dict]:
+def _scan_builtin(
+    apks: List[str],
+    errors: Optional[List[str]] = None,
+    requested: Optional[Iterable[str]] = None,
+) -> List[dict]:
     """Varre os APKs por assinaturas de bytes (sempre disponível)."""
-    signatures = _builtin_signatures()
+    signatures = _builtin_signatures(requested)
     findings: List[dict] = []
     for apk in apks:
         try:
             found = scan_apk(apk, signatures)
         except (zipfile.BadZipFile, OSError) as exc:
             logger.warning("APK inválido para varredura estática: %s", exc)
+            if errors is not None:
+                errors.append(f"scan_apk {os.path.basename(apk)}: {exc}")
             continue
         for vector, descriptions in found.items():
             for description in descriptions:
@@ -385,6 +488,13 @@ def _matches_frida_class(lowered: str) -> bool:
     )
 
 
+def _owner_confidence(confidence: str, owner: str) -> str:
+    """Rebaixa confiança de achados atribuídos a biblioteca/SDK/desconhecido."""
+    if owner in _LOW_CONFIDENCE_OWNERS and confidence in ("medium", "high"):
+        return "low"
+    return confidence
+
+
 def _class_findings(classes: List[str], package_name: str = "") -> List[dict]:
     """Transforma classes conhecidas em achados por vetor."""
     findings: List[dict] = []
@@ -395,12 +505,10 @@ def _class_findings(classes: List[str], package_name: str = "") -> List[dict]:
             if marker.lower() == "frida" and not _matches_frida_class(lowered):
                 continue
             if marker.lower() in lowered:
-                confidence = "low" if marker.lower() == "frida" else "medium"
                 owner = marker_owner(name, package_name)
+                confidence = "low" if marker.lower() == "frida" else "medium"
+                confidence = _owner_confidence(confidence, owner)
                 if vector == "pinning" and owner in ("library", "third_party_sdk"):
-                    # A biblioteca pode estar empacotada sem que o app a use
-                    # para fixar certificados.
-                    confidence = "low"
                     label = f"{label} (classe de biblioteca)"
                 findings.append(
                     _finding(
@@ -468,8 +576,10 @@ def _asc_profile(
     apks: List[str],
     errors: List[str],
     package_name: str = "",
+    vectors: Optional[Iterable[str]] = None,
 ) -> dict:
     """Executa as consultas de alto sinal no ASC."""
+    requested = set(vectors) if vectors is not None else set(VECTORS)
     dex_apks = [apk for apk in apks if _has_dex(apk)] or apks
     manifest_apk = next((apk for apk in apks if _has_manifest(apk)), apks[0])
     findings: List[dict] = []
@@ -483,9 +593,14 @@ def _asc_profile(
         errors.append(f"getmanifest: {eng_manifest.get('stderr')}")
 
     classes = _classes_from_apks(engine, dex_apks, errors)
-    findings.extend(_class_findings(classes, package_name))
+    findings.extend(
+        item for item in _class_findings(classes, package_name)
+        if item.get("vector") in requested
+    )
 
     for query in ASC_QUERIES:
+        if query["vector"] not in requested:
+            continue
         for apk in dex_apks:
             result = engine.find_refs_parsed(
                 apk,
@@ -516,10 +631,35 @@ def _asc_profile(
                         ("Lokhttp3/", "Lcom/datatheorem/android/trustkit/")
                     ):
                         continue
+                owner = marker_owner(hit_class, package_name)
                 confidence = query.get("confidence") or (
                     "high" if hit.get("method") else "medium"
                 )
                 label = query.get("label") or ""
+                context = " ".join(
+                    [
+                        hit.get("matched") or "",
+                        hit.get("method") or "",
+                        hit_class,
+                        label,
+                    ]
+                ).lower()
+                if query["vector"] == "tamper":
+                    if query.get("value") == "getPackageInfo":
+                        # getPackageInfo só é assinatura quando o contexto
+                        # cita flags/signingInfo; a chamada genérica fica
+                        # em confiança baixa.
+                        if any(token in context for token in (
+                            "get_signatures", "get_signing_certificates",
+                            "signinginfo", "signature", "signing",
+                        )):
+                            confidence = "medium"
+                        else:
+                            confidence = "low"
+                            label = (
+                                "leitura genérica de PackageInfo "
+                                "(não é assinatura)"
+                            )
                 if query["vector"] == "frida":
                     context = " ".join(
                         [
@@ -597,6 +737,7 @@ def _asc_profile(
                         # apps que só querem um TrustManager próprio.
                         confidence = "low"
                         label = "TrustManager customizado (não prova pinning)"
+                confidence = _owner_confidence(confidence, owner)
                 findings.append(
                     _finding(
                         vector=query["vector"],
@@ -611,7 +752,7 @@ def _asc_profile(
                         class_name=hit_class,
                         method=hit.get("method") or "",
                         label=label,
-                        owner=marker_owner(hit_class, package_name),
+                        owner=owner,
                     )
                 )
 
@@ -622,6 +763,27 @@ def _asc_profile(
         "rasp_sdks": _rasp_sdks(classes),
         "findings": findings,
     }
+
+
+def _has_vector_context(vector: str, findings: List[dict]) -> bool:
+    """Indica se os achados têm contexto suficiente para o vetor.
+
+    Confiança isolada não basta: uma classe chamada ``NetworkSecurityTrustManager``
+    ou um ``getPackageInfo(pkg, 0)`` não provam pinning/assinatura. Para
+    tamper/pinning, o texto do achado precisa citar um indicador do vetor.
+    """
+    tokens = _CONTEXT_TOKENS.get(vector)
+    if not tokens:
+        return True
+    text = " ".join(
+        "{} {} {}".format(
+            item.get("value", ""),
+            item.get("label", ""),
+            item.get("evidence", ""),
+        ).lower()
+        for item in findings
+    )
+    return any(token in text for token in tokens)
 
 
 def _summarize(findings: List[dict], vectors: List[str]) -> Dict[str, dict]:
@@ -654,9 +816,15 @@ def _summarize(findings: List[dict], vectors: List[str]) -> Dict[str, dict]:
             label = item.get("label") or item.get("value")
             if label and label not in techniques:
                 techniques.append(label)
+        confidence = _confidence_max(item.get("confidence") for item in items)
         summary[vector] = {
             "present": bool(items),
-            "confidence": _confidence_max(item.get("confidence") for item in items),
+            "confidence": confidence,
+            "effective": bool(
+                items
+                and confidence in ("medium", "high")
+                and _has_vector_context(vector, items)
+            ),
             "counts": counts,
             "sources": sources,
             "owners": owners,
@@ -695,6 +863,8 @@ def _coverage(vectors: Dict[str, dict], engine: str) -> Dict[str, dict]:
             "bypass_hooks": list(BYPASS_HOOKS.get(vector, [])),
             "possible_gaps": gaps,
             "static_present": bool(summary.get("present")),
+            "effective": bool(summary.get("effective")),
+            "confidence": summary.get("confidence"),
             "app_evidence": bool(summary.get("app_evidence")),
         }
     return coverage
@@ -798,12 +968,21 @@ def build_static_profile(
                 package_name,
             )
 
-        digest = apk_digest(apks)
+        try:
+            digest, single_digests = _apk_digest_and_singles(apks)
+        except OSError as exc:
+            return _unavailable(
+                effective_engine,
+                f"APK ilegível para análise: {exc}",
+                package_name,
+            )
         memo_key = (digest, effective_engine, version, tuple(sorted(requested)))
-        if cache and memo_key in _PROFILE_MEMO:
-            cached = json.loads(json.dumps(_PROFILE_MEMO[memo_key]))
-            cached["cached"] = True
-            return cached
+        if cache:
+            cached_memo = _memo_get(memo_key)
+            if cached_memo is not None:
+                cached = json.loads(json.dumps(cached_memo))
+                cached["cached"] = True
+                return cached
 
         cache_path = _profile_cache_path(digest, effective_engine, version, requested)
         if cache:
@@ -812,13 +991,13 @@ def build_static_profile(
                     cached = json.load(handle)
                 if isinstance(cached, dict) and cached.get("available") is not None:
                     cached["cached"] = True
-                    _PROFILE_MEMO[memo_key] = cached
+                    _memo_put(memo_key, cached)
                     return cached
             except (OSError, ValueError):
                 pass
 
         errors: List[str] = []
-        findings = _scan_builtin(apks)
+        findings = _scan_builtin(apks, errors, requested)
         asc_data = {
             "manifest": {"available": False},
             "classes_count": 0,
@@ -828,9 +1007,16 @@ def build_static_profile(
         }
         if effective_engine == "asc":
             asc_engine = AscEngine(timeout=timeout, cache=cache)
+            # Reaproveita os digests já calculados pela leitura única do
+            # APK; sem isso o AscEngine relê cada arquivo para o cache.
+            try:
+                asc_engine._digests.update(single_digests)  # noqa: SLF001
+            except (AttributeError, TypeError):
+                logger.debug("AscEngine sem cache de digest reaproveitável")
             try:
                 asc_data = _asc_profile(
-                    asc_engine, apks, errors, package_name=package_name
+                    asc_engine, apks, errors,
+                    package_name=package_name, vectors=requested,
                 )
             except Exception as exc:  # o ASC não pode derrubar o pipeline
                 logger.warning("Perfil ASC falhou", exc_info=True)
@@ -845,6 +1031,14 @@ def build_static_profile(
             errors.append("ASC não retornou dados; usando a varredura de bytes")
         findings.extend(asc_data.get("findings") or [])
         findings = _dedupe(findings)
+        if effective_engine == "builtin" and not findings and any(
+            item.startswith("scan_apk ") for item in errors
+        ):
+            return _unavailable(
+                effective_engine,
+                "; ".join(errors),
+                package_name,
+            )
 
         vectors_summary = _summarize(findings, requested)
         coverage = _coverage(vectors_summary, effective_engine)
@@ -889,6 +1083,7 @@ def build_static_profile(
                 "vectors": {
                     vector: {
                         "present": vectors_summary[vector]["present"],
+                        "effective": bool(vectors_summary[vector].get("effective")),
                         "confidence": vectors_summary[vector]["confidence"],
                         "total": vectors_summary[vector]["total"],
                         "owners": vectors_summary[vector].get("owners") or {},
@@ -905,7 +1100,7 @@ def build_static_profile(
         }
 
         if cache and not errors:
-            _PROFILE_MEMO[memo_key] = json.loads(json.dumps(profile))
+            _memo_put(memo_key, json.loads(json.dumps(profile)))
             try:
                 os.makedirs(os.path.dirname(cache_path), exist_ok=True)
                 with open(cache_path, "w", encoding="utf-8") as handle:
@@ -935,8 +1130,12 @@ def vector_view(profile: Optional[dict], name: str) -> Optional[dict]:
     view = dict(vector)
     view["static_detected"] = bool(vector.get("present"))
     view["effective"] = bool(
-        vector.get("present")
-        and vector.get("confidence") in ("medium", "high")
+        vector.get("effective")
+        if "effective" in vector
+        else (
+            vector.get("present")
+            and vector.get("confidence") in ("medium", "high")
+        )
     )
     view["engine"] = profile.get("engine")
     view["version"] = profile.get("version")

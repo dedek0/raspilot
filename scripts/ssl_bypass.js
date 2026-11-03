@@ -36,8 +36,17 @@ var RASPILOT_JAVA_ONLY = (typeof __RASPILOT_JAVA_ONLY__ !== 'undefined')
     ? __RASPILOT_JAVA_ONLY__
     : false;
 
-// Hosts interceptados durante a sessão (para relatório).
-var interceptedHosts = [];
+// Hosts com validação TLS genérica observada (diagnóstico): TrustManager,
+// hostname verifier, CertificateChainCleaner, SSL_get_verify_result.
+var tlsHosts = [];
+
+// Hosts em que um caminho PIN-ESPECÍFICO foi neutralizado (evidência
+// real de unpinning): OkHttp CertificatePinner, TrustKit, <pin-set>,
+// custom_verify nativo, SSL error de WebView e Flutter.
+var pinHosts = [];
+
+// Tipos de evidência pin-específica vistos (para relatório/cobertura).
+var pinKinds = [];
 
 // Deduplicação de logs de "primeiro disparo" (hooks muito chamados).
 var firedOnce = {};
@@ -54,14 +63,65 @@ function logOnce(key, msg) {
     log(msg);
 }
 
-function markHost(host) {
+// Normaliza host/URL. WebView.getUrl() e SslError.getUrl() entregam uma
+// URL completa; SNI entrega só o nome. Guardar sempre o hostname puro
+// evita que a URL inteira vire "host" no relatório.
+function normalizeHost(value) {
+    var host = '';
     try {
-        if (host && interceptedHosts.indexOf('' + host) === -1) {
-            interceptedHosts.push('' + host);
-            send({ type: 'ssl-bypass-host', host: '' + host });
+        if (value === null || value === undefined) { return ''; }
+        host = '' + value;
+        var scheme = host.indexOf('://');
+        if (scheme !== -1) { host = host.substring(scheme + 3); }
+        var slash = host.indexOf('/');
+        if (slash !== -1) { host = host.substring(0, slash); }
+        var at = host.indexOf('@');
+        if (at !== -1) { host = host.substring(at + 1); }
+        if (host.charAt(0) !== '[') {
+            var colon = host.indexOf(':');
+            if (colon !== -1) { host = host.substring(0, colon); }
         }
-    } catch (e) { /* best-effort */ }
+    } catch (e) { return ''; }
+    return host;
 }
+
+function sendHost(type, host, kind) {
+    try {
+        var payload = { type: type, host: host };
+        if (kind) { payload.kind = kind; }
+        send(payload);
+    } catch (e) { /* host indisponível */ }
+}
+
+// Evidência genérica: observação de TLS, sem afirmar que o pin foi
+// contornado. Mantém o canal legado "ssl-bypass-host".
+function markTlsHost(host) {
+    var clean = normalizeHost(host);
+    if (clean && tlsHosts.indexOf(clean) === -1) {
+        tlsHosts.push(clean);
+        sendHost('ssl-bypass-host', clean);
+    }
+}
+
+// Evidência pin-específica: só estes hooks podem sustentar sucesso.
+// Hostless é registrado como cobertura parcial, mas não conta como
+// bypass de um host real.
+function markPinHost(host, kind) {
+    var clean = normalizeHost(host);
+    var label = kind || 'pin';
+    var isNewKind = pinKinds.indexOf(label) === -1;
+    if (isNewKind) { pinKinds.push(label); }
+    markTlsHost(clean);
+    if (clean && pinHosts.indexOf(clean) === -1) {
+        pinHosts.push(clean);
+        sendHost('ssl-bypass-pin', clean, label);
+    } else if (!clean && isNewKind) {
+        sendHost('ssl-bypass-pin', '', label);
+    }
+}
+
+// Compatibilidade com chamadas antigas: host genérico.
+function markHost(host) { markTlsHost(host); }
 
 // Extrai o hostname real de sockets/engines Conscrypt. NÃO confundir com
 // authType: em checkServerTrusted(chain, authType) o 2º argumento é o
@@ -323,7 +383,7 @@ function hookTrustManager() {
                 var authType = '';
                 try { authType = '' + args[1]; } catch (e) { }
                 var host = hostFromChainArgs(args);
-                markHost(host);
+                markTlsHost(host);
                 log('TrustManagerImpl.checkServerTrusted bypass (' +
                     (host || 'authType=' + authType) + ')');
                 return chainToList(args[0]);
@@ -336,7 +396,7 @@ function hookTrustManager() {
         verifyChain.implementation = function (
             untrustedChain, trustAnchorChain, host, clientAuth, ocspData, tlsSctData
         ) {
-            markHost(host);
+            markTlsHost(host);
             log('TrustManagerImpl.verifyChain bypass (' + host + ')');
             return chainToList(untrustedChain);
         };
@@ -365,7 +425,7 @@ function registerAllowAllVerifier() {
             methods: {
                 verify: function (hostname, session) {
                     try {
-                        markHost(hostname);
+                        markTlsHost(hostname);
                         log('HostnameVerifier.verify bypass (' + hostname + ')');
                     } catch (e) { /* best-effort */ }
                     return true;
@@ -389,7 +449,7 @@ function registerAllowAllVerifier() {
                             methods: {
                                 verify: function (hostname, session) {
                                     try {
-                                        markHost(hostname);
+                                        markTlsHost(hostname);
                                         log('HostnameVerifier.verify bypass (' + hostname + ')');
                                     } catch (e) { /* best-effort */ }
                                     return true;
@@ -465,7 +525,7 @@ function hookHostnameVerifier() {
         AllowAllHostnameVerifier.verify.overload(
             'java.lang.String', '[Ljava.lang.String;', '[Ljava.lang.String;', 'boolean'
         ).implementation = function (host, valid, altnames, strict) {
-            markHost(host);
+            markTlsHost(host);
             log('Apache AbstractVerifier.verify bypass (' + host + ')');
         };
         log('Apache AbstractVerifier.verify hookado');
@@ -522,7 +582,7 @@ function hookPlatformHostnameVerifiers() {
             var n = hookAllOverloads(cls, 'verify', function (args) {
                 var host = '';
                 try { host = '' + args[0]; } catch (e) { }
-                markHost(host);
+                markTlsHost(host);
                 log(name + '.verify bypass (' + host + ')');
                 return true;
             });
@@ -544,7 +604,7 @@ function hookOkHttpOnce(attempt) {
                 CertificatePinner, 'check', function (args) {
                     var host = '';
                     try { host = '' + args[0]; } catch (e) { }
-                    markHost(host);
+                    markPinHost(host, 'okhttp-certificate-pinner');
                     log('OkHttp CertificatePinner.check bypass (' + host + ')');
                 }
             );
@@ -564,7 +624,7 @@ function hookOkHttpOnce(attempt) {
             try {
                 // OkHttp 4 (Kotlin): check$okhttp com Function0.
                 Pinner4['check$okhttp'].implementation = function (host, cleanedChain, closure) {
-                    markHost(host);
+                    markPinHost(host, 'okhttp-certificate-pinner');
                     log('OkHttp CertificatePinner.check$okhttp bypass (' + host + ')');
                     return;
                 };
@@ -583,7 +643,7 @@ function hookOkHttpOnce(attempt) {
                 var n = hookAllOverloads(OkVerifier, 'verify', function (args) {
                     var host = '';
                     try { host = '' + args[0]; } catch (e) { }
-                    markHost(host);
+                    markTlsHost(host);
                     log('OkHttp OkHostnameVerifier.verify bypass (' + host + ')');
                     return true;
                 });
@@ -603,7 +663,7 @@ function hookOkHttpOnce(attempt) {
         if (Cleaner !== null) {
             try {
                 Cleaner.clean.implementation = function (hostname, peerCertificates) {
-                    markHost(hostname);
+                    markTlsHost(hostname);
                     log('CertificateChainCleaner.clean bypass (' + hostname + ')');
                     return peerCertificates;
                 };
@@ -641,7 +701,7 @@ function hookNetworkSecurityConfig() {
             var authType = '';
             try { authType = '' + args[1]; } catch (e) { }
             var host = hostFromChainArgs(args);
-            markHost(host);
+            markTlsHost(host);
             log('NetworkSecurityTrustManager.checkServerTrusted bypass (' +
                 (host || 'authType=' + authType) + ')');
             return chainToList(args[0]);
@@ -657,7 +717,7 @@ function hookNetworkSecurityConfig() {
             var authType = '';
             try { authType = '' + args[1]; } catch (e) { }
             var host = hostFromChainArgs(args);
-            markHost(host);
+            markTlsHost(host);
             log('RootTrustManager.checkServerTrusted bypass (' +
                 (host || 'authType=' + authType) + ')');
             return chainToList(args[0]);
@@ -666,6 +726,120 @@ function hookNetworkSecurityConfig() {
     } catch (e) {
         log('RootTrustManager indisponível: ' + e);
     }
+}
+
+// Caminho <pin-set> do Network Security Config. O hook do TrustManager
+// acima é genérico (roda em qualquer app com NSC); só o uso efetivo de
+// um PinSet é evidência pin-específica.
+var nscPinSetState = { done: false };
+
+function hookNscPinSet() {
+    if (nscPinSetState.done) { return; }
+    var hooked = false;
+    try {
+        var NSC = useClassAnywhere('android.security.net.config.NetworkSecurityConfig');
+        if (NSC !== null && NSC.getPinSetForHostname !== undefined) {
+            var method = NSC.getPinSetForHostname;
+            var overloads = method.overloads || [method];
+            for (var i = 0; i < overloads.length; i++) {
+                (function (ov) {
+                    ov.implementation = function (hostname) {
+                        var out = this.getPinSetForHostname(hostname);
+                        try {
+                            if (out !== null && out !== undefined) {
+                                markPinHost(hostname, 'nsc-pin-set');
+                                log('NetworkSecurityConfig.getPinSetForHostname -> pin-set (' +
+                                    (hostname || '?') + ')');
+                            }
+                        } catch (e) { /* best-effort */ }
+                        return out;
+                    };
+                })(overloads[i]);
+            }
+            hooked = true;
+            log('NetworkSecurityConfig.getPinSetForHostname hookado');
+        }
+    } catch (e) {
+        log('NetworkSecurityConfig pin-set indisponível: ' + e);
+    }
+
+    try {
+        var PinSet = useClassAnywhere('android.security.net.config.PinSet');
+        if (PinSet !== null) {
+            var boolMethods = ['check', 'contains', 'matches', 'isPinSetForHostname'];
+            boolMethods.forEach(function (name) {
+                if (typeof PinSet[name] === 'undefined') { return; }
+                try {
+                    var n = hookAllOverloads(PinSet, name, function (args) {
+                        var host = '';
+                        try { host = '' + args[0]; } catch (e) { }
+                        markPinHost(host, 'nsc-pin-set');
+                        log('NSC PinSet.' + name + ' bypass (' +
+                            (host || '?') + ')');
+                        return true;
+                    });
+                    if (n > 0) {
+                        hooked = true;
+                        log('NSC PinSet.' + name + ' hookado (' + n +
+                            ' overloads)');
+                    }
+                } catch (e) { /* método ausente */ }
+            });
+        }
+    } catch (e) { /* classe ausente */ }
+
+    nscPinSetState.done = hooked;
+    if (!hooked) {
+        log('NSC pin-set: classe não detectável (cobertura parcial via NetworkSecurityTrustManager)');
+    }
+}
+
+// ----------------------------------------------------------------------
+// 5b) TrustKit / PinningTrustManager explícito
+// ----------------------------------------------------------------------
+var trustKitState = { done: false };
+
+function hookTrustKit() {
+    if (trustKitState.done) { return; }
+    var names = [
+        'com.datatheorem.android.trustkit.pinning.PinningTrustManager',
+        'com.datatheorem.android.trustkit.pinning.CertificatePinner'
+    ];
+    var hooked = false;
+    names.forEach(function (name) {
+        var cls = useClassAnywhere(name);
+        if (cls === null) { return; }
+        try {
+            var n = hookAllOverloads(cls, 'checkServerTrusted', function (args) {
+                var host = hostFromChainArgs(args);
+                markPinHost(host, 'trustkit');
+                log('TrustKit ' + name + '.checkServerTrusted bypass (' +
+                    (host || '?') + ')');
+                return chainToList(args[0]);
+            });
+            if (n > 0) {
+                hooked = true;
+                log('TrustKit ' + name + ' hookado (' + n + ' overloads)');
+            }
+        } catch (e) { /* sem checkServerTrusted */ }
+        try {
+            if (typeof cls.check !== 'undefined') {
+                var m = hookAllOverloads(cls, 'check', function (args) {
+                    var host = '';
+                    try { host = '' + args[0]; } catch (e) { }
+                    markPinHost(host, 'trustkit');
+                    log('TrustKit ' + name + '.check bypass (' +
+                        (host || '?') + ')');
+                });
+                if (m > 0) {
+                    hooked = true;
+                    log('TrustKit ' + name + '.check hookado (' + m +
+                        ' overloads)');
+                }
+            }
+        } catch (e) { /* sem check */ }
+    });
+    if (hooked) { trustKitState.done = true; }
 }
 
 // ----------------------------------------------------------------------
@@ -686,7 +860,7 @@ function hookConscrypt() {
                 if (h !== '') { host = h; break; }
             }
             if (host === '') { host = hostFromChainArgs(args); }
-            markHost(host);
+            markTlsHost(host);
             log('Conscrypt Platform.checkServerTrusted bypass (' +
                 (host || 'authType=' + authType) + ')');
             return chainToList(args[1]);
@@ -699,8 +873,43 @@ function hookConscrypt() {
 }
 
 // ----------------------------------------------------------------------
-// 8) WebView — onReceivedSslError -> proceed()
+// 8) WebView — onReceivedSslError -> proceed() (com host da URL)
 // ----------------------------------------------------------------------
+function hostFromWebViewUrl(view) {
+    try {
+        if (view === null || view === undefined) { return ''; }
+        return normalizeHost(view.getUrl());
+    } catch (e) { return ''; }
+}
+
+function hostFromSslErrorUrl(error) {
+    try {
+        if (error === null || error === undefined) { return ''; }
+        return normalizeHost(error.getUrl());
+    } catch (e) { return ''; }
+}
+
+function webViewHost(view, error) {
+    // SslError.getUrl() existe nas versões recentes; WebView.getUrl()
+    // cobre as demais.
+    var host = hostFromSslErrorUrl(error);
+    if (!host) { host = hostFromWebViewUrl(view); }
+    return host;
+}
+
+function handleWebViewSslError(view, handler, error, label) {
+    try {
+        var host = webViewHost(view, error);
+        // Erro de SSL tratado com proceed() é o caminho de pinning
+        // compatível do WebView: registra como pin-específico.
+        markPinHost(host, 'webview-ssl-error');
+        log(label + ' -> proceed()' + (host ? ' (' + host + ')' : ''));
+        handler.proceed();
+    } catch (e) {
+        try { handler.proceed(); } catch (e2) { /* best-effort */ }
+    }
+}
+
 function hookWebView() {
     // A classe base não basta: o app quase sempre sobrescreve
     // onReceivedSslError, e a sobrescrita tem o próprio ArtMethod — o
@@ -708,8 +917,9 @@ function hookWebView() {
     try {
         var WebViewClient = Java.use('android.webkit.WebViewClient');
         WebViewClient.onReceivedSslError.implementation = function (view, handler, error) {
-            log('WebViewClient.onReceivedSslError -> proceed()');
-            handler.proceed();
+            handleWebViewSslError(
+                view, handler, error, 'WebViewClient.onReceivedSslError'
+            );
         };
         log('WebViewClient.onReceivedSslError hookado (classe base)');
     } catch (e) {
@@ -729,8 +939,10 @@ function hookWebView() {
                     hookedClasses[name] = true;
                     var concrete = Java.use(name);
                     concrete.onReceivedSslError.implementation = function (view, handler, error) {
-                        log('WebViewClient[' + name + '].onReceivedSslError -> proceed()');
-                        handler.proceed();
+                        handleWebViewSslError(
+                            view, handler, error,
+                            'WebViewClient[' + name + '].onReceivedSslError'
+                        );
                     };
                     log('WebViewClient concreto hookado: ' + name);
                 } catch (e) { /* classe sem o método */ }
@@ -777,14 +989,55 @@ function hostFromSsl(lib, ssl) {
 // Callbacks nativos que precisam sobreviver à chamada que os criou.
 var nativeCallbacks = [];
 
+// Endereços já hookados (compartilhado entre varreduras/reloads para não
+// duplicar o callback de custom_verify nem apontar para memória liberada).
+var hookedAddresses = {};
+
+// Descobre módulos que podem conter BoringSSL/OpenSSL sem depender de uma
+// lista fixa: nomes conhecidos + qualquer módulo que exporte os símbolos
+// (cobre Cronet/QUIC/WebView com BoringSSL embutido).
+function sslModuleNames() {
+    var names = {};
+    function add(name) {
+        if (name) { names[name] = true; }
+    }
+    ['libssl.so', 'libboringssl.so', 'libconscrypt_jni.so'].forEach(add);
+    try {
+        Process.enumerateModules().forEach(function (m) {
+            var lower = (m.name || '').toLowerCase();
+            if (lower.indexOf('ssl') !== -1 ||
+                    lower.indexOf('boring') !== -1 ||
+                    lower.indexOf('conscrypt') !== -1 ||
+                    lower.indexOf('cronet') !== -1 ||
+                    lower.indexOf('quic') !== -1 ||
+                    lower.indexOf('chrom') !== -1 ||
+                    lower.indexOf('flutter') !== -1) {
+                add(m.name);
+            }
+        });
+    } catch (e) { /* enumerate indisponível */ }
+    try {
+        Process.enumerateModules().forEach(function (m) {
+            try {
+                var mod = Process.getModuleByName(m.name);
+                if (mod === null || typeof mod.findExportByName !== 'function') {
+                    return;
+                }
+                if (mod.findExportByName('SSL_CTX_set_custom_verify') !== null ||
+                        mod.findExportByName('SSL_get_verify_result') !== null ||
+                        mod.findExportByName('SSL_get_servername') !== null) {
+                    add(m.name);
+                }
+            } catch (e) { /* módulo descarregado */ }
+        });
+    } catch (e) { /* enumerate indisponível */ }
+    return Object.keys(names);
+}
+
 function hookNativeSsl() {
-    var libs = ['libssl.so', 'libboringssl.so', 'libconscrypt_jni.so'];
-    // A mesma função pode estar exportada por mais de uma biblioteca.
-    // Hooká-la duas vezes cria dois interceptors para o mesmo endereço
-    // e, no caso do verificador customizado, dois callbacks — o
-    // segundo substitui o primeiro, que fica apontando para memória
-    // liberada.
-    var hookedAddresses = {};
+    var libs = sslModuleNames();
+    log('cobertura nativa: ' + libs.length + ' módulo(s) SSL (' +
+        libs.join(', ') + ')');
     libs.forEach(function (lib) {
         // SSL_CTX_set_custom_verify (BoringSSL): callback sempre X509_V_OK.
         // Nota: args[0] é SSL_CTX* (não SSL*) — o host/SNI só é possível
@@ -802,7 +1055,7 @@ function hookNativeSsl() {
                             var callback = new NativeCallback(function (ssl, outAlert) {
                                 try {
                                     var host = hostFromSsl(lib, ssl);
-                                    markHost(host);
+                                    markPinHost(host, 'native-custom-verify');
                                     logOnce(lib + '.custom_verify',
                                         lib + ': SSL_CTX_set_custom_verify interceptado' +
                                         (host ? ' (' + host + ')' : ''));
@@ -837,7 +1090,7 @@ function hookNativeSsl() {
                     },
                     onLeave: function (retval) {
                         retval.replace(ptr(0)); // X509_V_OK
-                        markHost(this._host);
+                        markTlsHost(this._host);
                         logOnce(lib + '.get_verify_result',
                             lib + ': SSL_get_verify_result -> X509_V_OK' +
                             (this._host ? ' (' + this._host + ')' : ''));
@@ -905,26 +1158,53 @@ function hookNativeSsl() {
 // ----------------------------------------------------------------------
 var flutterState = { done: false };
 
+function findFlutterModule() {
+    try {
+        var exact = Process.findModuleByName('libflutter.so');
+        if (exact !== null) { return exact; }
+    } catch (e) { /* módulo ausente */ }
+    try {
+        var modules = Process.enumerateModules();
+        for (var i = 0; i < modules.length; i++) {
+            if ((modules[i].name || '').toLowerCase().indexOf('flutter') !== -1) {
+                return Process.getModuleByName(modules[i].name);
+            }
+        }
+    } catch (e) { /* enumerate indisponível */ }
+    return null;
+}
+
 function hookFlutter() {
     if (flutterState.done) { return; }
-    var flutter = Process.findModuleByName('libflutter.so');
+    var flutter = findFlutterModule();
     if (flutter === null) {
-        log('libflutter.so não carregado — hook Flutter pulado');
+        logOnce('flutter.missing',
+            'módulo Flutter não carregado — hook adiado (cobertura parcial)');
         return;
     }
     flutterState.done = true;
+    var libName = flutter.name;
     try {
         // A BoringSSL costuma estar linkada estaticamente na
         // biblioteca do Flutter, com os símbolos sem visibilidade. O
-        // caminho que resolve é o do verificador exportado.
+        // caminho que resolve é o do verificador exportado. O host vem
+        // do SNI (SSL_get_servername) do SSL* recebido.
+        if (servernameFn(libName) === null) {
+            log('Flutter: SSL_get_servername não exportado; host via SNI indisponível (cobertura parcial)');
+        }
         try {
             var verifyResult = flutter.findExportByName('SSL_get_verify_result');
             if (verifyResult !== null) {
                 Interceptor.attach(verifyResult, {
+                    onEnter: function (args) {
+                        this._host = hostFromSsl(libName, args[0]);
+                    },
                     onLeave: function (retval) {
                         retval.replace(ptr(0)); // X509_V_OK
+                        markPinHost(this._host, 'flutter');
                         logOnce('flutter.SSL_get_verify_result',
-                            'Flutter SSL_get_verify_result -> X509_V_OK');
+                            'Flutter SSL_get_verify_result -> X509_V_OK' +
+                            (this._host ? ' (' + this._host + ')' : ''));
                     }
                 });
                 log('Flutter SSL_get_verify_result hookado');
@@ -937,9 +1217,16 @@ function hookFlutter() {
             if (exp.name.indexOf('ssl_verify_result') !== -1) {
                 try {
                     Interceptor.attach(exp.address, {
+                        onEnter: function (args) {
+                            try { this._host = hostFromSsl(libName, args[0]); }
+                            catch (e) { this._host = ''; }
+                        },
                         onLeave: function (retval) {
                             retval.replace(ptr(0));
-                            logOnce('flutter.' + exp.name, 'Flutter ' + exp.name + ' -> 0 (ok)');
+                            markPinHost(this._host, 'flutter');
+                            logOnce('flutter.' + exp.name,
+                                'Flutter ' + exp.name + ' -> 0 (ok)' +
+                                (this._host ? ' (' + this._host + ')' : ''));
                         }
                     });
                     log('Flutter ' + exp.name + ' hookado');
@@ -951,9 +1238,16 @@ function hookFlutter() {
             if (exp.name.indexOf('ssl_crypto_x509_session_verify_cert_chain') !== -1) {
                 try {
                     Interceptor.attach(exp.address, {
+                        onEnter: function (args) {
+                            try { this._host = hostFromSsl(libName, args[0]); }
+                            catch (e) { this._host = ''; }
+                        },
                         onLeave: function (retval) {
                             retval.replace(ptr(1)); // true
-                            logOnce('flutter.' + exp.name, 'Flutter ' + exp.name + ' -> true');
+                            markPinHost(this._host, 'flutter');
+                            logOnce('flutter.' + exp.name,
+                                'Flutter ' + exp.name + ' -> true' +
+                                (this._host ? ' (' + this._host + ')' : ''));
                         }
                     });
                     log('Flutter ' + exp.name + ' hookado');
@@ -962,6 +1256,141 @@ function hookFlutter() {
         });
     } catch (e) {
         log('Flutter hook falhou: ' + e);
+    }
+}
+
+// ----------------------------------------------------------------------
+// 10b) Classes/módulos carregados depois do spawn
+// ----------------------------------------------------------------------
+var lateJavaHooksScheduled = false;
+
+function scheduleLateJavaHooks() {
+    if (lateJavaHooksScheduled) { return; }
+    lateJavaHooksScheduled = true;
+    setTimeout(function () {
+        lateJavaHooksScheduled = false;
+        try {
+            raspilotPerformJava(function () {
+                hookOkHttpOnce(0);
+                hookTrustKit();
+                hookNetworkSecurityConfig();
+                hookNscPinSet();
+                hookConscrypt();
+                hookWebView();
+            });
+        } catch (e) { /* best-effort */ }
+    }, 250);
+}
+
+function hookLateClassLoading() {
+    try {
+        var ClassLoader = Java.use('java.lang.ClassLoader');
+        var loadClass = ClassLoader.loadClass;
+        var overloads = loadClass.overloads || [loadClass];
+        for (var i = 0; i < overloads.length; i++) {
+            (function (ov) {
+                ov.implementation = function () {
+                    var out = this.loadClass.apply(this, arguments);
+                    try {
+                        var name = '' + arguments[0];
+                        var lower = name.toLowerCase();
+                        if (lower.indexOf('okhttp') !== -1 ||
+                                lower.indexOf('pin') !== -1 ||
+                                lower.indexOf('trustkit') !== -1 ||
+                                lower.indexOf('networksecurity') !== -1 ||
+                                lower.indexOf('conscrypt') !== -1 ||
+                                lower.indexOf('cronet') !== -1 ||
+                                lower.indexOf('flutter') !== -1 ||
+                                lower.indexOf('ssl') !== -1 ||
+                                lower.indexOf('boring') !== -1) {
+                            scheduleLateJavaHooks();
+                        }
+                    } catch (e) { /* best-effort */ }
+                    return out;
+                };
+            })(overloads[i]);
+        }
+        log('ClassLoader.loadClass hookado (classes SSL tardias)');
+    } catch (e) {
+        log('ClassLoader.loadClass indisponível: ' + e);
+    }
+}
+
+function isSslModuleName(name) {
+    var lower = ('' + name).toLowerCase();
+    return lower.indexOf('ssl') !== -1 ||
+        lower.indexOf('boring') !== -1 ||
+        lower.indexOf('conscrypt') !== -1 ||
+        lower.indexOf('cronet') !== -1 ||
+        lower.indexOf('quic') !== -1 ||
+        lower.indexOf('chrom') !== -1 ||
+        lower.indexOf('flutter') !== -1;
+}
+
+function onNativeLibraryLoaded(name) {
+    try {
+        if (!isSslModuleName(name)) { return; }
+        log('módulo SSL carregado tardiamente: ' + name);
+        setTimeout(function () {
+            try { hookNativeSsl(); } catch (e) { /* best-effort */ }
+            try { hookFlutter(); } catch (e) { /* best-effort */ }
+        }, 0);
+    } catch (e) { /* best-effort */ }
+}
+
+function hookNativeLibraryLoads() {
+    // android_dlopen_ext/dlopen: bibliotecas nativas carregadas depois do
+    // spawn (Cronet/QUIC/Flutter costumam entrar por aqui).
+    try {
+        var androidDlopen = raspilotFindExport('libdl.so', 'android_dlopen_ext');
+        if (androidDlopen !== null) {
+            Interceptor.attach(androidDlopen, {
+                onEnter: function (args) {
+                    try { this._name = args[0].readCString(); }
+                    catch (e) { this._name = null; }
+                },
+                onLeave: function () {
+                    if (this._name) { onNativeLibraryLoaded(this._name); }
+                }
+            });
+            log('android_dlopen_ext hookado (módulos SSL tardios)');
+        }
+    } catch (e) { /* sem export */ }
+    try {
+        var dlopen = raspilotFindExport('libdl.so', 'dlopen');
+        if (dlopen !== null) {
+            Interceptor.attach(dlopen, {
+                onEnter: function (args) {
+                    try { this._name = args[0].readCString(); }
+                    catch (e) { this._name = null; }
+                },
+                onLeave: function () {
+                    if (this._name) { onNativeLibraryLoaded(this._name); }
+                }
+            });
+            log('dlopen hookado (módulos SSL tardios)');
+        }
+    } catch (e) { /* sem export */ }
+}
+
+function hookJavaLibraryLoads() {
+    try {
+        var System = Java.use('java.lang.System');
+        var loadLibrary = System.loadLibrary;
+        var overloads = loadLibrary.overloads || [loadLibrary];
+        for (var i = 0; i < overloads.length; i++) {
+            (function (ov) {
+                ov.implementation = function () {
+                    var out = this.loadLibrary.apply(this, arguments);
+                    try { onNativeLibraryLoaded('' + arguments[0]); }
+                    catch (e) { /* best-effort */ }
+                    return out;
+                };
+            })(overloads[i]);
+        }
+        log('System.loadLibrary hookado (módulos SSL tardios)');
+    } catch (e) {
+        log('System.loadLibrary indisponível: ' + e);
     }
 }
 
@@ -983,9 +1412,13 @@ function main() {
         hookHostnameVerifier();
         hookPlatformHostnameVerifiers();
         hookOkHttpOnce(0);
+        hookTrustKit();
         hookNetworkSecurityConfig();
+        hookNscPinSet();
         hookConscrypt();
         hookWebView();
+        hookLateClassLoading();
+        hookJavaLibraryLoads();
     }, 'ssl-bypass');
     if (!javaOk) {
         log('Java indisponível — apenas hooks nativos instalados');
@@ -994,10 +1427,15 @@ function main() {
 
     if (!RASPILOT_JAVA_ONLY) {
         hookNativeSsl();
+        hookNativeLibraryLoads();
         hookFlutter();
-        // Flutter pode carregar libflutter.so um pouco depois do spawn.
+        // Flutter/Cronet/QUIC podem carregar depois do spawn: revarre
+        // módulos periodicamente além dos ganchos de dlopen/loadLibrary.
         [2500, 6000, 12000].forEach(function (delay) {
             setTimeout(function () {
+                try {
+                    hookNativeSsl();
+                } catch (e) { /* best-effort */ }
                 try {
                     if (!flutterState.done) {
                         hookFlutter();

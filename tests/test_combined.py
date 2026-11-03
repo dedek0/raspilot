@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from unittest import mock
 
-from checks.combined import _hooking_detection, run_combined_bypass, run_combined_observation
+from checks.combined import (
+    _frida_detection,
+    _hooking_detection,
+    run_combined_bypass,
+    run_combined_observation,
+)
+from checks.anti_frida import DETECTION_SCRIPT as FRIDA_DETECTION_SCRIPT
+from checks.anti_hooking import HOOK_DETECTION_SCRIPT
 
 
 class _Script:
@@ -202,6 +209,98 @@ def test_combined_bypass_includes_the_verdict_hook_in_the_bundle():
     assert "VERDICT_METHODS" in java_sources[0]
     # o catálogo do host substitui os placeholders do script
     assert "__RASPILOT_VERDICT_METHODS__" not in java_sources[0]
+
+
+def test_combined_java_layers_chain_file_and_exec_hooks():
+    """As duas camadas encadeiam File.exists/Runtime.exec em vez de sobrescrever."""
+    for source in (FRIDA_DETECTION_SCRIPT, HOOK_DETECTION_SCRIPT):
+        assert "prevExists" in source
+        assert "prevExecString" in source
+        assert "prevStart" in source
+        # A implementação anterior é chamada, preservando a outra camada.
+        assert "prevExists.call(this)" in source
+
+
+def test_combined_tls_and_debug_only_are_not_detection():
+    """TLS/debug não sustentam veredito de Frida nem de hooking."""
+    logcat = {
+        "available": True,
+        "security_signals": [
+            {"category": "tls", "confidence": "high", "line": "TLS failure"},
+            {"category": "debug", "confidence": "high", "line": "TracerPid: 1"},
+        ],
+        "tls_errors": ["TLS failure"],
+        "death": {"detected": False, "kind": None},
+        "categories": {"tls": 1, "debug": 1},
+        "high_categories": {"tls": 1, "debug": 1},
+    }
+    frida = _frida_detection(
+        found=[], logcat=logcat, baseline=None, died_after=None,
+        app_alive=True, java_load_error=None, java_skipped=False,
+        stealth_used=False, window=5,
+    )
+    hooking = _hooking_detection(
+        found=[], strong=[], weak=[], logcat=logcat, baseline=None,
+        died_after=None, app_alive=True, java_load_error=None,
+        java_skipped=False, stealth_used=False, window=5,
+    )
+    assert frida["vulnerable"] is True
+    assert frida["detection_methods_found"] == []
+    assert hooking["detected"] is False
+    assert hooking["strong_signals"] == []
+
+
+def test_combined_delayed_post_window_death_invalidates_result():
+    """Morte logo após a janela é capturada na rechecagem."""
+    dm = mock.MagicMock()
+    dm.logcat_since.return_value = []
+    dm.baseline = None
+    dm.is_app_alive.side_effect = [True, False]
+    session = _Session()
+    with mock.patch("checks.combined.OBSERVATION_POLL_INTERVAL", 0.0), \
+         mock.patch("checks.combined.POST_WINDOW_RECHECK_SECONDS", 0.0):
+        frida, hooking = run_combined_observation(
+            dm, session, 42, "com.example.app", 1, 0,
+            on_resume=lambda: None,
+        )
+    assert frida["app_alive_at_end"] is False
+    assert hooking["app_alive_at_end"] is False
+
+
+def test_combined_observation_resumes_when_native_load_raises():
+    """Falha no script nativo não deixa o spawn suspenso."""
+    dm = mock.MagicMock()
+    dm.is_app_alive.return_value = True
+    dm.logcat_since.return_value = []
+    dm.baseline = None
+    session = _Session()
+    resumed = []
+    with mock.patch(
+        "checks.combined.load_script", side_effect=RuntimeError("load falhou")
+    ), mock.patch("checks.combined.OBSERVATION_POLL_INTERVAL", 0.0), \
+         mock.patch("checks.combined.POST_WINDOW_RECHECK_SECONDS", 0.0):
+        run_combined_observation(
+            dm, session, 42, "com.example.app", 1, 0,
+            on_resume=lambda: resumed.append(True),
+        )
+    assert resumed == [True]
+
+
+def test_combined_bypass_resumes_when_native_load_raises():
+    """Falha antes do resume no bypass combinado também retoma o app."""
+    dm = mock.MagicMock()
+    dm.spawn_app.return_value = _Session()
+    dm.last_spawn_pid = 42
+    dm.is_app_alive.return_value = True
+    dm.logcat_since.return_value = []
+    dm.baseline = None
+    with mock.patch(
+        "checks.combined.load_script_file",
+        side_effect=RuntimeError("load falhou"),
+    ), mock.patch("checks.combined.OBSERVATION_POLL_INTERVAL", 0.0), \
+         mock.patch("checks.combined.POST_WINDOW_RECHECK_SECONDS", 0.0):
+        run_combined_bypass(dm, "com.example.app", 1, mode="bypass")
+    dm.resume_app.assert_called_once()
 
 
 def test_hooking_death_without_hook_signal_is_not_attributed():

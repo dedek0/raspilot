@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -58,6 +59,68 @@ class TestStaticDetection:
         assert result["evidence"] == ["PackageManager.checkSignatures"]
         assert result["owners"] == {"app": 1}
 
+    def test_generic_getpackageinfo_is_not_effective(self):
+        """getPackageInfo(pkg, 0) genérico não é evidência de assinatura."""
+        profile = _profile(present=True, confidence="low")
+        profile["vectors"]["tamper"]["findings"] = [
+            {
+                "kind": "method_ref",
+                "evidence": "PackageManager.getPackageInfo",
+                "label": "leitura genérica de PackageInfo (não é assinatura)",
+                "owner": "library",
+            }
+        ]
+        profile["vectors"]["tamper"]["app_evidence"] = False
+        result = AntiTamperingCheck(FakeDevice()).detect_static(
+            "com.example.app", static_profile=profile
+        )
+        assert result["static_present"] is True
+        assert result["static_detected"] is False
+        assert result["tamper_detected"] is False
+        assert result["probe_capability"] == "unknown"
+
+    def test_signature_flags_are_effective(self):
+        profile = _profile(present=True, confidence="high")
+        profile["vectors"]["tamper"]["findings"] = [
+            {
+                "kind": "signature",
+                "evidence": "PackageManager.GET_SIGNATURES",
+                "label": "PackageManager.GET_SIGNATURES",
+                "owner": "apk",
+            }
+        ]
+        result = AntiTamperingCheck(FakeDevice()).detect_static(
+            "com.example.app", static_profile=profile
+        )
+        assert result["static_detected"] is True
+        assert result["probe_capability"] == "signature"
+
+    def test_unsupported_technique_has_coverage_gap(self):
+        profile = _profile(present=True, confidence="medium")
+        profile["vectors"]["tamper"]["findings"] = [
+            {
+                "kind": "type_ref",
+                "evidence": "java.security.MessageDigest",
+                "label": "hash de integridade",
+                "owner": "app",
+            }
+        ]
+        result = AntiTamperingCheck(FakeDevice()).detect_static(
+            "com.example.app", static_profile=profile
+        )
+        assert result["static_detected"] is True
+        assert result["probe_capability"] == "unsupported"
+
+    def test_corrupt_apk_reports_error(self, monkeypatch, tmp_path):
+        broken = tmp_path / "broken.apk"
+        broken.write_bytes(b"not a zip")
+        monkeypatch.setattr(
+            "checks.anti_tampering.pull_apk", lambda *a, **k: [str(broken)]
+        )
+        result = AntiTamperingCheck(FakeDevice()).detect_static("com.example.app")
+        assert result["tamper_detected"] is False
+        assert "falha ao ler APK" in (result.get("error") or "")
+
     def test_empty_profile_falls_back_to_apk(self, monkeypatch):
         check = AntiTamperingCheck(FakeDevice())
         monkeypatch.setattr(
@@ -97,13 +160,65 @@ class TestMemoryProbe:
             lambda package, window, tamper: {
                 "app_alive": not tamper,
                 "tamper_installed": tamper,
-                "messages": ["checkSignatures -> SIGNATURE_MISMATCH"] if tamper else [],
+                "messages": [
+                    "hook-installed:2",
+                    "signature-read:checkSignatures",
+                ] if tamper else [],
+                "failure": {
+                    "kind": "rasp_reaction",
+                    "is_rasp": True,
+                } if tamper else {"kind": "unknown", "is_rasp": False},
                 "error": None,
             },
         )
         result = check.probe_in_memory("com.example.app", window=1)
         assert result["tamper_detected"] is True
         assert result["bypass_successful"] is False
+
+    def test_tamper_unclassified_death_is_inconclusive(self, monkeypatch):
+        check = self._check()
+        monkeypatch.setattr(
+            check,
+            "_phase",
+            lambda package, window, tamper: {
+                "app_alive": True if not tamper else False,
+                "tamper_installed": tamper,
+                "messages": [
+                    "hook-installed:2",
+                    "signature-read:getPackageInfo",
+                ] if tamper else [],
+                "failure": {
+                    "kind": "instrumentation_crash",
+                    "is_rasp": False,
+                } if tamper else {"kind": "unknown", "is_rasp": False},
+                "error": None,
+            },
+        )
+        result = check.probe_in_memory("com.example.app", window=1)
+        assert result["tamper_detected"] is None
+        assert result["bypass_successful"] is None
+        assert "sem reação RASP" in result["skipped_reason"]
+
+    def test_tamper_unknown_liveness_is_inconclusive(self, monkeypatch):
+        check = self._check()
+        monkeypatch.setattr(
+            check,
+            "_phase",
+            lambda package, window, tamper: {
+                "app_alive": True if not tamper else None,
+                "tamper_installed": tamper,
+                "messages": [
+                    "hook-installed:2",
+                    "signature-read:getPackageInfo",
+                ] if tamper else [],
+                "failure": {"kind": "unknown", "is_rasp": False},
+                "error": None,
+            },
+        )
+        result = check.probe_in_memory("com.example.app", window=1)
+        assert result["tamper_detected"] is None
+        assert result["bypass_successful"] is None
+        assert "liveness" in result["skipped_reason"]
 
     def test_surviving_tamper_is_vulnerable(self, monkeypatch):
         check = self._check()
@@ -113,7 +228,11 @@ class TestMemoryProbe:
             lambda package, window, tamper: {
                 "app_alive": True,
                 "tamper_installed": tamper,
-                "messages": ["getPackageInfo signatures -> alterado"] if tamper else [],
+                "messages": [
+                    "hook-installed:2",
+                    "signature-read:getPackageInfo",
+                ] if tamper else [],
+                "failure": {"kind": "unknown", "is_rasp": False},
                 "error": None,
             },
         )
@@ -233,6 +352,80 @@ class TestRunAll:
         assert result["bypass_successful"] is None
         assert "método static" in result["bypass_skipped_reason"]
 
+    def test_generic_getpackageinfo_only_is_skip_not_failure(self, monkeypatch):
+        """App limpo com getPackageInfo genérico não pode dar FALHOU."""
+        check = self._check(
+            monkeypatch,
+            static=False,
+            dynamic={
+                "tamper_detected": None,
+                "bypass_successful": None,
+                "probe_method": "module",
+                "control_alive": True,
+                "tamper_alive": True,
+                "skipped_reason": (
+                    "sonda de tamper não exercitou a checagem de assinatura"
+                ),
+            },
+        )
+        check.detect_static = lambda *a, **k: {
+            "tamper_detected": False,
+            "static_detected": False,
+            "static_present": True,
+            "types": ["method_ref"],
+            "evidence": ["PackageManager.getPackageInfo"],
+            "confidence": "low",
+            "owners": {"library": 1},
+            "app_evidence": False,
+            "probe_capability": "unknown",
+            "asc": {"engine": "asc"},
+            "details": "apenas indícios fracos",
+        }
+        result = check.run_all(
+            static_profile=_profile(present=False),
+            package_name="com.example.app",
+        )
+        assert result["status_hint"] == "SKIP"
+        assert result["bypass_successful"] is not True
+        assert result["static_detected"] is False
+        assert "não exercitou" in result["bypass_skipped_reason"]
+
+    def test_unsupported_static_technique_is_not_bypass(self, monkeypatch):
+        """MessageDigest isolado não pode virar FALHOU da sonda de assinatura."""
+        check = self._check(
+            monkeypatch,
+            static=True,
+            dynamic={
+                "tamper_detected": False,
+                "bypass_successful": True,
+                "probe_method": "frida",
+                "control_alive": True,
+                "tamper_alive": True,
+                "details": "app sobreviveu",
+            },
+        )
+        check.detect_static = lambda *a, **k: {
+            "tamper_detected": True,
+            "static_detected": True,
+            "static_present": True,
+            "types": ["type_ref"],
+            "evidence": ["java.security.MessageDigest"],
+            "confidence": "medium",
+            "owners": {"app": 1},
+            "app_evidence": True,
+            "probe_capability": "unsupported",
+            "coverage_gaps": [],
+            "asc": {"engine": "asc"},
+            "details": "",
+        }
+        result = check.run_all(
+            static_profile=_profile(), package_name="com.example.app"
+        )
+        assert result["status_hint"] == "SKIP"
+        assert result["bypass_successful"] is None
+        assert result["coverage_gap"]
+        assert result["app_detection"]["observation_status"] == "inconclusive"
+
 
 class TestReporter:
     def _report(self, result: dict) -> dict:
@@ -322,17 +515,26 @@ class TestModuleProbe:
             "observe": {
                 "app_alive_at_end": True,
                 "observed": [
-                    {"method": "getPackageInfo", "detail": "com.example.app"}
+                    {"method": "signature-read:getPackageInfo",
+                     "detail": "com.example.app"}
                 ],
                 "neutralized": [],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
                 "module_ready": True,
             },
             "bypass": {
                 "app_alive_at_end": False,
                 "observed": [],
                 "neutralized": [
-                    {"method": "getPackageInfo", "detail": "com.example.app"}
+                    {"method": "signature-read:getPackageInfo",
+                     "detail": "com.example.app"}
                 ],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
+                "failure": {"kind": "rasp_reaction", "is_rasp": True},
                 "module_ready": True,
             },
         })
@@ -347,14 +549,22 @@ class TestModuleProbe:
         manager = FakeModuleManager({
             "observe": {
                 "app_alive_at_end": True,
-                "observed": [{"method": "getPackageInfo", "detail": "x"}],
+                "observed": [{"method": "signature-read:getPackageInfo",
+                              "detail": "x"}],
                 "neutralized": [],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
                 "module_ready": True,
             },
             "bypass": {
                 "app_alive_at_end": True,
                 "observed": [],
-                "neutralized": [{"method": "getPackageInfo", "detail": "x"}],
+                "neutralized": [{"method": "signature-read:getPackageInfo",
+                                 "detail": "x"}],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
                 "module_ready": True,
             },
         })
@@ -364,18 +574,52 @@ class TestModuleProbe:
         assert result["tamper_detected"] is False
         assert result["bypass_successful"] is True
 
+    def test_generic_getpackageinfo_is_not_exercised(self):
+        """Um getPackageInfo genérico observado não conta como assinatura."""
+        manager = FakeModuleManager({
+            "observe": {
+                "app_alive_at_end": True,
+                "observed": [{"method": "getPackageInfo", "detail": "x"}],
+                "neutralized": [],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
+                "module_ready": True,
+            },
+            "bypass": {
+                "app_alive_at_end": True,
+                "observed": [],
+                "neutralized": [{"method": "getPackageInfo", "detail": "x"}],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
+                "module_ready": True,
+            },
+        })
+        check = AntiTamperingCheck(FakeDevice(), xposed=manager)
+        result = check.probe_in_memory("com.example.app", window=1)
+        assert result["tamper_detected"] is None
+        assert result["bypass_successful"] is None
+        assert "não exercitou" in result["skipped_reason"]
+
     def test_module_without_signature_access_is_inconclusive(self):
         manager = FakeModuleManager({
             "observe": {
                 "app_alive_at_end": True,
                 "observed": [],
                 "neutralized": [],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
                 "module_ready": True,
             },
             "bypass": {
                 "app_alive_at_end": True,
                 "observed": [],
                 "neutralized": [],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
                 "module_ready": True,
             },
         })
@@ -388,15 +632,23 @@ class TestModuleProbe:
         manager = FakeModuleManager({
             "observe": {
                 "app_alive_at_end": True,
-                "observed": [{"method": "getPackageInfo", "detail": "x"}],
+                "observed": [{"method": "signature-read:getPackageInfo",
+                              "detail": "x"}],
                 "neutralized": [],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
                 "module_ready": False,
                 "error": "o módulo não foi carregado",
             },
             "bypass": {
                 "app_alive_at_end": True,
                 "observed": [],
-                "neutralized": [{"method": "getPackageInfo", "detail": "x"}],
+                "neutralized": [{"method": "signature-read:getPackageInfo",
+                                 "detail": "x"}],
+                "probes": [
+                    {"method": "probe-installed", "detail": "hook-installed:2"}
+                ],
                 "module_ready": False,
                 "error": "o módulo não foi carregado",
             },
@@ -486,3 +738,44 @@ def test_execution_log_includes_repack_controls():
         "Instalar o controle re-assinado sem alteração",
         "Instalar variante com asset marcador",
     }
+
+
+def test_probe_sources_cover_modern_signature_apis():
+    """A sonda só trata assinaturas e cobre as APIs modernas."""
+    root = Path(__file__).resolve().parents[1]
+    probe = (root / "scripts" / "tamper_probe.js").read_text(encoding="utf-8")
+    shield = (
+        root / "instrumentation" / "xposed" / "src" / "com" / "raspilot"
+        / "module" / "TamperShield.java"
+    ).read_text(encoding="utf-8")
+
+    for token in (
+        "GET_SIGNATURES",
+        "GET_SIGNING_CERTIFICATES",
+        "signingInfo",
+        "getPackageInfoAsUser",
+        "getPackageArchiveInfo",
+        "getInstalledPackages",
+        "getInstalledApplications",
+        "checkSignatures",
+        "signature-read:",
+        "hook-installed:",
+    ):
+        assert token in probe, token
+
+    for token in (
+        "GET_SIGNATURES",
+        "GET_SIGNING_CERTIFICATES",
+        "signingInfo",
+        "getPackageInfoAsUser",
+        "getPackageArchiveInfo",
+        "getInstalledPackages",
+        "signature-read:",
+        "probe-installed",
+    ):
+        assert token in shield, token
+
+    # O caminho antigo — reportar qualquer getPackageInfo como alterado —
+    # não pode voltar.
+    assert "getPackageInfo signatures -> alterado" not in probe
+    assert "getPackageInfo hookado" not in probe

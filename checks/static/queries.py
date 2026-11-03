@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-PROFILE_VERSION = 6
+PROFILE_VERSION = 7
 
 VECTORS: Tuple[str, ...] = (
     "frida",
@@ -177,25 +177,32 @@ ASC_QUERIES: List[dict] = [
         "value": "checkSignatures",
         "class_name": "android.content.pm.PackageManager",
         "label": "checagem de assinatura de pacote",
+        "confidence": "high",
     },
     {
         "vector": "tamper",
         "kind": "method",
         "value": "getPackageInfo",
         "class_name": "android.content.pm.PackageManager",
-        "label": "leitura de PackageInfo/assinaturas",
+        "label": "leitura de PackageInfo (só é assinatura com flags/contexto)",
+        # getPackageInfo(pkg, 0) é chamado por qualquer app; sem flags de
+        # assinatura ou contexto de SigningInfo o achado é fraco.
+        "confidence": "low",
     },
     {
         "vector": "tamper",
         "kind": "type",
         "value": "android.content.pm.SigningInfo",
         "label": "uso de SigningInfo",
+        "confidence": "high",
     },
     {
         "vector": "tamper",
         "kind": "type",
         "value": "java.security.MessageDigest",
         "label": "hash de integridade",
+        # Hash de conteúdo é indício, não prova de checagem de assinatura.
+        "confidence": "medium",
     },
     {
         "vector": "tamper",
@@ -236,6 +243,9 @@ ASC_QUERIES: List[dict] = [
         "kind": "string",
         "value": "networkSecurityConfig",
         "label": "network security config",
+        # O atributo só prova que o app usa NSC; o sinal forte é o
+        # bloco <pin-set>/certificate-pinning visto na varredura de bytes.
+        "confidence": "low",
     },
     {
         "vector": "proxy",

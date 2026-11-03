@@ -108,6 +108,10 @@ class TestEvidenceTiering:
         ):
             analysis = analyze_logcat([_line(PKG, message)], PKG, PID)
             assert analysis["tls_errors"], f"não reconhecida: {message}"
+            assert analysis["has_rasp_evidence"] is True
+            assert classify_failure(
+                analysis, {"available": True, "alive_at_end": True}
+            )["is_rasp"] is True
 
 
 class TestDeathClassification:

@@ -209,6 +209,17 @@ MODULE_COVERAGE = {
 }
 
 
+def _probe_error(res: dict) -> Optional[str]:
+    """Distingue falha de shell de resposta negativa de uma sonda."""
+    if res.get("ok"):
+        return None
+    rc = res.get("rc")
+    stderr = str(res.get("stderr") or "").strip()
+    if not stderr and rc in (1, 2):
+        return None
+    return stderr or f"rc={rc}"
+
+
 def _now_iso() -> str:
     """Retorna o timestamp atual em ISO8601 (UTC).
 
@@ -274,6 +285,28 @@ class AntiEmulatorCheck:
         value = getattr(self.dm, "baseline", None)
         return value if isinstance(value, dict) else None
 
+    def _device_context(self) -> Optional[dict]:
+        """Retorna (e memoriza) a classificação do dispositivo de auditoria.
+
+        O modo ``mask`` é adaptativo: em dispositivo físico não há
+        artefato de emulador a esconder, então o perfil de emulador não
+        deve ser injetado. A classificação já é feita no ``run_all``;
+        este helper só a reaproveita (ou calcula sob demanda).
+
+        Returns:
+            Dict de :meth:`classify_device` ou ``None`` se indisponível.
+        """
+        cached = getattr(self, "_device_context_cache", None)
+        if isinstance(cached, dict):
+            return cached
+        try:
+            context = self.classify_device()
+        except Exception:
+            logger.debug("Classificação do dispositivo indisponível", exc_info=True)
+            return None
+        self._device_context_cache = context
+        return context
+
     def _script_replacements(self, mode: str, java_only: bool = False) -> Dict[str, str]:
         """Placeholders de configuração injetados nos scripts Frida.
 
@@ -285,10 +318,44 @@ class AntiEmulatorCheck:
         Returns:
             Mapa de placeholders.
         """
+        context = self._device_context()
+        device_is_emulator = None
+        if isinstance(context, dict):
+            if context.get("error") and not context.get("evaluated_vectors"):
+                # Classificação inconclusiva: não afirmar "físico".
+                device_is_emulator = None
+            else:
+                device_is_emulator = bool(context.get("is_emulator"))
+        # Perfil de identidade injetado no script. Em aparelho físico os
+        # valores que denunciariam emulador (x86_64/userdebug/unknown)
+        # são trocados pelos reais (ou vazios) já no render.
+        physical = device_is_emulator is False
+        emu_abi = "x86_64"
+        emu_build_type = "userdebug"
+        emu_serial = "unknown"
+        emu_bootloader = "unknown"
+        if physical:
+            try:
+                detected_abi = self.dm._detect_abi()
+            except Exception:
+                detected_abi = None
+            emu_abi = str(detected_abi or "arm64-v8a")
+            emu_build_type = "user"
+            emu_serial = ""
+            emu_bootloader = ""
         return {
             # O modo é uma string: o placeholder é substituído por um
             # literal JS entre aspas, e não por um identificador.
             "__RASPILOT_EMU_MODE__": json.dumps(mode),
+            # O script usa esta flag para não injetar identidade de
+            # emulador (x86_64/userdebug/unknown) em aparelho físico.
+            "__RASPILOT_EMU_DEVICE_IS_EMULATOR__": json.dumps(
+                device_is_emulator
+            ),
+            "__RASPILOT_EMU_ABI__": json.dumps(emu_abi),
+            "__RASPILOT_EMU_BUILD_TYPE__": json.dumps(emu_build_type),
+            "__RASPILOT_EMU_SERIAL__": json.dumps(emu_serial),
+            "__RASPILOT_EMU_BOOTLOADER__": json.dumps(emu_bootloader),
             **frida_port_replacements(self.dm),
             "__RASPILOT_JAVA_ONLY__": "true" if java_only else "false",
             "__RASPILOT_PACKAGE_NAME__": getattr(self.dm, "last_spawn_package", None) or "",
@@ -308,31 +375,49 @@ class AntiEmulatorCheck:
             Dict com ``detected``, ``evidence`` e ``details``.
         """
         evidence: List[str] = []
+        prop_names = list(QEMU_PROPS.keys()) + [
+            "ro.hardware",
+            "ro.product.model",
+            "ro.product.manufacturer",
+            "ro.build.fingerprint",
+            "ro.product.device",
+        ]
+        values: Dict[str, str] = {}
+        errors: List[str] = []
+        succeeded = 0
+        for prop in prop_names:
+            res = self.dm.run_shell(f"getprop {prop}", timeout=10)
+            error = _probe_error(res)
+            if error:
+                errors.append(f"{prop}: {error}")
+                continue
+            succeeded += 1
+            values[prop] = (res["stdout"] or "").strip()
 
         for prop, expected in QEMU_PROPS.items():
-            value = self._getprop(prop)
+            value = values.get(prop, "")
             if value == expected:
                 evidence.append(f"{prop}={value}")
 
-        hardware = self._getprop("ro.hardware").lower()
+        hardware = values.get("ro.hardware", "").lower()
         if hardware in QEMU_HARDWARE:
             evidence.append(f"ro.hardware={hardware}")
 
-        model = self._getprop("ro.product.model")
+        model = values.get("ro.product.model", "")
         if model.lower() in EMULATOR_MODELS:
             evidence.append(f"ro.product.model={model}")
 
-        manufacturer = self._getprop("ro.product.manufacturer")
+        manufacturer = values.get("ro.product.manufacturer", "")
         if manufacturer.lower() in EMULATOR_MANUFACTURERS:
             evidence.append(f"ro.product.manufacturer={manufacturer}")
 
-        fingerprint = self._getprop("ro.build.fingerprint").lower()
+        fingerprint = values.get("ro.build.fingerprint", "").lower()
         for marker in ("generic", "emulator", "sdk_gphone", "sdk"):
             if marker in fingerprint:
                 evidence.append(f"ro.build.fingerprint contém '{marker}'")
                 break
 
-        device = self._getprop("ro.product.device").lower()
+        device = values.get("ro.product.device", "").lower()
         if device in ("generic", "generic_x86", "generic_x86_64", "emulator", "goldfish"):
             evidence.append(f"ro.product.device={device}")
 
@@ -345,6 +430,8 @@ class AntiEmulatorCheck:
                 else "Propriedades do build não indicam emulador"
             ),
         }
+        if not detected and succeeded == 0:
+            result["error"] = "; ".join(errors) or "nenhuma leitura de prop executou"
         logger.debug("check_emulator_props: detected=%s", detected)
         return result
 
@@ -355,10 +442,17 @@ class AntiEmulatorCheck:
             Dict com ``detected``, ``evidence`` (paths) e ``details``.
         """
         found: List[str] = []
+        errors: List[str] = []
+        succeeded = 0
         for path in EMULATOR_FILES:
             res = self.dm.run_shell(f"ls {path} 2>/dev/null")
-            if res["ok"] and path in res["stdout"]:
-                found.append(path)
+            error = _probe_error(res)
+            if not error:
+                succeeded += 1
+                if path in res["stdout"]:
+                    found.append(path)
+            else:
+                errors.append(f"{path}: {error}")
 
         detected = bool(found)
         result = {
@@ -369,6 +463,8 @@ class AntiEmulatorCheck:
                 else "Nenhum arquivo típico de emulador encontrado"
             ),
         }
+        if not detected and succeeded == 0:
+            result["error"] = "; ".join(errors) or "nenhuma sonda de path executou"
         logger.debug("check_emulator_files: detected=%s evidence=%s", detected, found)
         return result
 
@@ -435,6 +531,18 @@ class AntiEmulatorCheck:
         stdout = res["stdout"] or ""
         sensors = self._parse_sensors(stdout)
         count = len(sensors)
+        has_sensor_section = "sensor list" in stdout.lower()
+
+        if count == 0 and not has_sensor_section:
+            # Saída não vazia sem a seção de sensores: o formato não foi
+            # reconhecido. Isso é falha de parsing, não "zero sensores".
+            return {
+                "detected": False,
+                "sensor_count": None,
+                "evidence": [],
+                "details": "Seção de sensores não encontrada no dumpsys",
+                "error": "dumpsys sensorservice sem seção 'Sensor List'",
+            }
 
         # Nomes de sensor de emulador/virtual (goldfish, AOSP Emulator).
         virtual = [s for s in sensors if self._is_virtual_sensor(s)]
@@ -443,6 +551,8 @@ class AntiEmulatorCheck:
         evidence: List[str] = []
         if count:
             evidence.append(f"{count} sensores: {', '.join(sensors[:5])}")
+        elif has_sensor_section:
+            evidence.append("seção de sensores presente, sem sensores listados")
         if virtual:
             evidence.append(f"sensores virtuais: {', '.join(virtual[:5])}")
 
@@ -452,7 +562,11 @@ class AntiEmulatorCheck:
             "evidence": evidence,
             "details": (
                 f"{count} sensores — típico de emulador" if detected
-                else f"{count} sensores — plausível para dispositivo físico"
+                else (
+                    "seção de sensores presente, sem sensores listados"
+                    if count == 0
+                    else f"{count} sensores — plausível para dispositivo físico"
+                )
             ),
         }
         logger.debug("check_sensors: count=%s detected=%s", count, detected)
@@ -522,6 +636,14 @@ class AntiEmulatorCheck:
             ``details``.
         """
         res = self.dm.run_shell("settings get secure bluetooth_address 2>/dev/null")
+        error = _probe_error(res)
+        if error:
+            return {
+                "detected": False,
+                "evidence": [],
+                "details": "Não foi possível ler o endereço Bluetooth",
+                "error": error,
+            }
         mac = res["stdout"].strip().lower() if res["ok"] else ""
         if not mac or mac in ("null", "none"):
             return {
@@ -548,16 +670,28 @@ class AntiEmulatorCheck:
             Dict com ``detected``, ``evidence`` e ``details``.
         """
         evidence: List[str] = []
+        errors: List[str] = []
+        succeeded = 0
         res = self.dm.run_shell("pm list packages 2>/dev/null | grep -i genymotion")
-        if res["ok"] and "genymotion" in res["stdout"].lower():
-            for line in res["stdout"].splitlines():
-                pkg = line.replace("package:", "").strip()
-                if pkg:
-                    evidence.append(f"package: {pkg}")
+        error = _probe_error(res)
+        if error:
+            errors.append(error)
+        else:
+            succeeded += 1
+            if "genymotion" in res["stdout"].lower():
+                for line in res["stdout"].splitlines():
+                    pkg = line.replace("package:", "").strip()
+                    if pkg:
+                        evidence.append(f"package: {pkg}")
 
         for path in ("/system/bin/genymotion", "/system/bin/genybaseband"):
             res = self.dm.run_shell(f"ls {path} 2>/dev/null")
-            if res["ok"] and path in res["stdout"]:
+            error = _probe_error(res)
+            if error:
+                errors.append(error)
+                continue
+            succeeded += 1
+            if path in res["stdout"]:
                 evidence.append(path)
 
         detected = bool(evidence)
@@ -569,6 +703,8 @@ class AntiEmulatorCheck:
                 else "Genymotion não detectado"
             ),
         }
+        if not detected and succeeded == 0:
+            result["error"] = "; ".join(errors) or "nenhuma sonda Genymotion executou"
         logger.debug("check_genymotion: detected=%s", detected)
         return result
 
@@ -600,6 +736,8 @@ class AntiEmulatorCheck:
 
         pm = self.dm.run_shell("pm list packages 2>/dev/null")
         ps = self.dm.run_shell("ps -A 2>/dev/null")
+        pm_error = _probe_error(pm)
+        ps_error = _probe_error(ps)
         corpus = (pm["stdout"] + "\n" + ps["stdout"]).lower()
 
         found_types: List[str] = []
@@ -621,6 +759,10 @@ class AntiEmulatorCheck:
                 else "Nenhum emulador de terceiros reconhecido"
             ),
         }
+        if not detected and pm_error and ps_error:
+            result["error"] = "; ".join(
+                item for item in (pm_error, ps_error) if item
+            )
         logger.debug("check_third_party_emulators: types=%s", found_types)
         return result
 
@@ -665,23 +807,35 @@ class AntiEmulatorCheck:
         is_emulator = bool(
             strong or (cpu.get("detected") and checks["sensors"].get("detected"))
         )
-        if not is_emulator:
-            confidence = "high"
-        elif strong:
-            confidence = "high"
+        evaluated = [
+            name for name, res in checks.items() if not res.get("error")
+        ]
+        if not evaluated:
+            confidence = "none"
+        elif is_emulator:
+            confidence = "high" if strong else "medium"
         else:
-            confidence = "medium"
+            # A ausência de sinais de emulador só é conclusiva quando há
+            # vetores suficientes realmente avaliados. Um device com o
+            # shell quebrado não vira "físico, alta confiança".
+            confidence = "high" if len(evaluated) >= 5 else "low"
 
         result = {
             "is_emulator": is_emulator,
             "emulator_type": emulator_type if is_emulator else None,
             "confidence": confidence,
+            "evaluated_vectors": evaluated,
             "checks": checks,
             "details": (
                 f"Dispositivo de auditoria emulado ({emulator_type})" if is_emulator
                 else "Dispositivo de auditoria físico"
             ),
         }
+        if not evaluated:
+            result["error"] = (
+                "nenhum vetor de classificação de emulador pôde ser avaliado"
+            )
+        self._device_context_cache = result
         logger.info(
             "Contexto do dispositivo: is_emulator=%s type=%s",
             is_emulator, result["emulator_type"],
@@ -794,6 +948,7 @@ class AntiEmulatorCheck:
         found: List[str] = []
         strong: List[str] = []
         weak: List[str] = []
+        indicated_signals: List[str] = []
         channels: Dict[str, List[str]] = {DECISIVE_CHANNEL: [], SECONDARY_CHANNEL: []}
         spoofed: List[str] = []
         script = None
@@ -805,12 +960,23 @@ class AntiEmulatorCheck:
         died_after: Optional[int] = None
         notes: List[str] = []
 
-        def add_signal(method: str, detail: str, strong_signal: bool) -> None:
+        def add_signal(
+            method: str,
+            detail: str,
+            reaction: bool,
+        ) -> None:
             entry = f"{method}: {detail}"
             if entry not in found:
                 found.append(entry)
-                (strong if strong_signal else weak).append(entry)
-                logger.info("App consultou primitiva de emulador -> %s", entry)
+            if reaction:
+                # Só reação explícita (veredito do app, log de ameaça,
+                # kill rastreado ou morte classificada como RASP) entra
+                # em ``strong``. Consulta a canal decisivo é indício.
+                if entry not in strong:
+                    strong.append(entry)
+                return
+            if entry not in weak:
+                weak.append(entry)
 
         def on_message(message, data):  # noqa: ANN001 - assinatura frida
             if message.get("type") == "send":
@@ -822,13 +988,9 @@ class AntiEmulatorCheck:
                     detail = payload.get("detail", "")
                     kind = payload.get("kind", "query")
                     entry = f"{method}: {detail}"
-                    if kind == "spoof":
-                        # A instrumentação trocou o valor: isso é
+                    if kind in ("spoof", "mask"):
+                        # A instrumentação trocou/ocultou o valor: isso é
                         # diagnóstico do spoof, não consulta do app.
-                        if entry not in spoofed:
-                            spoofed.append(entry)
-                        return
-                    if kind == "mask":
                         if entry not in spoofed:
                             spoofed.append(entry)
                         return
@@ -836,11 +998,15 @@ class AntiEmulatorCheck:
                         channels[channel] = []
                     if entry not in channels[channel]:
                         channels[channel].append(entry)
-                    # O veredito do próprio app (isEmulated, onEmulatorDetected)
-                    # é a evidência mais forte: a checagem foi exercitada.
+                    # O veredito do próprio app (isEmulated,
+                    # onEmulatorDetected) é reação: a checagem foi
+                    # exercitada. Uma consulta a Build/propriedade
+                    # decisiva, sozinha, é apenas indício.
                     is_verdict = method.startswith("verdict:")
-                    is_strong = is_verdict or channel == DECISIVE_CHANNEL
-                    add_signal(method, detail, is_strong)
+                    reaction = is_verdict
+                    add_signal(method, detail, reaction)
+                    if channel == DECISIVE_CHANNEL and entry not in indicated_signals:
+                        indicated_signals.append(entry)
                     return
                 if ptype == "emulator-note":
                     msg = payload.get("message", "")
@@ -886,10 +1052,10 @@ class AntiEmulatorCheck:
                 replacements=self._script_replacements("probe", java_only=False),
                 with_java_bridge=False, load_timeout=5.0,
             )
-            if on_script_loaded is not None:
-                on_script_loaded()
-                resumed = True
-            # Fase 2 (após o resume): hooks Java do spoof.
+            # Tenta os hooks Java também antes do resume: as checagens de
+            # emulador costumam rodar na inicialização. Se a bridge Java
+            # ainda não estiver pronta, a carga é repetida depois.
+            pre_resume_error: Optional[str] = None
             if not self.no_java:
                 try:
                     java_script = load_script_file(
@@ -898,7 +1064,25 @@ class AntiEmulatorCheck:
                         with_java_bridge=True, load_timeout=self.java_timeout,
                     )
                 except Exception as exc:
-                    java_load_error = str(exc)
+                    pre_resume_error = str(exc)
+                    logger.debug(
+                        "Carga Java pré-resume do anti-emulador falhou",
+                        exc_info=True,
+                    )
+            if on_script_loaded is not None:
+                on_script_loaded()
+                resumed = True
+            if java_script is None and not self.no_java:
+                try:
+                    java_script = load_script_file(
+                        session, SPOOF_SCRIPT, on_message=on_message,
+                        replacements=self._script_replacements("probe", java_only=True),
+                        with_java_bridge=True, load_timeout=self.java_timeout,
+                    )
+                except Exception as exc:
+                    java_load_error = (
+                        f"{pre_resume_error}; {exc}" if pre_resume_error else str(exc)
+                    )
                     logger.warning("Hooks Java anti-emulador não carregaram: %s", exc)
                     safe_detach(session)
             if java_load_error is None and not self.no_java:
@@ -943,13 +1127,21 @@ class AntiEmulatorCheck:
                 except Exception:
                     logger.debug("Falha no resume de emergência", exc_info=True)
 
-        if died_after is None and pid is not None:
-            try:
-                if self.dm.is_app_alive(pid) is False:
+        app_alive: Optional[bool] = None
+        if pid is not None:
+            if died_after is not None:
+                app_alive = False
+            else:
+                try:
+                    state = self.dm.is_app_alive(pid)
+                except Exception:
+                    logger.debug("Falha na rechecagem de vida", exc_info=True)
+                    state = None
+                if state is not None:
+                    app_alive = bool(state)
+                if app_alive is False:
                     died_after = max(1, int(window))
                     logger.info("Processo %s morreu após a janela do probe", pid)
-            except Exception:
-                logger.debug("Falha na rechecagem de vida", exc_info=True)
 
         logcat = analyze_since(self.dm, logcat_mark, package_name, pid)
         baseline = self._baseline()
@@ -960,8 +1152,7 @@ class AntiEmulatorCheck:
 
         death_cause = None
         death_classification = None
-        app_alive = died_after is None
-        if not app_alive:
+        if app_alive is False:
             try:
                 death_cause = self.dm.capture_death_cause(
                     pid=pid, package=package_name
@@ -979,7 +1170,13 @@ class AntiEmulatorCheck:
 
         observation_status = "ok"
         error: Optional[str] = None
-        if not app_alive and death_classification == "instrumentation_crash" and not strong:
+        if app_alive is None and not strong:
+            observation_status = "inconclusive"
+            error = (
+                "não foi possível confirmar se o app continuou vivo durante "
+                "a janela; a observação anti-emulador é inconclusiva"
+            )
+        elif app_alive is False and death_classification == "instrumentation_crash" and not strong:
             # O app matou o agente de instrumentação. A morte não diz
             # nada sobre emulador: sem a observação, a conclusão sobre
             # a proteção anti-emulador seria inventada.
@@ -989,19 +1186,25 @@ class AntiEmulatorCheck:
                 "checagens anti-emulador pudessem ser observadas; a morte "
                 "não é atribuível à detecção de emulador"
             )
-        elif not app_alive and death_classification == "baseline_death" and not strong:
+        elif app_alive is False and death_classification == "baseline_death" and not strong:
             observation_status = "baseline_death"
             error = (
                 "app encerrou no baseline sem instrumentação; a observação "
                 "anti-emulador é inconclusiva"
             )
-        elif app_alive and self.no_java and not strong:
+        elif app_alive is False and death_classification == "unclassified_death" and not strong:
+            observation_status = "inconclusive"
+            error = (
+                "app encerrou durante o probe sem classificação atribuível "
+                "ao RASP; resultado inconclusivo"
+            )
+        elif app_alive is True and self.no_java and not strong:
             observation_status = "native_only"
             error = (
                 "hooks Java desativados (--no-java); a observação nativa não "
                 "encontrou checagem anti-emulador"
             )
-        elif app_alive and java_load_error and not strong:
+        elif app_alive is True and java_load_error and not strong:
             observation_status = "error"
             error = (
                 "hooks Java de observação não carregaram e nenhuma checagem "
@@ -1009,8 +1212,11 @@ class AntiEmulatorCheck:
             )
 
         detected = bool(strong)
+        indicated = bool(indicated_signals) or detected
         result = {
             "detected": detected,
+            "indicated": indicated,
+            "indicated_signals": indicated_signals,
             "detection_methods_found": found,
             "strong_signals": strong,
             "weak_signals": weak,
@@ -1019,6 +1225,8 @@ class AntiEmulatorCheck:
             "app_alive_at_end": app_alive,
             "observed": True,
             "observation_status": observation_status,
+            "reaction_observed": detected,
+            "query_only": indicated and not detected,
             "death_cause": death_cause,
             "death_classification": death_classification,
             "baseline": baseline,
@@ -1030,9 +1238,14 @@ class AntiEmulatorCheck:
                 f"App reagiu ao ambiente emulado: {'; '.join(strong[:5])}"
                 if strong
                 else (
-                    "App consultou primitivas de emulador, sem reação"
-                    if weak
-                    else "Nenhuma checagem anti-emulador observada"
+                    "App consultou canal decisivo de emulador, sem reação "
+                    f"observada: {'; '.join(indicated_signals[:5])}"
+                    if indicated_signals
+                    else (
+                        "App consultou primitivas de emulador, sem reação"
+                        if weak
+                        else "Nenhuma checagem anti-emulador observada"
+                    )
                 )
             ),
         }
@@ -1148,8 +1361,9 @@ class AntiEmulatorCheck:
                 replacements=self._script_replacements("mask", java_only=False),
                 with_java_bridge=False, load_timeout=5.0,
             )
-            self.dm.resume_app()
-            pid = self.dm.last_spawn_pid or self.dm.get_app_pid(package_name)
+            # Hooks Java antes do resume quando possível; o kill_trace e a
+            # repetição pós-resume cobrem a bridge que ainda não subiu.
+            pre_resume_error: Optional[str] = None
             if not self.no_java:
                 try:
                     java_script = load_script_file(
@@ -1158,7 +1372,23 @@ class AntiEmulatorCheck:
                         with_java_bridge=True, load_timeout=self.java_timeout,
                     )
                 except Exception as exc:
-                    java_load_error = str(exc)
+                    pre_resume_error = str(exc)
+                    logger.debug(
+                        "Carga Java pré-resume do bypass falhou", exc_info=True
+                    )
+            self.dm.resume_app()
+            pid = self.dm.last_spawn_pid or self.dm.get_app_pid(package_name)
+            if java_script is None and not self.no_java:
+                try:
+                    java_script = load_script_file(
+                        session, SPOOF_SCRIPT, on_message=on_message,
+                        replacements=self._script_replacements("mask", java_only=True),
+                        with_java_bridge=True, load_timeout=self.java_timeout,
+                    )
+                except Exception as exc:
+                    java_load_error = (
+                        f"{pre_resume_error}; {exc}" if pre_resume_error else str(exc)
+                    )
                     logger.warning("Hooks Java do bypass anti-emulador não carregaram: %s", exc)
                     safe_detach(session)
             if java_load_error is None and not self.no_java:
@@ -1192,7 +1422,21 @@ class AntiEmulatorCheck:
 
         logcat = analyze_since(self.dm, logcat_mark, package_name, pid)
         baseline = self._baseline()
-        alive = died_after is None
+        alive: Optional[bool] = None
+        if pid is not None:
+            if died_after is not None:
+                alive = False
+            else:
+                try:
+                    state = self.dm.is_app_alive(pid)
+                except Exception:
+                    logger.debug("Falha na rechecagem de vida", exc_info=True)
+                    state = None
+                if state is not None:
+                    alive = bool(state)
+                if alive is False:
+                    died_after = max(1, int(window))
+                    logger.info("Processo %s morreu após a janela do bypass", pid)
 
         # Reação do app com os artefatos decisivos ocultos.
         for line in self._emulator_threat_lines(logcat):
@@ -1202,7 +1446,7 @@ class AntiEmulatorCheck:
 
         death_cause = None
         death_classification = None
-        if not alive:
+        if alive is False:
             try:
                 death_cause = self.dm.capture_death_cause(
                     pid=pid, package=package_name
@@ -1218,16 +1462,15 @@ class AntiEmulatorCheck:
 
         # O bypass venceu quando o app NÃO reagiu ao ambiente emulado
         # com os artefatos decisivos ocultos — mas só há conclusão se o
-        # bypass foi exercitado: o app precisou consultar ao menos uma
-        # primitiva de emulador na janela. O self-report do spoof
-        # ("valor trocado") não conta: ele prova que a instrumentação
-        # está ativa, não que o app foi enganado.
+        # bypass foi exercitado e ao menos um evento ``mask`` real
+        # comprovou a ocultação. Consulta observada (``observe``) não é
+        # máscara; o self-report do spoof ("valor trocado") também não.
         exercised = bool(masked_channels) or bool(exposed_channels)
-        success: Optional[bool] = bool(alive) and not signals
+        success: Optional[bool] = None
         inconclusive = False
         error: Optional[str] = None
         skipped_reason: Optional[str] = None
-        if not alive and death_classification == "instrumentation_crash":
+        if alive is False and death_classification == "instrumentation_crash":
             # O app matou o agente de instrumentação: a morte não prova
             # que a proteção anti-emulador resistiu ao bypass.
             inconclusive = True
@@ -1235,44 +1478,64 @@ class AntiEmulatorCheck:
                 "o app encerrou o agente de instrumentação antes que o "
                 "bypass anti-emulador pudesse ser avaliado"
             )
-        elif not alive and death_classification == "baseline_death":
+        elif alive is False and death_classification == "baseline_death":
             inconclusive = True
             error = (
                 "app encerrou no baseline sem instrumentação; o bypass "
                 "anti-emulador é inconclusivo"
             )
-        elif not alive:
-            success = False
+        elif alive is None:
+            inconclusive = True
+            error = (
+                "não foi possível confirmar a liveness do app durante o "
+                "bypass anti-emulador; resultado inconclusivo"
+            )
+        elif alive is False:
             if death_classification in ("rasp_kill", "rasp_reaction"):
+                success = False
                 error = (
                     "o app bloqueou o bypass: encerrou durante a execução "
                     "do bypass anti-emulador (reação do RASP)"
                 )
             else:
+                inconclusive = True
                 error = (
                     "app encerrou durante o bypass anti-emulador sem reação "
                     f"RASP atribuível ({death_classification or 'causa desconhecida'}); "
                     "resultado inconclusivo"
                 )
         elif java_load_error:
-            success = False
+            # Sem os hooks Java o bypass não cobriu o vetor; isso é falha
+            # da ferramenta, não resistência da proteção.
+            inconclusive = True
             error = (
                 "hooks Java do bypass anti-emulador não carregaram: "
                 f"{java_load_error}"
             )
-        elif not signals and not exercised:
-            success = None
+        elif signals:
+            success = False
+        elif not exercised:
             skipped_reason = (
                 "bypass não exercitado: nenhuma consulta do app a "
                 "primitivas de emulador observada na janela"
             )
+        elif not masked_channels:
+            # Nenhum evento ``mask`` real: só consulta observada.
+            skipped_reason = (
+                "bypass sem máscara real: nenhum artefato decisivo foi "
+                "ocultado na janela"
+            )
+        elif exposed_channels:
+            success = False
+        else:
+            success = True
 
         result = {
             "success": success,
             "inconclusive": inconclusive,
             "exercised": exercised,
             "skipped_reason": skipped_reason,
-            "blocked": bool(not alive and not inconclusive and death_classification
+            "blocked": bool(alive is False and not inconclusive and death_classification
                             in ("rasp_kill", "rasp_reaction")),
             "bypass_logs": logs,
             "masked_channels": masked_channels,
@@ -1319,7 +1582,7 @@ class AntiEmulatorCheck:
         return lines[:10]
 
     def _classify_death(
-        self, logcat: dict, baseline: Optional[dict], app_alive: bool
+        self, logcat: dict, baseline: Optional[dict], app_alive: Optional[bool]
     ) -> Optional[str]:
         """Classifica a morte do processo durante o probe.
 
@@ -1332,36 +1595,43 @@ class AntiEmulatorCheck:
         observação é inconclusiva — afirmar proteção anti-emulador a
         partir de uma morte causada pela própria ferramenta seria falso.
 
+        A classificação também é específica do vetor: uma linha de
+        TLS/debug/Frida não sustenta "reação anti-emulador". Só as
+        categorias ``emulator`` (log de detecção de emulador) e o
+        kill-trace/RASP entram.
+
         Args:
             logcat: Resultado da análise do logcat.
             baseline: Baseline sem instrumentação.
-            app_alive: True se o processo estava vivo.
+            app_alive: True/False/None (desconhecido).
 
         Returns:
             ``rasp_kill``, ``rasp_reaction``, ``baseline_death``,
             ``instrumentation_crash``, ``unclassified_death`` ou None.
         """
-        if app_alive:
+        if app_alive is not False:
             return None
         baseline_died = bool(
             baseline and baseline.get("available") and baseline.get("alive_at_end") is False
-        )
-        baseline_healthy = bool(
-            baseline and baseline.get("available") and baseline.get("alive_at_end") is True
         )
         if baseline_died:
             return "baseline_death"
         # O agente morreu dentro do processo: a morte é da ferramenta.
         if logcat.get("agent_terminated"):
             return "instrumentation_crash"
-        logcat_rasp = has_high_confidence(logcat)
+        logcat_rasp = has_high_confidence(
+            logcat, allowed_categories=("emulator",)
+        )
         if logcat_rasp:
             return "rasp_reaction"
         death = logcat.get("death") or {}
         if logcat.get("available") and death.get("kind") in ("crash", "anr"):
-            if baseline_healthy and logcat.get("crash_origin") != "instrumentation":
-                return "rasp_reaction"
-            return "instrumentation_crash"
+            # Um crash genérico, sem evidência de emulador, não é reação
+            # deste vetor: pode ser instrumentação, outro RASP ou falha
+            # do próprio app.
+            if logcat.get("crash_origin") == "instrumentation":
+                return "instrumentation_crash"
+            return "unclassified_death"
         return "unclassified_death"
 
     # ------------------------------------------------------------------
@@ -1381,25 +1651,35 @@ class AntiEmulatorCheck:
         framework = self.xposed.detect()
         return bool(framework.get("available"))
 
-    def _module_events(self, run: dict) -> Tuple[List[dict], List[dict]]:
-        """Separa consultas do app e spoofings do módulo.
+    def _module_events(
+        self, run: dict
+    ) -> Tuple[List[dict], List[dict], List[dict]]:
+        """Separa consultas, spoofings e máscaras reais do módulo.
+
+        Só ``kind == "neutralize"`` comprova que o artefato foi ocultado.
+        Eventos ``observe`` são consultas do app e não contam como
+        máscara.
 
         Args:
             run: Resultado da fase do módulo.
 
         Returns:
-            Tupla ``(consultas, spoofings)``.
+            Tupla ``(consultas, spoofings, máscaras)``.
         """
         queries: List[dict] = []
         spoofs: List[dict] = []
+        masks: List[dict] = []
         for item in run.get("evidence", []):
             if not item.get("channel", "").startswith("emulator"):
                 continue
-            if item.get("kind") == "spoof":
+            kind = item.get("kind")
+            if kind == "spoof":
                 spoofs.append(item)
-            elif item.get("kind") in ("neutralize", "observe"):
+            elif kind == "neutralize":
+                masks.append(item)
+            elif kind == "observe":
                 queries.append(item)
-        return queries, spoofs
+        return queries, spoofs, masks
 
     def attempt_module_probe(self, package_name: str, window: int = 12) -> dict:
         """Faz o app enxergar um emulador usando o módulo do dispositivo.
@@ -1439,31 +1719,41 @@ class AntiEmulatorCheck:
         if not run:
             return {**empty, "error": phase.get("error") or "probe do módulo falhou"}
 
-        queries, spoofs = self._module_events(run)
+        queries, spoofs, masks = self._module_events(run)
         found: List[str] = []
         strong: List[str] = []
         weak: List[str] = []
+        indicated_signals: List[str] = []
         channels: Dict[str, List[str]] = {DECISIVE_CHANNEL: [], SECONDARY_CHANNEL: []}
 
-        def add_signal(method: str, detail: str, strong_signal: bool) -> None:
+        def add_signal(method: str, detail: str, reaction: bool) -> None:
             entry = f"{method}: {detail}"
             if entry in found:
                 return
             found.append(entry)
-            (strong if strong_signal else weak).append(entry)
+            (strong if reaction else weak).append(entry)
             logger.info("App consultou primitiva de emulador -> %s", entry)
 
-        for item in queries:
+        for item in queries + masks:
             channel = item.get("channel", "")
             bucket = DECISIVE_CHANNEL if channel.endswith("decisive") else SECONDARY_CHANNEL
             entry = f"{item.get('method')}: {item.get('detail')}"
             if entry not in channels[bucket]:
                 channels[bucket].append(entry)
-            add_signal(item.get("method", "?"), item.get("detail", ""),
-                       bucket == DECISIVE_CHANNEL)
+            method = str(item.get("method", "?"))
+            # Uma consulta observada é indício. Um evento de neutralização
+            # (o módulo efetivamente alterou o artefato) e um método de
+            # veredito são reação explícita.
+            reaction = method.startswith("verdict:") or (
+                item in masks and bucket == DECISIVE_CHANNEL
+            )
+            add_signal(method, item.get("detail", ""), reaction)
+            if bucket == DECISIVE_CHANNEL and entry not in indicated_signals:
+                indicated_signals.append(entry)
 
         pid = run.get("pid")
-        alive = bool(run.get("app_alive_at_end"))
+        alive_raw = run.get("app_alive_at_end")
+        alive = None if alive_raw is None else bool(alive_raw)
         logcat = analyze_logcat(run.get("lines", []), package=package_name, pid=pid)
         baseline = self._baseline()
 
@@ -1472,7 +1762,7 @@ class AntiEmulatorCheck:
 
         death_cause = None
         death_classification = None
-        if not alive:
+        if alive is False:
             try:
                 death_cause = self.dm.capture_death_cause(pid=pid, package=package_name)
             except Exception:
@@ -1494,16 +1784,31 @@ class AntiEmulatorCheck:
                 "o módulo não foi carregado no processo alvo — o escopo do "
                 "framework não foi aplicado"
             )
-        elif not alive and death_classification == "baseline_death" and not strong:
+        elif alive is None and not strong:
+            observation_status = "inconclusive"
+            error = (
+                "não foi possível confirmar a liveness do app durante o "
+                "probe do módulo; resultado inconclusivo"
+            )
+        elif alive is False and death_classification == "baseline_death" and not strong:
             observation_status = "baseline_death"
             error = (
                 "app encerrou no baseline sem instrumentação; a observação "
                 "anti-emulador é inconclusiva"
             )
+        elif alive is False and death_classification == "unclassified_death" and not strong:
+            observation_status = "inconclusive"
+            error = (
+                "app encerrou durante o probe do módulo sem classificação "
+                "atribuível ao RASP; resultado inconclusivo"
+            )
 
         detected = bool(strong)
+        indicated = bool(indicated_signals) or detected
         result = {
             "detected": detected,
+            "indicated": indicated,
+            "indicated_signals": indicated_signals,
             "detection_methods_found": found,
             "strong_signals": strong,
             "weak_signals": weak,
@@ -1514,6 +1819,8 @@ class AntiEmulatorCheck:
             "app_alive_at_end": alive,
             "observed": True,
             "observation_status": observation_status,
+            "reaction_observed": detected,
+            "query_only": indicated and not detected,
             "death_cause": death_cause,
             "death_classification": death_classification,
             "baseline": baseline,
@@ -1526,9 +1833,14 @@ class AntiEmulatorCheck:
                 f"App reagiu ao ambiente emulado: {'; '.join(strong[:5])}"
                 if strong
                 else (
-                    "App consultou primitivas de emulador, sem reação"
-                    if weak
-                    else "Nenhuma checagem anti-emulador observada"
+                    "App consultou canal decisivo de emulador, sem reação "
+                    f"observada: {'; '.join(indicated_signals[:5])}"
+                    if indicated_signals
+                    else (
+                        "App consultou primitivas de emulador, sem reação"
+                        if weak
+                        else "Nenhuma checagem anti-emulador observada"
+                    )
                 )
             ),
         }
@@ -1582,32 +1894,51 @@ class AntiEmulatorCheck:
                 "method": "module",
             }
 
-        queries, spoofs = self._module_events(run)
+        queries, spoofs, masks = self._module_events(run)
         masked: List[str] = []
         exposed: List[str] = []
-        for item in queries:
+        masked_secondary: List[str] = []
+        masked_methods = {
+            str(item.get("method") or "") for item in masks
+        }
+        for item in masks:
+            channel = str(item.get("channel") or "")
             entry = f"{item.get('method')}: {item.get('detail')}"
-            channel = item.get("channel", "")
-            if channel.endswith("decisive"):
-                if entry not in masked:
-                    masked.append(entry)
-            elif entry not in exposed:
+            # Só canal decisivo sustenta o "bypass venceu"; artefatos
+            # secundários têm uso legítimo (telefonia, android_id).
+            if channel.endswith("decisive") and entry not in masked:
+                masked.append(entry)
+            elif entry not in masked_secondary:
+                masked_secondary.append(entry)
+        for item in queries:
+            # Uma consulta coberta por um evento ``neutralize`` real não é
+            # exposição remanescente. Consulta ``observe`` sozinha nunca
+            # conta como máscara.
+            if str(item.get("method") or "") in masked_methods:
+                continue
+            entry = f"{item.get('method')}: {item.get('detail')}"
+            if entry not in exposed:
                 exposed.append(entry)
 
         pid = run.get("pid")
-        alive = bool(run.get("app_alive_at_end"))
+        alive_raw = run.get("app_alive_at_end")
+        alive = None if alive_raw is None else bool(alive_raw)
 
         # Re-checagem de vida: o run_phase só amostra até o fim da
         # janela; reação de RASP costuma ser assíncrona. Morte logo após
         # a janela invalida a conclusão de "app vivo".
         post_window_death = False
-        if alive and pid is not None:
+        if alive is not False and pid is not None:
             try:
-                if self.dm.is_app_alive(pid) is False:
-                    alive = False
-                    post_window_death = True
+                state = self.dm.is_app_alive(pid)
             except Exception:
                 logger.debug("Re-checagem de vida do app falhou", exc_info=True)
+                state = None
+            if state is False:
+                alive = False
+                post_window_death = True
+            elif state is True and alive is None:
+                alive = True
 
         logcat = analyze_logcat(run.get("lines", []), package=package_name, pid=pid)
         baseline = self._baseline()
@@ -1621,7 +1952,7 @@ class AntiEmulatorCheck:
 
         death_cause = None
         death_classification = None
-        if not alive:
+        if alive is False:
             try:
                 death_cause = self.dm.capture_death_cause(pid=pid, package=package_name)
             except Exception:
@@ -1634,45 +1965,64 @@ class AntiEmulatorCheck:
 
         # Evidência obrigatória (mesmo rigor do caminho Frida): o bypass
         # só "venceu" quando o app exercitou suas checagens anti-emulador
-        # (consultas observadas) e não reagiu. O spoof do módulo é
-        # self-report da instrumentação e não conta como consulta do app.
-        exercised = bool(queries)
-        success: Optional[bool] = bool(alive) and not signals
+        # e ao menos um evento ``neutralize`` real ocultou um artefato.
+        # O spoof do módulo é self-report da instrumentação e não conta.
+        exercised = bool(queries) or bool(masks)
+        success: Optional[bool] = None
         inconclusive = False
         error: Optional[str] = None
         skipped_reason: Optional[str] = None
-        if not alive and death_classification == "instrumentation_crash":
+        if alive is False and death_classification == "instrumentation_crash":
             inconclusive = True
             error = (
                 "o app encerrou antes que o bypass anti-emulador pudesse ser "
                 "avaliado"
             )
-        elif not alive and death_classification == "baseline_death":
+        elif alive is False and death_classification == "baseline_death":
             inconclusive = True
             error = (
                 "app encerrou no baseline sem instrumentação; o bypass "
                 "anti-emulador é inconclusivo"
             )
-        elif not alive:
+        elif alive is None:
+            inconclusive = True
+            error = (
+                "não foi possível confirmar a liveness do app durante o "
+                "bypass do módulo; resultado inconclusivo"
+            )
+        elif alive is False:
             if death_classification in ("rasp_kill", "rasp_reaction"):
+                success = False
                 error = (
                     "o app bloqueou o bypass: encerrou durante a execução "
                     "do bypass anti-emulador (reação do RASP)"
                 )
             else:
+                inconclusive = True
                 error = (
                     "app encerrou durante o bypass anti-emulador sem reação "
                     f"RASP atribuível ({death_classification or 'causa desconhecida'}); "
                     "resultado inconclusivo"
                 )
         elif run.get("error"):
+            inconclusive = True
             error = str(run["error"])
-        elif not signals and not exercised:
-            success = None
+        elif signals:
+            success = False
+        elif not exercised:
             skipped_reason = (
                 "bypass não exercitado: nenhuma consulta do app a "
                 "primitivas de emulador observada na janela"
             )
+        elif not masked:
+            skipped_reason = (
+                "bypass sem máscara real de canal decisivo: nenhum artefato "
+                "de emulador decisivo foi neutralizado na janela"
+            )
+        elif exposed:
+            success = False
+        else:
+            success = True
 
         result = {
             "success": success,
@@ -1680,12 +2030,13 @@ class AntiEmulatorCheck:
             "exercised": exercised,
             "skipped_reason": skipped_reason,
             "blocked": bool(
-                not alive and not inconclusive
+                alive is False and not inconclusive
                 and death_classification in ("rasp_kill", "rasp_reaction")
             ),
             "bypass_logs": [f"{item.get('method')}: {item.get('detail')}"
                             for item in queries],
             "masked_channels": masked,
+            "masked_secondary": masked_secondary,
             "exposed_channels": exposed,
             "spoofed_values": [
                 f"{item.get('method')}: {item.get('detail')}" for item in spoofs
@@ -1763,6 +2114,7 @@ class AntiEmulatorCheck:
             ``app_detection``, ``bypass_details`` e ``timestamp``.
         """
         device = self.classify_device()
+        self._device_context_cache = device
         static_view = vector_view(static_profile, "emulator")
         if static_view is not None:
             static = merge_signature_detection({}, static_view)
@@ -1871,7 +2223,16 @@ class AntiEmulatorCheck:
                 decisive_exercised = bool(
                     bypass_details.get("masked_channels")
                 )
-                if success and not dynamic_protection and not decisive_exercised:
+                exposed_channels = bool(
+                    bypass_details.get("exposed_channels")
+                )
+                if (
+                    success
+                    and (
+                        exposed_channels
+                        or (not dynamic_protection and not decisive_exercised)
+                    )
+                ):
                     bypass_successful = None
                     bypass_skipped_reason = (
                         "bypass não exercitado: a proteção foi vista apenas "

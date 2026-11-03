@@ -412,7 +412,7 @@ class TestAppDetection:
         dm = mock.MagicMock()
         dm.is_app_alive.return_value = False
         dm.logcat_since.return_value = [
-            "10-16 10:00:00.000  99  99 I RASP    : frida-server detected",
+            "10-16 10:00:00.000  99  99 I RASP    : xposed framework detected",
         ]
         dm.capture_death_cause.return_value = {
             "evidence": ["crash: Fatal signal 9 (SIGKILL)"],
@@ -469,6 +469,87 @@ class TestAppDetection:
             "abort", "syscall", "app-kill", "backtrace",
         ):
             assert marker in source, f"vetor ausente: {marker}"
+
+    def test_kill_trace_prelude_is_not_a_kill(self):
+        """Carregar o kill_trace não é uma checagem nem um kill."""
+        check = AntiHookingCheck(mock.MagicMock())
+        session = FakeSession(detection_messages=[
+            {"type": "send", "payload": {
+                "type": "raspilot-kill-trace-ready",
+                "message": "kill-trace carregado",
+            }},
+            {"type": "send", "payload": {
+                "type": "app-kill", "message": "kill-trace carregado",
+            }},
+        ])
+        with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_hook_detection_in_app(session)
+        assert res["detected"] is False
+        assert res["detection_methods_found"] == []
+
+    def test_tls_and_debug_logcat_do_not_imply_hooking(self):
+        """TLS/debug são de outros vetores; não sustentam anti-hook."""
+        dm = mock.MagicMock()
+        dm.is_app_alive.return_value = True
+        dm.logcat_since.return_value = [
+            "10-16 10:00:00.000 42 42 E com.app : SSLHandshakeException: "
+            "Certificate pinning failure",
+            "10-16 10:00:01.000 42 42 I com.app : TracerPid: 1",
+        ]
+        check = AntiHookingCheck(dm)
+        with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_hook_detection_in_app(
+                FakeSession(), window=1, pid=42, package_name="com.app",
+                logcat_mark=0,
+            )
+        assert res["detected"] is False
+        assert res["detection_methods_found"] == []
+
+    def test_agent_termination_is_inconclusive_not_detection(self):
+        """Queda do agente é falha da instrumentação, não anti-hook."""
+        dm = mock.MagicMock()
+        dm.is_app_alive.return_value = True
+        check = AntiHookingCheck(dm)
+        analysis = {
+            "available": True,
+            "agent_terminated": True,
+            "has_rasp_evidence": True,
+            "security_signals": [{
+                "category": "frida_agent_crash",
+                "confidence": "low",
+                "line": "runtime.cc:769 /memfd:frida-agent-64.so",
+            }],
+            "death": {"detected": False, "kind": None},
+            "categories": {"frida_agent_crash": 1},
+        }
+        with mock.patch(
+            "checks.anti_hooking.analyze_since", return_value=analysis
+        ), mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_hook_detection_in_app(
+                FakeSession(), window=1, pid=42,
+            )
+        assert res["detected"] is False
+        assert res["observation_status"] == "inconclusive"
+        assert not any(
+            s.startswith("app_terminated") for s in res["strong_signals"]
+        )
+
+    def test_hookshield_has_listing_and_stacktrace_hooks(self):
+        """O módulo cobre File.list/listFiles e stack traces."""
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "instrumentation", "xposed", "src", "com", "raspilot",
+            "module", "HookShield.java",
+        )
+        with open(path, encoding="utf-8") as fh:
+            source = fh.read()
+        assert "hookFileListing" in source
+        assert '"listFiles"' in source
+        assert "hookStackTrace" in source
+        assert "StackTraceElement" in source
+        # Tokens alinhados com os vetores Python (sem artefatos Frida).
+        assert '"lspatch"' in source
+        assert '"frida"' not in source
 
     def test_script_exists_with_essential_hooks(self):
         """O script de observação cobre as checagens anti-hook essenciais."""
@@ -559,6 +640,40 @@ class TestAttemptBypass:
         res = AntiHookingCheck(dm).attempt_bypass("com.app")
         assert res["success"] is False
         assert "spawn falhou" in res["error"]
+
+    def test_native_script_error_still_resumes_the_app(self):
+        """Falha antes do resume não pode deixar o spawn suspenso."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = FakeSession()
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = True
+        with mock.patch(
+            "checks.anti_hooking.load_script_file",
+            side_effect=RuntimeError("script nativo não carregou"),
+        ), mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch("checks.anti_hooking.POST_WINDOW_RECHECK_SECONDS", 0.0):
+            res = AntiHookingCheck(dm).attempt_bypass("com.app", window=1)
+        assert res["success"] is False
+        dm.resume_app.assert_called_once()
+
+    def test_delayed_death_after_window_is_detected(self):
+        """Kill assíncrono logo após a janela invalida o sucesso."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = FakeSession(bypass_messages=[
+            _bypass("neutralizado: File.exists(/data/adb/xposed) -> false"),
+        ])
+        dm.last_spawn_pid = 42
+        # Janela: vivo; rechecagem pós-teardown: morto.
+        dm.is_app_alive.side_effect = [True, False]
+        with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch("checks.anti_hooking.POST_WINDOW_RECHECK_SECONDS", 0.0), \
+             mock.patch(
+                 "checks.anti_hooking.classify_failure",
+                 return_value={"is_rasp": True, "kind": "rasp_reaction"},
+             ):
+            res = AntiHookingCheck(dm).attempt_bypass("com.app", window=1)
+        assert res["app_alive_at_end"] is False
+        assert res["success"] is False
 
     def test_script_file_exists(self):
         """O anti_hooking_bypass.js existe e cobre as técnicas essenciais."""
@@ -657,14 +772,62 @@ class TestAttemptModuleBypass:
         assert res["success"] is True
         assert res["app_alive_at_end"] is True
 
-    def test_observed_only_with_alive_is_success(self):
-        """App consultou artefatos (observe) e sobreviveu => success=True."""
+    def test_observed_only_with_alive_is_inconclusive(self):
+        """App consultou artefatos, mas nada foi neutralizado => None.
+
+        ``observed`` prova que o app executou a checagem; não prova que o
+        bypass a enganou.
+        """
         mgr = self._manager(
             observe=[{"method": "Class.forName", "detail": "XposedBridge"}],
             neutralize=[], alive=True,
         )
         check, dm = self._check(mgr)
         res = check.attempt_module_bypass("com.app", window=3)
+        assert res["success"] is None
+        assert res["evidence_strength"] == "observed"
+
+    def test_layer_incomplete_prevents_success(self):
+        """Neutralização com artefatos ainda visíveis não é sucesso."""
+        mgr = self._manager(
+            neutralize=[{"method": "File.exists", "detail": "x -> false"}],
+            alive=True,
+        )
+        original = mgr.run_phase.side_effect
+
+        def run_phase(config, window=12, keep_enabled=False, interact=False):
+            result = original(config, window=window, keep_enabled=keep_enabled,
+                              interact=interact)
+            if config.hook == "bypass":
+                result["run"]["probes"] = [{
+                    "kind": "probe", "channel": "hook",
+                    "method": "bypass-incomplete",
+                    "detail": "maps ainda visível",
+                }]
+            return result
+
+        mgr.run_phase.side_effect = run_phase
+        check, dm = self._check(mgr)
+        with mock.patch(
+            "checks.anti_hooking.POST_WINDOW_RECHECK_SECONDS", 0.0
+        ):
+            res = check.attempt_module_bypass("com.app", window=3)
+        assert res["success"] is None
+        assert res["layer_incomplete"] is True
+        assert "incompleto" in res["skipped_reason"]
+
+    def test_unknown_liveness_is_rechecked(self):
+        """app_alive_at_end=None não é tratado como morto nem como vivo."""
+        mgr = self._manager(
+            neutralize=[{"method": "File.exists", "detail": "x -> false"}],
+            alive=None,
+        )
+        check, dm = self._check(mgr, alive=True)
+        with mock.patch(
+            "checks.anti_hooking.POST_WINDOW_RECHECK_SECONDS", 0.0
+        ):
+            res = check.attempt_module_bypass("com.app", window=3)
+        assert res["app_alive_at_end"] is True
         assert res["success"] is True
 
     def test_post_window_death_overrides_success(self):

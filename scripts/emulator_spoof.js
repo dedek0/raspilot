@@ -42,6 +42,17 @@ var JAVA_ONLY = (typeof __RASPILOT_JAVA_ONLY__ !== 'undefined')
 
 var IS_MASK = (MODE === 'mask');
 
+// Classificação do aparelho feita pelo host (true/false) ou null quando
+// não foi possível concluir. Em máscara adaptativa, um aparelho físico
+// não recebe identidade de emulador: não há artefato a esconder e o
+// spoof de x86_64/userdebug/unknown produziria falso sinal.
+var DEVICE_IS_EMULATOR = (typeof __RASPILOT_EMU_DEVICE_IS_EMULATOR__ !== 'undefined')
+    ? __RASPILOT_EMU_DEVICE_IS_EMULATOR__
+    : null;
+
+var PHYSICAL_DEVICE = (DEVICE_IS_EMULATOR === false);
+var ADAPTIVE_MASK = (IS_MASK && PHYSICAL_DEVICE);
+
 // ----------------------------------------------------------------------
 // Identidade de um AVD (API 33, x86_64)
 // ----------------------------------------------------------------------
@@ -57,10 +68,10 @@ var EMU = {
     ID: 'TQ3A.230901.001',
     HOST: 'Build-Temporary',
     TAGS: 'test-keys',
-    TYPE: 'userdebug',
+    TYPE: __RASPILOT_EMU_BUILD_TYPE__,
     USER: 'android',
-    SERIAL: 'unknown',
-    BOOTLOADER: 'unknown',
+    SERIAL: __RASPILOT_EMU_SERIAL__,
+    BOOTLOADER: __RASPILOT_EMU_BOOTLOADER__,
     DISPLAY: 'EMU'
 };
 
@@ -103,7 +114,7 @@ var EMU_PROPS = {
     'ro.serialno': EMU.SERIAL,
     'ro.boot.serialno': EMU.SERIAL,
     'ro.bootloader': EMU.BOOTLOADER,
-    'ro.product.cpu.abi': 'x86_64'
+    'ro.product.cpu.abi': __RASPILOT_EMU_ABI__
 };
 
 var DECISIVE_PROPS = [
@@ -119,6 +130,23 @@ var SECONDARY_PROPS = [
     'ro.build.display.id', 'ro.serialno', 'ro.boot.serialno',
     'ro.bootloader', 'ro.product.cpu.abi'
 ];
+
+// Valores secundários que denunciariam um aparelho físico como emulador
+// (x86_64/userdebug/unknown). No modo probe de um aparelho físico eles
+// são preservados; no mask adaptativo nada é injetado.
+var PHYSICAL_BUILD_FIELDS = ['TYPE', 'SERIAL', 'BOOTLOADER'];
+var PHYSICAL_PROPS = [
+    'ro.build.type', 'ro.serialno', 'ro.boot.serialno',
+    'ro.bootloader', 'ro.product.cpu.abi'
+];
+
+function keepsPhysicalBuild(name) {
+    return PHYSICAL_DEVICE && PHYSICAL_BUILD_FIELDS.indexOf(name) !== -1;
+}
+
+function keepsPhysicalProp(key) {
+    return PHYSICAL_DEVICE && PHYSICAL_PROPS.indexOf(key) !== -1;
+}
 
 // Arquivos/dirs que só existem em emulador.
 var EMU_FILES = [
@@ -256,6 +284,7 @@ function hookNative() {
     hookNativePropertyFind();
     hookNativePropertyRead();
     hookNativeFileAccess();
+    hookNativeFileStat();
     hookNativeStringSearch();
 }
 
@@ -287,6 +316,12 @@ function hookNativePropertyGet() {
             if (IS_MASK && channel === 'decisive') {
                 // O artefato fica oculto: o app lê o valor real do device.
                 report('decisive', 'native.__system_property_get', key, true);
+                return;
+            }
+            if (!IS_MASK && keepsPhysicalProp(key)) {
+                // Aparelho físico: não injetar userdebug/unknown/x86_64.
+                report(channel, 'native.__system_property_get',
+                    key + ' (valor real preservado)', false);
                 return;
             }
             var value = EMU_PROPS[key];
@@ -340,6 +375,11 @@ function hookNativePropertyRead() {
             if (IS_MASK && channel === 'decisive') {
                 // Deixa o valor real: o artefato fica oculto.
                 report('decisive', 'native.__system_property_read', key, true);
+                return;
+            }
+            if (!IS_MASK && keepsPhysicalProp(key)) {
+                report(channel, 'native.__system_property_read',
+                    key + ' (valor real preservado)', false);
                 return;
             }
             var value = EMU_PROPS[key];
@@ -414,10 +454,63 @@ function hookNativeStringSearch() {
                     if (!hit) { return; }
                     report('decisive', 'native.' + name,
                         'a="' + clipText(left) + '" b="' + clipText(right) + '"',
-                        IS_MASK);
+                        false);
                 } catch (e) { /* best-effort */ }
             }
         });
+    });
+}
+
+// stat/lstat/__statx/open/openat/open64/fopen/opendir — as chamadas que
+// um detector nativo usa para confirmar a existência de um path de
+// emulador. `access` sozinho não cobre quem usa `stat`/`open`.
+function hookNativeFileStat() {
+    var specs = [
+        { name: 'stat', arg: 0, kind: 'int' },
+        { name: 'lstat', arg: 0, kind: 'int' },
+        { name: '__statx', arg: 1, kind: 'int' },
+        { name: 'open', arg: 0, kind: 'int' },
+        { name: 'openat', arg: 1, kind: 'int' },
+        { name: 'open64', arg: 0, kind: 'int' },
+        { name: 'fopen', arg: 0, kind: 'ptr' },
+        { name: 'opendir', arg: 0, kind: 'ptr' }
+    ];
+    specs.forEach(function (spec) {
+        var addr = raspilotFindExport('libc.so', spec.name);
+        if (addr === null) { return; }
+        try {
+            Interceptor.attach(addr, {
+                onEnter: function (args) {
+                    this.path = null;
+                    this.hide = false;
+                    try {
+                        this.path = args[spec.arg].readCString();
+                    } catch (e) { this.path = null; }
+                    if (!this.path || !isEmulatorFile(this.path)) { return; }
+                    if (IS_MASK) {
+                        this.hide = true;
+                        report('decisive', 'native.' + spec.name,
+                            this.path + ' -> oculto', true);
+                    } else {
+                        report('decisive', 'native.' + spec.name,
+                            this.path + ' -> presente', false);
+                    }
+                },
+                onLeave: function (retval) {
+                    if (!this.hide) { return; }
+                    try {
+                        if (spec.kind === 'ptr') {
+                            retval.replace(ptr(0));
+                        } else {
+                            retval.replace(-1);
+                            if (typeof errno !== 'undefined') { errno.value = 2; }
+                        }
+                    } catch (e) { /* best-effort */ }
+                }
+            });
+        } catch (e) {
+            note('falha ao hookar ' + spec.name + ': ' + e);
+        }
     });
 }
 
@@ -428,6 +521,8 @@ function installJavaHooks() {
     hookBuildFields();
     hookSystemProperties();
     hookFileExists();
+    hookJavaFileMetadata();
+    hookOsFileApis();
     hookTelephony();
     hookSecureSettings();
     hookRuntimeExec();
@@ -456,6 +551,10 @@ function hookBuildFields() {
         note('android.os.Build indisponível');
         return;
     }
+    if (ADAPTIVE_MASK) {
+        note('mask adaptativo: Build real preservado');
+        return;
+    }
     Object.keys(EMU).forEach(function (name) {
         var channel = buildChannel(name);
         if (channel === null) { return; }
@@ -463,6 +562,11 @@ function hookBuildFields() {
             // Não toca: o app continua vendo o valor real do device, e o
             // artefato de emulador fica oculto.
             report('decisive', 'Build.' + name, 'valor real preservado', true, 'mask');
+            return;
+        }
+        if (!IS_MASK && keepsPhysicalBuild(name)) {
+            // Não injetar userdebug/unknown em aparelho físico.
+            note('Build.' + name + ' real preservado (dispositivo físico)');
             return;
         }
         try {
@@ -498,6 +602,11 @@ function hookSystemProperties() {
                         report('decisive', 'SystemProperties.get', name, true);
                         return origGet.call(this, key);
                     }
+                    if (!IS_MASK && keepsPhysicalProp(name)) {
+                        report(channel, 'SystemProperties.get',
+                            name + ' (valor real preservado)', false);
+                        return origGet.call(this, key);
+                    }
                     var value = EMU_PROPS[name];
                     if (value !== undefined) {
                         report(channel, 'SystemProperties.get', name + '=' + value, false);
@@ -520,6 +629,11 @@ function hookSystemProperties() {
                 if (channel !== null) {
                     if (IS_MASK && channel === 'decisive') {
                         report('decisive', 'SystemProperties.get', name, true);
+                        return origGet2.call(this, key, def);
+                    }
+                    if (!IS_MASK && keepsPhysicalProp(name)) {
+                        report(channel, 'SystemProperties.get',
+                            name + ' (valor real preservado)', false);
                         return origGet2.call(this, key, def);
                     }
                     var value = EMU_PROPS[name];
@@ -577,6 +691,134 @@ function hookFileExists() {
             return origCanRead.call(this);
         };
     } catch (e) { /* canRead ausente */ }
+}
+
+// File.isFile/isDirectory/length/listFiles — a mesma sondagem de path
+// feita por APIs de metadata, não só por exists().
+function hookJavaFileMetadata() {
+    var File = null;
+    try {
+        File = Java.use('java.io.File');
+    } catch (e) {
+        note('java.io.File indisponível para metadata');
+        return;
+    }
+
+    ['isFile', 'isDirectory'].forEach(function (name) {
+        try {
+            var orig = File[name];
+            if (!orig) { return; }
+            orig.implementation = function () {
+                try {
+                    var path = '' + this.getAbsolutePath();
+                    if (isEmulatorFile(path)) {
+                        if (IS_MASK) {
+                            report('decisive', 'File.' + name,
+                                path + ' -> oculto', true);
+                            return false;
+                        }
+                        report('decisive', 'File.' + name,
+                            path + ' -> presente', false);
+                        return true;
+                    }
+                } catch (e) { /* best-effort */ }
+                return orig.call(this);
+            };
+        } catch (e) { /* método ausente */ }
+    });
+
+    try {
+        var origLength = File.length;
+        if (origLength) {
+            origLength.implementation = function () {
+                try {
+                    var path = '' + this.getAbsolutePath();
+                    if (isEmulatorFile(path)) {
+                        if (IS_MASK) {
+                            report('decisive', 'File.length', path + ' -> oculto', true);
+                            return 0;
+                        }
+                        report('decisive', 'File.length', path + ' -> presente', false);
+                        return 1;
+                    }
+                } catch (e) { /* best-effort */ }
+                return origLength.call(this);
+            };
+        }
+    } catch (e) { /* length ausente */ }
+
+    try {
+        var listFiles = File.listFiles;
+        if (listFiles && listFiles.overloads) {
+            listFiles.overloads.forEach(function (overload) {
+                overload.implementation = function () {
+                    try {
+                        var path = '' + this.getAbsolutePath();
+                        if (isEmulatorFile(path)) {
+                            if (IS_MASK) {
+                                report('decisive', 'File.listFiles',
+                                    path + ' -> oculto', true);
+                                return null;
+                            }
+                            report('decisive', 'File.listFiles',
+                                path + ' -> presente', false);
+                        }
+                    } catch (e) { /* best-effort */ }
+                    return overload.apply(this, arguments);
+                };
+            });
+        }
+    } catch (e) { /* listFiles ausente */ }
+}
+
+// android.system.Os.stat/access — a versão Java da sondagem nativa.
+function hookOsFileApis() {
+    var Os = null;
+    try {
+        Os = Java.use('android.system.Os');
+    } catch (e) {
+        note('android.system.Os indisponível');
+        return;
+    }
+
+    try {
+        var origAccess = Os.access;
+        if (origAccess) {
+            origAccess.implementation = function (path, mode) {
+                try {
+                    var text = '' + path;
+                    if (isEmulatorFile(text)) {
+                        if (IS_MASK) {
+                            report('decisive', 'Os.access', text + ' -> oculto', true);
+                            return false;
+                        }
+                        report('decisive', 'Os.access', text + ' -> presente', false);
+                        return true;
+                    }
+                } catch (e) { /* best-effort */ }
+                return origAccess.call(this, path, mode);
+            };
+        }
+    } catch (e) { /* access ausente */ }
+
+    try {
+        var origStat = Os.stat;
+        if (origStat) {
+            origStat.implementation = function (path, stat) {
+                try {
+                    var text = '' + path;
+                    if (isEmulatorFile(text)) {
+                        // Os.stat devolve void e preenche StructStat; não
+                        // há retorno booleano seguro para falsear. A
+                        // consulta é registrada e os hooks nativos de
+                        // stat/lstat/__statx fazem a ocultação real.
+                        report('decisive', 'Os.stat', text, false);
+                    }
+                } catch (e) { /* best-effort */ }
+                return origStat.call(this, path, stat);
+            };
+        }
+    } catch (e) { /* stat ausente */ }
 }
 
 // TelephonyManager — IMEI/IMSI/número da linha de um emulador.
@@ -744,6 +986,13 @@ function observeVerdictMethods() {
 // ----------------------------------------------------------------------
 function main() {
     note('emulator_spoof.js carregado (modo=' + MODE + ')');
+    if (ADAPTIVE_MASK) {
+        // Máscara adaptativa em aparelho físico: preservar Build/props
+        // reais. Não instalar hooks de spoof evita injetar
+        // x86_64/userdebug/unknown e evita contar consultas como máscara.
+        note('mask adaptativo: dispositivo físico — nenhum spoof aplicado');
+        return;
+    }
     if (!JAVA_ONLY) {
         hookNative();
     }

@@ -308,6 +308,86 @@ class TestAppDetection:
         assert res["app_alive_at_end"] is True
         assert res["vulnerable"] is True
 
+    def test_kill_trace_prelude_is_not_a_kill(self):
+        """O carregamento do kill_trace não pode virar detecção."""
+        check = AntiFridaCheck(mock.MagicMock())
+        session = FakeSession(messages=[
+            {"type": "send", "payload": {
+                "type": "raspilot-kill-trace-ready",
+                "message": "kill-trace carregado",
+            }},
+            # Compatibilidade: um app-kill sem pilha também não conta.
+            {"type": "send", "payload": {
+                "type": "app-kill", "message": "kill-trace carregado",
+            }},
+        ])
+        with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_frida_detection_in_app(session)
+        assert res["vulnerable"] is True
+        assert res["detection_methods_found"] == []
+
+    def test_actual_app_kill_with_stack_counts(self):
+        """Um kill com chamada/pilha é evidência, mesmo com app vivo."""
+        check = AntiFridaCheck(mock.MagicMock())
+        session = FakeSession(messages=[{
+            "type": "send",
+            "payload": {
+                "type": "app-kill",
+                "message": "System.exit(1) <- com.example.Security.kill",
+            },
+        }])
+        with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_frida_detection_in_app(session)
+        assert res["vulnerable"] is False
+        assert any(s.startswith("app_kill") for s in res["detection_methods_found"])
+
+    def test_agent_termination_is_inconclusive_not_rasp(self):
+        """Queda do agente é falha da instrumentação, não detecção."""
+        dm = mock.MagicMock()
+        dm.is_app_alive.return_value = True
+        check = AntiFridaCheck(dm)
+        analysis = {
+            "available": True,
+            "agent_terminated": True,
+            "has_rasp_evidence": True,
+            "security_signals": [{
+                "category": "frida_agent_crash",
+                "confidence": "low",
+                "line": "runtime.cc:769 /memfd:frida-agent-64.so",
+            }],
+            "death": {"detected": False, "kind": None},
+            "categories": {"frida_agent_crash": 1},
+        }
+        with mock.patch(
+            "checks.anti_frida.analyze_since", return_value=analysis
+        ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_frida_detection_in_app(
+                FakeSession(messages=[]), window=1, pid=99,
+            )
+        assert res["vulnerable"] is None
+        assert res["observation_status"] == "inconclusive"
+        assert not any(
+            s.startswith("app_terminated") for s in res["detection_methods_found"]
+        )
+
+    def test_tls_and_debug_logcat_do_not_imply_frida_detection(self):
+        """TLS/debug são de outros vetores; não sustentam Frida."""
+        dm = mock.MagicMock()
+        dm.is_app_alive.return_value = True
+        dm.logcat_since.return_value = [
+            "10-16 10:00:00.000 1234 1234 E com.app : SSLHandshakeException: "
+            "Certificate pinning failure",
+            "10-16 10:00:01.000 1234 1234 I com.app : TracerPid: 1",
+        ]
+        check = AntiFridaCheck(dm)
+        with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_frida_detection_in_app(
+                FakeSession(messages=[]), window=1, pid=1234,
+                package_name="com.app", logcat_mark=0,
+            )
+        assert res["vulnerable"] is True
+        assert res["detection_methods_found"] == []
+
 
 class TestRunAll:
     """Consolidação."""
@@ -547,7 +627,8 @@ class TestBypassPhase:
         assert result["bypass_successful"] is None
         assert "modo detect" in result["bypass_skipped_reason"]
 
-    def test_alive_app_is_bypass_success(self):
+    def test_alive_app_without_evidence_is_inconclusive(self):
+        """Só ter carregado stealth não é evidência de bypass exercitado."""
         dm = mock.MagicMock()
         dm.logcat_mark = None
         dm.last_spawn_package = "com.example.app"
@@ -559,7 +640,7 @@ class TestBypassPhase:
             return_value=[("proc_filter.js", object())],
         ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
             result = check.attempt_bypass("com.example.app", window=1)
-        assert result["success"] is True
+        assert result["success"] is None
         assert result["method"] == "stealth"
         assert result["stealth_loaded"] == ["proc_filter.js"]
         dm.resume_app.assert_called_once()
@@ -601,6 +682,97 @@ class TestBypassPhase:
             result = check.attempt_bypass("com.example.app", window=1)
         assert result["success"] is None
         assert "não exercitado" in result["skipped_reason"]
+
+    def test_installed_hook_echo_is_evidence(self):
+        """Eco de hook instalado é evidência suficiente (sem stealth list)."""
+        dm = mock.MagicMock()
+        dm.logcat_mark = None
+        dm.last_spawn_package = "com.example.app"
+        dm.last_spawn_pid = 321
+        dm.is_app_alive.return_value = True
+        check = AntiFridaCheck(dm, mode="bypass", no_java=True)
+
+        def fake_load(session, on_message=None, **kwargs):
+            if on_message is not None:
+                on_message({"type": "send", "payload": {
+                    "type": "raspilot-bypass",
+                    "message": "libc.strstr hookado",
+                }}, None)
+            return []
+
+        with mock.patch(
+            "checks.anti_frida.load_stealth", side_effect=fake_load
+        ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch("checks.anti_frida.POST_WINDOW_RECHECK_SECONDS", 0.0):
+            result = check.attempt_bypass("com.example.app", window=1)
+        assert result["success"] is True
+
+    def test_script_errors_downgrade_bypass(self):
+        """Erros de script impedem afirmar que a evasão venceu."""
+        dm = mock.MagicMock()
+        dm.logcat_mark = None
+        dm.last_spawn_package = "com.example.app"
+        dm.last_spawn_pid = 321
+        dm.is_app_alive.return_value = True
+        check = AntiFridaCheck(dm, mode="bypass", no_java=True)
+
+        def fake_load(session, on_message=None, **kwargs):
+            if on_message is not None:
+                on_message({"type": "send", "payload": {
+                    "type": "raspilot-script-error",
+                    "message": "hook nativo falhou",
+                }}, None)
+            return []
+
+        with mock.patch(
+            "checks.anti_frida.load_stealth", side_effect=fake_load
+        ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch("checks.anti_frida.POST_WINDOW_RECHECK_SECONDS", 0.0):
+            result = check.attempt_bypass("com.example.app", window=1)
+        assert result["success"] is None
+        assert result["script_errors"]
+
+    def test_package_name_with_frida_token_is_not_hidden(self):
+        """O nome do próprio app não é artefato de instrumentação."""
+        # O package name é removido antes da busca, então o termo
+        # isolado dentro dele não vira detecção.
+        assert _contains_token(
+            "/data/app/com.example.frida-1/base.apk", "frida",
+            ignore="com.example.frida",
+        ) is False
+        assert _contains_token(
+            "/data/local/tmp/frida-server", "frida"
+        ) is True
+        # O script de observação remove o package antes de casar.
+        assert "withoutTargetPackage" in DETECTION_SCRIPT
+
+    def test_bypass_loads_java_phase_after_resume(self):
+        """A segunda fase instala os hooks Java com a bridge."""
+        dm = mock.MagicMock()
+        dm.logcat_mark = None
+        dm.last_spawn_package = "com.example.app"
+        dm.last_spawn_pid = 321
+        dm.is_app_alive.return_value = True
+        check = AntiFridaCheck(dm, mode="bypass", no_java=False)
+        calls = []
+
+        def fake_load_file(session, path, on_message=None, **kwargs):
+            calls.append((path, kwargs))
+            return object()
+
+        with mock.patch(
+            "checks.anti_frida.load_stealth", return_value=[]
+        ), mock.patch(
+            "checks.anti_frida.load_script_file", side_effect=fake_load_file
+        ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0), \
+             mock.patch("checks.anti_frida.POST_WINDOW_RECHECK_SECONDS", 0.0):
+            check.attempt_bypass("com.example.app", window=1)
+        java_calls = [
+            kwargs for _, kwargs in calls
+            if kwargs.get("name") == "raspilot-frida-bypass-java"
+        ]
+        assert java_calls
+        assert java_calls[0].get("with_java_bridge") is True
 
     def test_death_during_bypass_is_resistance(self):
         dm = mock.MagicMock()

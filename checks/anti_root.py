@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional
@@ -20,7 +21,7 @@ from checks.static import vector_view
 from checks.stealth import load_stealth, unload_stealth
 from device_manager import frida_port_replacements
 from instrumentation import ModuleConfig
-from logcat_analyzer import analyze_since
+from logcat_analyzer import analyze_logcat, analyze_since, classify_failure
 from script_loader import load_script_file, safe_detach, safe_unload
 
 if TYPE_CHECKING:  # evita import circular em tempo de importação
@@ -84,6 +85,126 @@ BUSYBOX_PATHS = [
     "/sbin/busybox",
     "/vendor/bin/busybox",
 ]
+
+# Consultas que são contexto de build, não detecção de root.
+CONTEXTUAL_ROOT_PROPS = {
+    "ro.debuggable",
+    "ro.secure",
+    "service.adb.root",
+    "ro.build.tags",
+    "ro.boot.verifiedbootstate",
+    "ro.boot.flash.locked",
+}
+
+# Marcadores de evidência forte de root (paths, gerenciadores, /data/adb).
+STRONG_ROOT_MARKERS = (
+    "/su",
+    "su binary",
+    "which su",
+    "magisk",
+    "superuser",
+    "supersu",
+    "apatch",
+    "kernelsu",
+    "ksud",
+    "/data/adb",
+    "daemonsu",
+    "rootbeer",
+)
+
+# Marcadores contextuais: aparecem em ROMs de desenvolvimento e em
+# relatórios de build, mas não provam root sozinhos.
+CONTEXTUAL_ROOT_MARKERS = (
+    "busybox",
+    "ro.debuggable",
+    "ro.secure",
+    "service.adb.root",
+    "ro.build.tags",
+    "test-keys",
+    "rootcloak",
+)
+
+
+def classify_app_root_query(entry: str) -> str:
+    """Classifica uma consulta de root feita pelo app.
+
+    Args:
+        entry: Método e detalhe, ex: ``"File.exists: /system/xbin/su"``.
+
+    Returns:
+        ``"strong"`` (path/gerenciador de root), ``"context"``
+        (busybox/ro.debuggable/ro.secure) ou ``"weak"`` (leitura de
+        build genérica, incluindo ``ro.build.type``).
+    """
+    text = str(entry or "")
+    lower = text.lower()
+    method, _, detail = text.partition(":")
+    method_lower = method.strip().lower()
+    detail_lower = detail.strip().lower()
+
+    if method_lower.startswith("systemproperties.get") or "system_property_get" in method_lower:
+        # Qualquer getprop que não seja uma prop contextual é leitura de
+        # build genérica: não é detecção de root.
+        if detail_lower in CONTEXTUAL_ROOT_PROPS:
+            return "context"
+        return "weak"
+    if any(marker in lower for marker in STRONG_ROOT_MARKERS):
+        return "strong"
+    if any(marker in lower for marker in CONTEXTUAL_ROOT_MARKERS):
+        return "context"
+    if "rw_system" in lower or "montado rw" in lower or "writable system" in lower:
+        return "strong"
+    return "weak"
+
+
+def is_install_time_root_event(entry: str) -> bool:
+    """Indica se o evento é instalação de hook, não consulta do app."""
+    method = str(entry or "").split(":", 1)[0].strip().lower()
+    if method.startswith("build."):
+        # Build.* é neutralizado na instalação do hook do módulo e não
+        # representa uma consulta do app.
+        return True
+    return method in ("build", "install", "hooks", "hook") or "install" in method
+
+
+def split_root_queries(entries: List[str]) -> tuple:
+    """Separa consultas fortes, contextuais e fracas.
+
+    Returns:
+        Tupla ``(fortes, contextuais, fracas)`` sem repetição.
+    """
+    strong: List[str] = []
+    context: List[str] = []
+    weak: List[str] = []
+    for raw in entries or []:
+        entry = str(raw or "").strip()
+        if not entry:
+            continue
+        bucket = classify_app_root_query(entry)
+        target = (
+            strong if bucket == "strong"
+            else context if bucket == "context"
+            else weak
+        )
+        if entry not in target:
+            target.append(entry)
+    return strong, context, weak
+
+
+def _probe_error(res: dict) -> Optional[str]:
+    """Distingue falha de shell de resposta negativa de uma sonda.
+
+    ``grep``/``which`` sem match e ``ls`` de path inexistente devolvem
+    rc 1/2 sem stderr: isso é resposta válida ("não encontrado"), não
+    device inacessível. Timeout/SIGKILL vêm com rc negativo e stderr.
+    """
+    if res.get("ok"):
+        return None
+    rc = res.get("rc")
+    stderr = str(res.get("stderr") or "").strip()
+    if not stderr and rc in (1, 2):
+        return None
+    return stderr or f"rc={rc}"
 
 
 def _now_iso() -> str:
@@ -187,12 +308,27 @@ class AntiRootCheck:
         """
         found: List[str] = []
         errors: List[str] = []
+        # Uma única invocação cobre todos os paths, mantendo cada sonda
+        # como comando independente para que uma falha pontual não
+        # derrube as demais.
+        command = "; ".join(
+            f"ls -l {path} 2>/dev/null" for path in SU_PATHS
+        ) + "; true"
+        res = self._shell(command, timeout=15)
+        error = _probe_error(res)
+        if error:
+            return {
+                "detected": False,
+                "evidence": [],
+                "details": "Não foi possível sondar os binários su",
+                "error": error,
+            }
+        output = res["stdout"] or ""
         for path in SU_PATHS:
-            res = self._shell(f"ls -l {path} 2>/dev/null", timeout=10)
-            if res["ok"] and path in res["stdout"]:
+            if path in output:
                 found.append(path)
-            elif not res["ok"] and res["stderr"]:
-                errors.append(f"{path}: {res['stderr']}")
+        if res["stderr"]:
+            errors.append(res["stderr"])
 
         detected = bool(found)
         details = (
@@ -216,9 +352,24 @@ class AntiRootCheck:
             Dict com ``detected``, ``evidence`` (lista) e ``details``.
         """
         evidence: List[str] = []
+        errors: List[str] = []
+        succeeded = 0
+
+        def probe(command: str, timeout: int = 20, root: bool = False) -> dict:
+            nonlocal succeeded
+            res = (
+                self._shell_root(command, timeout=timeout)
+                if root else self._shell(command, timeout=timeout)
+            )
+            error = _probe_error(res)
+            if error:
+                errors.append(error)
+            else:
+                succeeded += 1
+            return res
 
         # 1) Package Magisk instalado como app.
-        res = self._shell("pm list packages 2>/dev/null | grep -i magisk")
+        res = probe("pm list packages 2>/dev/null | grep -i magisk")
         if res["ok"] and "magisk" in res["stdout"].lower():
             for line in res["stdout"].splitlines():
                 pkg = line.replace("package:", "").strip()
@@ -226,17 +377,17 @@ class AntiRootCheck:
                     evidence.append(f"package: {pkg}")
 
         # 2) Diretório de dados do Magisk (requer root para listar).
-        res = self._shell_root("ls /data/adb/magisk 2>/dev/null")
+        res = probe("ls /data/adb/magisk 2>/dev/null", root=True)
         if res["ok"] and res["stdout"]:
             evidence.append("/data/adb/magisk (dir)")
 
         # 3) Overlay em /sbin/.magisk.
-        res = self._shell_root("ls /sbin/.magisk 2>/dev/null")
+        res = probe("ls /sbin/.magisk 2>/dev/null", root=True)
         if res["ok"] and res["stdout"]:
             evidence.append("/sbin/.magisk")
 
         # 4) Binário magisk no PATH.
-        res = self._shell("which magisk 2>/dev/null")
+        res = probe("which magisk 2>/dev/null")
         if res["ok"] and "magisk" in res["stdout"]:
             evidence.append(f"which magisk -> {res['stdout'].strip()}")
 
@@ -250,6 +401,8 @@ class AntiRootCheck:
                 else "Nenhuma evidência do Magisk"
             ),
         }
+        if not detected and succeeded == 0:
+            result["error"] = "; ".join(errors) or "nenhuma sonda do Magisk executou"
         logger.debug("check_magisk: detected=%s", detected)
         return result
 
@@ -263,22 +416,31 @@ class AntiRootCheck:
         Returns:
             Dict com ``detected``, ``evidence`` e ``details``.
         """
-        props = {
-            "ro.debuggable": self._getprop("ro.debuggable"),
-            "ro.secure": self._getprop("ro.secure"),
-            "service.adb.root": self._getprop("service.adb.root"),
-            "ro.boot.verifiedbootstate": self._getprop("ro.boot.verifiedbootstate"),
-            "ro.boot.flash.locked": self._getprop("ro.boot.flash.locked"),
-        }
+        prop_names = (
+            "ro.debuggable",
+            "ro.secure",
+            "service.adb.root",
+            "ro.boot.verifiedbootstate",
+            "ro.boot.flash.locked",
+        )
+        props = {name: "" for name in prop_names}
         evidence: List[str] = []
+        errors: List[str] = []
+        succeeded = 0
+        for prop in prop_names:
+            res = self._shell(f"getprop {prop}", timeout=10)
+            error = _probe_error(res)
+            if not error:
+                succeeded += 1
+                props[prop] = (res["stdout"] or "").strip()
+            else:
+                errors.append(f"{prop}: {error}")
         detected = False
 
         if props["ro.debuggable"] == "1":
-            evidence.append("ro.debuggable=1 (build de desenvolvimento)")
-            detected = True
+            evidence.append("ro.debuggable=1 (contexto de build de desenvolvimento)")
         if props["ro.secure"] == "0":
-            evidence.append("ro.secure=0 (shell com root)")
-            detected = True
+            evidence.append("ro.secure=0 (contexto; não conclui root sozinho)")
         if props["service.adb.root"] == "1":
             evidence.append("service.adb.root=1 (adb em modo root)")
         if props["ro.boot.verifiedbootstate"] in ("orange", "red"):
@@ -291,14 +453,17 @@ class AntiRootCheck:
 
         result = {
             "detected": detected,
+            "contextual": True,
             "evidence": evidence,
             "props": props,
             "details": (
-                f"Propriedades suspeitas: {'; '.join(evidence)}"
+                f"Contexto de build (não conclusivo): {'; '.join(evidence)}"
                 if evidence
                 else "Propriedades de build indicam ambiente seguro"
             ),
         }
+        if succeeded == 0:
+            result["error"] = "; ".join(errors) or "nenhuma leitura de prop executou"
         logger.debug("check_root_props: detected=%s", detected)
         return result
 
@@ -347,7 +512,15 @@ class AntiRootCheck:
             Dict com ``detected`` (True se ``rw``), ``evidence`` e ``details``.
         """
         res = self._shell("mount 2>/dev/null | grep ' /system '")
-        if not res["ok"] or not res["stdout"]:
+        error = _probe_error(res)
+        if error:
+            return {
+                "detected": False,
+                "evidence": [],
+                "details": "Não foi possível ler a tabela de montagem",
+                "error": error,
+            }
+        if not res["stdout"]:
             # Sem entrada de /system no mount (systemless/sem grep) — não é detecção.
             return {
                 "detected": False,
@@ -355,7 +528,8 @@ class AntiRootCheck:
                 "details": "/system não listado como rw no output de mount",
             }
         line = res["stdout"].splitlines()[0]
-        is_rw = " rw," in line or line.rstrip().endswith(" rw")
+        # Toybox pode imprimir "rw,..." ou o formato "(rw,...)".
+        is_rw = re.search(r"(?:^|[\s(])rw(?:[,)\s]|$)", line) is not None
         evidence = [line] if is_rw else []
         result = {
             "detected": is_rw,
@@ -376,13 +550,23 @@ class AntiRootCheck:
             Dict com ``detected``, ``evidence`` e ``details``.
         """
         evidence: List[str] = []
-        res = self._shell("which busybox 2>/dev/null")
-        if res["ok"] and "busybox" in res["stdout"]:
-            evidence.append(f"which busybox -> {res['stdout'].strip()}")
-
+        commands = ["which busybox 2>/dev/null"] + [
+            f"ls {path} 2>/dev/null" for path in BUSYBOX_PATHS
+        ]
+        res = self._shell("; ".join(commands) + "; true", timeout=15)
+        error = _probe_error(res)
+        if error:
+            return {
+                "detected": False,
+                "evidence": [],
+                "details": "Não foi possível sondar o busybox",
+                "error": error,
+            }
+        output = res["stdout"] or ""
+        if "busybox" in output:
+            evidence.append(output.strip().splitlines()[0])
         for path in BUSYBOX_PATHS:
-            res = self._shell(f"ls {path} 2>/dev/null")
-            if res["ok"] and path in res["stdout"]:
+            if path in output and path not in evidence:
                 evidence.append(path)
 
         detected = bool(evidence)
@@ -410,9 +594,16 @@ class AntiRootCheck:
             Dict com ``detected``, ``evidence`` e ``details``.
         """
         evidence: List[str] = []
+        errors: List[str] = []
+        succeeded = 0
         for command, label in ALT_ROOT_SOLUTION_MARKERS:
             res = self._shell_root(command, timeout=10)
-            if res["ok"] and res["stdout"]:
+            error = _probe_error(res)
+            if error:
+                errors.append(error)
+                continue
+            succeeded += 1
+            if res["stdout"]:
                 evidence.append(label)
 
         detected = bool(evidence)
@@ -425,6 +616,8 @@ class AntiRootCheck:
                 else "Nenhuma evidência de APatch ou KernelSU"
             ),
         }
+        if not detected and succeeded == 0:
+            result["error"] = "; ".join(errors) or "nenhuma sonda APatch/KernelSU executou"
         logger.debug("check_alt_root_solutions: detected=%s", detected)
         return result
 
@@ -472,20 +665,29 @@ class AntiRootCheck:
         )
         phase = manager.run_phase(config, window=window, interact=True)
         run = phase.get("run") or {}
-        observed = list(dict.fromkeys(
+        observed_raw = list(dict.fromkeys(
             f"{item.get('method')}: {item.get('detail')}".strip(": ")
             for item in run.get("observed", [])
         ))
+        strong, context, weak = split_root_queries(observed_raw)
         result = {
-            "detected": bool(observed),
-            "detection_methods_found": observed,
+            "detected": bool(strong),
+            "detection_methods_found": strong,
+            "strong_signals": strong,
+            "context_signals": context,
+            "weak_signals": weak,
             "app_alive_at_end": run.get("app_alive_at_end"),
             "module_ready": bool(run.get("module_ready")),
             "effective_config": run.get("effective_config", {}),
             "details": (
-                f"módulo observou checagens de root: {'; '.join(observed[:4])}"
-                if observed
-                else "módulo não observou checagens de root"
+                f"módulo observou checagens fortes de root: {'; '.join(strong[:4])}"
+                if strong
+                else (
+                    f"módulo observou apenas contexto de build: "
+                    f"{'; '.join((context + weak)[:4])}"
+                    if (context or weak)
+                    else "módulo não observou checagens de root"
+                )
             ),
             "source": "module",
             "error": phase.get("error") or run.get("error"),
@@ -516,36 +718,112 @@ class AntiRootCheck:
         )
         phase = manager.run_phase(config, window=window, interact=True)
         run = phase.get("run") or {}
-        neutralized = list(dict.fromkeys(
-            f"{item.get('method')}: {item.get('detail')}".strip(": ")
-            for item in run.get("neutralized", [])
-        ))
-        observed = list(dict.fromkeys(
+        observed_raw = list(dict.fromkeys(
             f"{item.get('method')}: {item.get('detail')}".strip(": ")
             for item in run.get("observed", [])
         ))
-        logs.extend(f"[bypass] {item}" for item in neutralized)
-        app_alive = run.get("app_alive_at_end")
+        neutralized_raw = list(dict.fromkeys(
+            f"{item.get('method')}: {item.get('detail')}".strip(": ")
+            for item in run.get("neutralized", [])
+        ))
+        observed_strong, _observed_context, _observed_weak = split_root_queries(
+            list(dict.fromkeys(
+                observed_raw
+                + list(observation.get("detection_methods_found") or [])
+            ))
+        )
+        observed_methods = {
+            item.split(":", 1)[0].strip() for item in observed_strong
+        }
+        # O evento de neutralização pode trazer só o resultado ("-> false")
+        # sem o path. Se o método corresponde a uma consulta forte já
+        # observada, a correlação vale.
+        neutralized_strong = []
+        for item in neutralized_raw:
+            if is_install_time_root_event(item):
+                continue
+            method = item.split(":", 1)[0].strip()
+            if (
+                classify_app_root_query(item) == "strong"
+                or method in observed_methods
+            ):
+                neutralized_strong.append(item)
+        # Correlação: só conta a neutralização de um método que o app
+        # realmente consultou. O evento "Build" do módulo acontece na
+        # instalação do hook e não é consulta do app.
+        correlated = [
+            item for item in neutralized_strong
+            if item.split(":", 1)[0].strip() in observed_methods
+        ]
+        logs.extend(f"[bypass] {item}" for item in neutralized_raw)
+
+        logcat = analyze_logcat(
+            run.get("lines", []), package=package_name, pid=run.get("pid")
+        )
+        baseline = getattr(self.dm, "baseline", None)
+        baseline = baseline if isinstance(baseline, dict) else None
+        failure: dict = {}
+        death_classification = None
+        alive_raw = run.get("app_alive_at_end")
+        app_alive = None if alive_raw is None else bool(alive_raw)
         if app_alive is False:
-            success = False
-            reason = "app encerrou durante o bypass: a proteção resistiu"
-        elif neutralized:
+            try:
+                failure = classify_failure(logcat, baseline)
+                death_classification = str(failure.get("kind") or "unknown")
+            except Exception:
+                logger.debug("Falha ao classificar morte no módulo", exc_info=True)
+
+        inconclusive = False
+        if app_alive is False:
+            if not correlated:
+                success = None
+                inconclusive = True
+                reason = (
+                    "app encerrou sem checagem forte de root neutralizada; "
+                    "a morte não é atribuível à proteção de root"
+                )
+            elif death_classification in ("rasp_reaction", "rasp_agent_terminated"):
+                success = False
+                reason = "app encerrou durante o bypass: a proteção resistiu"
+            else:
+                success = None
+                inconclusive = True
+                reason = (
+                    "app encerrou sem classificação atribuível ao RASP "
+                    f"({death_classification or 'causa desconhecida'}); "
+                    "resultado inconclusivo"
+                )
+        elif correlated:
             success = True
-            reason = f"checagens de root neutralizadas pelo módulo: {len(neutralized)}"
-        elif observed:
+            reason = (
+                "checagens fortes de root neutralizadas e correlacionadas "
+                f"com consultas do app: {len(correlated)}"
+            )
+        elif neutralized_strong:
             success = None
-            reason = "módulo observou checagens, mas não as neutralizou"
+            reason = (
+                "módulo neutralizou eventos, mas sem correlação com uma "
+                "consulta forte observada do app"
+            )
+        elif observed_strong:
+            success = None
+            reason = "módulo observou checagens fortes, mas não as neutralizou"
         else:
             success = None
             reason = "módulo não exercitou checagens de root"
         result = {
             "success": success,
+            "inconclusive": inconclusive,
             "method": "module",
             "app_alive_at_end": app_alive,
-            "neutralized": neutralized,
-            "observed_checks": observed,
+            "neutralized": correlated,
+            "neutralized_all": neutralized_raw,
+            "observed_checks": observed_strong,
             "bypass_logs": logs,
             "phases": [{"phase": "observe", "ok": not observation.get("error")}],
+            "death_classification": death_classification,
+            "classification": failure,
+            "logcat": logcat,
             "details": reason,
             "timestamp": _now_iso(),
         }
@@ -570,6 +848,9 @@ class AntiRootCheck:
     def _detect_app_root(self, package_name: str, window: int = 12) -> dict:
         """Observa chamadas de detecção de root feitas pelo app."""
         found: List[str] = []
+        strong_queries: List[str] = []
+        context_queries: List[str] = []
+        weak_queries: List[str] = []
         errors: List[str] = []
         loaded: List[object] = []
         stealth_loaded: List[tuple] = []
@@ -593,6 +874,14 @@ class AntiRootCheck:
                     entry = f"{method}: {detail}"
                     if entry not in found:
                         found.append(entry)
+                    bucket = classify_app_root_query(entry)
+                    target = (
+                        strong_queries if bucket == "strong"
+                        else context_queries if bucket == "context"
+                        else weak_queries
+                    )
+                    if entry not in target:
+                        target.append(entry)
                 elif ptype in ("root-detection-error", "raspilot-script-error"):
                     text = str(payload.get("message") or "")
                     if text:
@@ -684,16 +973,45 @@ class AntiRootCheck:
             except Exception:
                 logger.debug("Falha ao correlacionar logcat no anti-root", exc_info=True)
 
-        detected = bool(found)
+        baseline = getattr(self.dm, "baseline", None)
+        baseline = baseline if isinstance(baseline, dict) else None
+        death_classification = None
+        failure = {}
+        if app_alive is False:
+            try:
+                failure = classify_failure(logcat, baseline)
+                death_classification = str(failure.get("kind") or "unknown")
+            except Exception:
+                logger.debug("Falha ao classificar morte no anti-root", exc_info=True)
+
+        detected = bool(strong_queries)
         details = (
-            f"App executou checagens de root: {'; '.join(found[:4])}"
+            f"App executou checagens fortes de root: {'; '.join(strong_queries[:4])}"
             if detected
-            else "Nenhuma checagem de root observada no app"
+            else (
+                f"App leu contexto de build, sem checagem de root: "
+                f"{'; '.join((context_queries + weak_queries)[:4])}"
+                if (context_queries or weak_queries)
+                else "Nenhuma checagem de root observada no app"
+            )
         )
+        observation_status = "ok"
+        if app_alive is False and not detected:
+            observation_status = "inconclusive"
+            errors.append(
+                "app encerrou durante a observação de root sem checagem "
+                f"atribuível ao vetor ({death_classification or 'causa desconhecida'})"
+            )
         result = {
             "detected": detected,
-            "detection_methods_found": found,
+            "detection_methods_found": strong_queries,
+            "strong_signals": strong_queries,
+            "context_signals": context_queries,
+            "weak_signals": weak_queries,
             "app_alive_at_end": app_alive,
+            "observation_status": observation_status,
+            "death_classification": death_classification,
+            "classification": failure,
             "logcat": logcat,
             "details": details,
             "timestamp": _now_iso(),
@@ -825,10 +1143,43 @@ class AntiRootCheck:
             except Exception:
                 logger.debug("Falha ao correlacionar logcat no bypass de root", exc_info=True)
 
-        exercised = [item for item in bypass_logs if self._exercise_message(item)]
+        baseline = getattr(self.dm, "baseline", None)
+        baseline = baseline if isinstance(baseline, dict) else None
+        failure: dict = {}
+        death_classification = None
         if app_alive is False:
-            success = False
-            reason = "app encerrou durante o bypass: a proteção resistiu à evasão"
+            try:
+                failure = classify_failure(logcat, baseline)
+                death_classification = str(failure.get("kind") or "unknown")
+            except Exception:
+                logger.debug("Falha ao classificar morte no bypass de root", exc_info=True)
+
+        exercised = [
+            item for item in bypass_logs
+            if self._exercise_message(item)
+            and not is_install_time_root_event(item)
+            and classify_app_root_query(item) == "strong"
+        ]
+        inconclusive = False
+        if app_alive is False:
+            if not exercised:
+                success = None
+                inconclusive = True
+                reason = (
+                    "app encerrou durante o bypass sem checagem forte de root "
+                    "exercitada; a morte não é atribuível à proteção de root"
+                )
+            elif death_classification in ("rasp_reaction", "rasp_agent_terminated"):
+                success = False
+                reason = "app encerrou durante o bypass: a proteção de root resistiu à evasão"
+            else:
+                success = None
+                inconclusive = True
+                reason = (
+                    "app encerrou durante o bypass sem classificação "
+                    f"atribuível ao RASP ({death_classification or 'causa desconhecida'}); "
+                    "resultado inconclusivo"
+                )
         elif exercised:
             success = True
             reason = f"checagens de root exercitadas/neutralizadas: {len(exercised)}"
@@ -841,11 +1192,14 @@ class AntiRootCheck:
 
         result = {
             "success": success,
+            "inconclusive": inconclusive,
             "method": "frida",
             "app_alive_at_end": app_alive,
             "neutralized": exercised,
             "bypass_logs": bypass_logs,
             "exercised": bool(exercised),
+            "death_classification": death_classification,
+            "classification": failure,
             "logcat": logcat,
             "details": reason,
             "timestamp": _now_iso(),
@@ -920,7 +1274,10 @@ class AntiRootCheck:
             confidence = "none"
 
         static_view = vector_view(static_profile, "root")
-        static_present = bool(static_view and static_view.get("present"))
+        static_present = bool(
+            static_view
+            and static_view.get("effective", static_view.get("present"))
+        )
         app_root_detection = None
         app_detection = None
         module_detection = None

@@ -17,13 +17,28 @@ Marca: RASPilot — Piloto Automático de Auditoria RASP para Android.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence
 
 logger = logging.getLogger("raspilot.script_loader")
+
+# Valores seguros para placeholders que podem faltar em cargas parciais.
+# Eles evitam que o script seja enviado ao alvo com um identificador JS
+# inválido (ex: ``var pkg = com.example.app;``) ou com ``undefined`` no
+# lugar de uma porta.
+_PLACEHOLDER_DEFAULTS: Dict[str, str] = {
+    "__RASPILOT_FRIDA_PORT__": "27999",
+    "__RASPILOT_FRIDA_PORT_HEX__": "6D5F",
+    "__RASPILOT_JAVA_ONLY__": "false",
+    "__RASPILOT_PACKAGE_NAME__": '""',
+}
+
+_UNRESOLVED_PLACEHOLDER = re.compile(r"__RASPILOT_[A-Z0-9_]+__")
 
 # Conteúdo da bridge Java cacheado por caminho absoluto.
 _BRIDGE_CACHE: Dict[str, str] = {}
@@ -358,11 +373,24 @@ def render_script(source: str, replacements: Optional[Dict[str, str]] = None) ->
     Returns:
         Código com os placeholders substituídos.
     """
-    if not replacements:
-        return source
     rendered = source
-    for key, value in replacements.items():
+    for key, value in (replacements or {}).items():
+        if key == "__RASPILOT_PACKAGE_NAME__":
+            # O prelúdio usa o valor como expressão JavaScript. Um pacote
+            # cru (``com.example.app``) é sintaxe inválida e derruba o
+            # script inteiro antes de qualquer hook ser instalado.
+            value = json.dumps("" if value is None else str(value))
         rendered = rendered.replace(key, str(value))
+    # Placeholders conhecidos nunca podem chegar ao dispositivo: um
+    # ``var port = __RASPILOT_FRIDA_PORT__;`` quebra a compilação do
+    # script e, pior, o erro só aparece no alvo.
+    for key, value in _PLACEHOLDER_DEFAULTS.items():
+        rendered = rendered.replace(key, value)
+    remaining = sorted(set(_UNRESOLVED_PLACEHOLDER.findall(rendered)))
+    if remaining:
+        logger.warning(
+            "Placeholders não resolvidos no script: %s", ", ".join(remaining)
+        )
     return rendered
 
 

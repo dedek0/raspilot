@@ -33,18 +33,21 @@ class TestSubChecks:
         assert res["detected"] is True
         assert any("magisk" in e.lower() for e in res["evidence"])
 
-    def test_root_props_debuggable(self, fake_dm_factory):
-        """ro.debuggable=1 marca o vetor de props como positivo."""
+    def test_root_props_debuggable_is_context_not_conclusive(self, fake_dm_factory):
+        """ro.debuggable=1 é contexto de build, não prova de root."""
         dm = fake_dm_factory({"ro.debuggable": "1", "ro.secure": "1"})
         res = AntiRootCheck(dm).check_root_props()
-        assert res["detected"] is True
+        assert res["detected"] is False
+        assert res["contextual"] is True
         assert res["props"]["ro.debuggable"] == "1"
+        assert any("ro.debuggable" in item for item in res["evidence"])
 
-    def test_root_props_secure_zero(self, fake_dm_factory):
-        """ro.secure=0 também marca o vetor."""
+    def test_root_props_secure_zero_is_context_not_conclusive(self, fake_dm_factory):
+        """ro.secure=0 também é contextual, não conclui root sozinho."""
         dm = fake_dm_factory({"ro.debuggable": "0", "ro.secure": "0"})
         res = AntiRootCheck(dm).check_root_props()
-        assert res["detected"] is True
+        assert res["detected"] is False
+        assert any("ro.secure" in item for item in res["evidence"])
 
     def test_dangerous_apps_found(self, magisk_dm):
         """Package Magisk instalado aparece em dangerous_apps."""
@@ -65,6 +68,14 @@ class TestSubChecks:
         """/system rw indica root."""
         dm = fake_dm_factory(
             {"/system ": "/dev/root /system ext4 rw,seclabel,relatime"}
+        )
+        res = AntiRootCheck(dm).check_rw_system()
+        assert res["detected"] is True
+
+    def test_rw_system_toybox_parenthesized_format(self, fake_dm_factory):
+        """Toybox pode imprimir "(rw,...)" no mount."""
+        dm = fake_dm_factory(
+            {"/system ": "/dev/block/dm-4 /system ext4 (rw,seclabel,relatime)"}
         )
         res = AntiRootCheck(dm).check_rw_system()
         assert res["detected"] is True
@@ -132,15 +143,20 @@ class TestRunAll:
         assert res["is_rooted"] is True
         assert res["confidence"] == "medium"
 
-    def test_shell_failure_never_raises(self, fake_dm_factory):
-        """Device com shell 100% quebrado: veredito estruturado, sem exceção."""
+    def test_shell_failure_is_error_not_clean_device(self, fake_dm_factory):
+        """Device com shell 100% quebrado é ERROR, não "OK, não rooteado"."""
         dm = FakeShellDM({})
         dm.run_shell = lambda command, timeout=20: {
             "ok": False, "rc": -1, "stdout": "", "stderr": "timeout após 20s"
         }
         res = AntiRootCheck(dm).run_all()
         assert res["is_rooted"] is False
-        assert res["confidence"] == "low"
+        assert res["confidence"] == "none"
+        assert res["evaluated_vectors"] == []
+        assert res["error"]
+        from reporter import Reporter
+        status, _summary = Reporter._status_for("anti_root", res)
+        assert status == "ERROR"
 
     def test_pure_callable_twice_same_result(self, magisk_dm):
         """run_all é reprodutível (idempotente) além do timestamp."""
@@ -330,6 +346,56 @@ class TestAppRootDetectionAndBypass:
             result = check._detect_app_root("com.example.app", window=1)
         assert result["detected"] is True
         assert "File.exists" in result["detection_methods_found"][0]
+
+    def test_generic_build_property_is_not_root_detection(self):
+        """Regressão: SystemProperties.get de ro.build.type não é root."""
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = mock.MagicMock()
+        dm.last_spawn_pid = 1
+        dm.is_app_alive.return_value = True
+        dm.logcat_mark = None
+        dm.last_spawn_package = "com.example.app"
+        check = AntiRootCheck(dm, mode="detect")
+
+        def fake_load(session, path, on_message=None, **kwargs):
+            if on_message:
+                on_message({"type": "send", "payload": {
+                    "type": "root-detection",
+                    "method": "SystemProperties.get",
+                    "detail": "ro.build.type",
+                }}, None)
+            return mock.MagicMock()
+
+        with mock.patch("checks.anti_root.load_script_file", side_effect=fake_load), \
+             mock.patch("checks.anti_root.load_stealth", return_value=[]), \
+             mock.patch("checks.anti_root.ROOT_OBSERVATION_POLL_INTERVAL", 0.0):
+            result = check._detect_app_root("com.example.app", window=1)
+        assert result["detected"] is False
+        assert result["context_signals"] or result["weak_signals"]
+        assert result["detection_methods_found"] == []
+
+    def test_install_only_build_event_is_not_bypass(self, clean_dm):
+        """O evento Build da instalação do hook não é consulta do app."""
+        class _BuildOnlyXposed(_FakeXposed):
+            def run_phase(self, config, window=12, interact=False, **kwargs):
+                if getattr(config, "root", "off") == "observe":
+                    return {"ok": True, "run": {
+                        "observed": [], "neutralized": [],
+                        "app_alive_at_end": True, "module_ready": True,
+                    }}
+                return {"ok": True, "run": {
+                    "observed": [],
+                    "neutralized": [
+                        {"method": "Build", "detail": "release-keys/user"}
+                    ],
+                    "app_alive_at_end": True, "module_ready": True,
+                    "lines": [],
+                }}
+
+        check = AntiRootCheck(clean_dm, mode="bypass", xposed=_BuildOnlyXposed())
+        result = check._attempt_module_bypass("com.example.app", window=1)
+        assert result["success"] is None
+        assert result["neutralized"] == []
 
 
 class _FakeXposed:

@@ -40,7 +40,6 @@ from instrumentation import ModuleConfig, XposedManager
 from logcat_analyzer import (
     analyze_logcat,
     analyze_since,
-    classify_failure,
     format_evidence,
     get_logcat_mark,
     has_high_confidence,
@@ -377,7 +376,8 @@ class AntiProxyCheck:
                 else:
                     weak.append(entry)
         pid = run.get("pid")
-        alive = run.get("app_alive_at_end") is not False
+        alive_raw = run.get("app_alive_at_end")
+        alive = None if alive_raw is None else bool(alive_raw)
         logcat = analyze_logcat(
             run.get("lines", []), package=package_name, pid=pid
         )
@@ -388,7 +388,7 @@ class AntiProxyCheck:
                 found.append(entry)
                 strong.append(entry)
         death = self._classify_death(logcat, self._baseline(), alive)
-        if not alive and death in ("rasp_kill", "rasp_reaction"):
+        if alive is False and death in ("rasp_kill", "rasp_reaction"):
             entry = f"app_terminated: processo encerrou durante o probe ({death})"
             if entry not in found:
                 found.append(entry)
@@ -402,13 +402,19 @@ class AntiProxyCheck:
         detected = bool(reaction)
         observation_status = "ok"
         error = None
-        if not alive and death in ("instrumentation_crash", "baseline_death"):
+        if alive is None and not reaction:
+            observation_status = "inconclusive"
+            error = (
+                "não foi possível confirmar a liveness do app durante o "
+                "probe; resultado inconclusivo"
+            )
+        elif alive is False and death in ("instrumentation_crash", "baseline_death"):
             observation_status = death
             error = (
                 "a morte durante o probe não é atribuível à proteção de "
                 f"proxy/VPN ({death})"
             )
-        elif not alive and not reaction:
+        elif alive is False and not reaction:
             observation_status = "inconclusive"
             error = (
                 "app encerrou durante o probe sem classificação atribuível "
@@ -474,29 +480,30 @@ class AntiProxyCheck:
             if entry not in exposed:
                 exposed.append(entry)
         pid = run.get("pid")
-        alive = run.get("app_alive_at_end") is not False
+        alive = run.get("app_alive_at_end")
+        if alive is not None:
+            alive = bool(alive)
         logcat = analyze_logcat(
             run.get("lines", []), package=package_name, pid=pid
         )
         threat_lines = self._threat_lines(logcat)
         signals = list(threat_lines)
-        failure = classify_failure(logcat, self._baseline())
-        death = None if alive else str(failure.get("kind") or "unknown")
-        is_rasp = bool(failure.get("is_rasp"))
-        blocked = bool(not alive and is_rasp)
+        death = self._classify_death(logcat, self._baseline(), alive)
+        blocked = bool(alive is False and death in ("rasp_kill", "rasp_reaction"))
         inconclusive = False
         error: Optional[str] = None
         if blocked:
             success: Optional[bool] = False
             signals.append("app_terminated: morte atribuível ao RASP")
-        elif not alive:
-            # Morte sem classificação atribuível ao RASP não é resistência
-            # da proteção: é etapa não avaliada.
+        elif alive is False:
+            # Morte sem classificação de proxy/VPN não é resistência da
+            # proteção: é etapa não avaliada. Uma causa de TLS/Frida
+            # pertence a outro vetor.
             success = None
             inconclusive = True
             error = (
                 "app encerrou durante o bypass sem classificação atribuível "
-                f"ao RASP ({death}); resultado inconclusivo"
+                f"à proteção de proxy/VPN ({death}); resultado inconclusivo"
             )
         elif signals or exposed:
             success = False
@@ -674,9 +681,10 @@ class AntiProxyCheck:
                 )
             except Exception:
                 logger.debug("Stealth indisponível no anti-proxy", exc_info=True)
-            if on_resume := getattr(self.dm, "resume_app", None):
-                on_resume()
-                resumed = True
+            # Hooks antes do resume: as checagens de proxy/VPN costumam
+            # rodar na inicialização do app. Se a bridge Java ainda não
+            # estiver pronta, a carga é repetida depois do resume.
+            pre_resume_error: Optional[str] = None
             if self.no_java:
                 java_load_error = "--no-java: hooks Java necessários ao proxy/VPN"
             else:
@@ -690,8 +698,33 @@ class AntiProxyCheck:
                         load_timeout=self.java_timeout,
                     )
                 except Exception as exc:
-                    java_load_error = str(exc)
+                    pre_resume_error = str(exc)
+                    logger.debug(
+                        "Carga pré-resume do anti-proxy falhou; tentando após resume",
+                        exc_info=True,
+                    )
+            if on_resume := getattr(self.dm, "resume_app", None):
+                on_resume()
+                resumed = True
+            if script is None and not self.no_java:
+                try:
+                    script = load_script_file(
+                        session,
+                        PROXY_SCRIPT,
+                        on_message=on_message,
+                        replacements=self._script_replacements(mode),
+                        with_java_bridge=True,
+                        load_timeout=self.java_timeout,
+                    )
+                except Exception as exc:
+                    java_load_error = (
+                        f"{pre_resume_error}; {exc}" if pre_resume_error else str(exc)
+                    )
                     logger.warning("Hooks Java anti-proxy não carregaram: %s", exc)
+            if script is not None:
+                # A carga pré-resume é a preferida; a mensagem de erro
+                # fica só como diagnóstico.
+                pre_resume_error = None
             if java_load_error is None:
                 try:
                     kill_script = load_script_file(
@@ -725,20 +758,27 @@ class AntiProxyCheck:
                     logger.debug("Falha no resume de emergência", exc_info=True)
             safe_detach(session)
 
-        if died_after is None and pid is not None:
-            try:
-                if self.dm.is_app_alive(pid) is False:
+        alive: Optional[bool] = None
+        if pid is not None:
+            if died_after is not None:
+                alive = False
+            else:
+                try:
+                    state = self.dm.is_app_alive(pid)
+                except Exception:
+                    logger.debug("Falha na rechecagem de vida", exc_info=True)
+                    state = None
+                if state is not None:
+                    alive = bool(state)
+                if alive is False:
                     died_after = max(1, int(window))
-            except Exception:
-                logger.debug("Falha na rechecagem de vida", exc_info=True)
-        alive = died_after is None
         logcat = analyze_since(self.dm, logcat_mark, package_name, pid)
         baseline = self._baseline()
         threat_lines = self._threat_lines(logcat)
         for line in threat_lines:
             add_signal("logcat_proxy", line, "proxy")
         death = self._classify_death(logcat, baseline, alive)
-        if not alive and death in ("rasp_kill", "rasp_reaction"):
+        if alive is False and death in ("rasp_kill", "rasp_reaction"):
             add_signal(
                 "app_terminated",
                 f"processo encerrou ~{died_after}s após resume ({death})",
@@ -746,13 +786,19 @@ class AntiProxyCheck:
             )
         observation_status = "ok"
         error: Optional[str] = None
-        if not alive and death == "instrumentation_crash" and not strong:
+        if alive is None and not reaction_events and not threat_lines:
+            observation_status = "inconclusive"
+            error = (
+                "não foi possível confirmar a liveness do app durante o "
+                "probe; resultado inconclusivo"
+            )
+        elif alive is False and death == "instrumentation_crash" and not strong:
             observation_status = "instrumentation_crash"
             error = "o app derrubou o agente antes da checagem de proxy/VPN"
-        elif not alive and death == "baseline_death" and not strong:
+        elif alive is False and death == "baseline_death" and not strong:
             observation_status = "baseline_death"
             error = "app encerrou no baseline sem instrumentação"
-        elif not alive and death == "unclassified_death" and not strong:
+        elif alive is False and death == "unclassified_death" and not strong:
             observation_status = "inconclusive"
             error = (
                 "app encerrou durante o probe sem classificação atribuível "
@@ -764,7 +810,7 @@ class AntiProxyCheck:
         reaction = (
             bool(threat_lines)
             or bool(reaction_events)
-            or (not alive and death in ("rasp_kill", "rasp_reaction"))
+            or (alive is False and death in ("rasp_kill", "rasp_reaction"))
         )
         indicated = bool(strong or weak)
         return {
@@ -818,10 +864,10 @@ class AntiProxyCheck:
     ) -> dict:
         """Esconde proxy/VPN do app via Frida."""
         phase = self._run_frida_phase("bypass", package_name, window, interact)
-        alive = bool(phase.get("app_alive_at_end"))
+        alive_raw = phase.get("app_alive_at_end")
+        alive = None if alive_raw is None else bool(alive_raw)
         masked = list(phase.get("masked_channels") or [])
         strong = list(phase.get("strong_signals") or [])
-        masked = list(phase.get("masked_channels") or [])
         masked_methods = {
             entry.split(":", 1)[0].strip() for entry in masked
         }
@@ -834,7 +880,7 @@ class AntiProxyCheck:
         # sem classificação (ou causada pelo agente) deixa o bypass
         # inconclusivo, não "protegido".
         blocked = (
-            phase.get("app_alive_at_end") is False
+            alive is False
             and death in ("rasp_kill", "rasp_reaction")
         )
         inconclusive = False
@@ -843,7 +889,10 @@ class AntiProxyCheck:
         elif death in ("instrumentation_crash", "baseline_death"):
             success = None
             inconclusive = True
-        elif phase.get("app_alive_at_end") is False and not blocked:
+        elif alive is False and not blocked:
+            success = None
+            inconclusive = True
+        elif alive is None:
             success = None
             inconclusive = True
         elif blocked:
@@ -853,6 +902,8 @@ class AntiProxyCheck:
         elif masked:
             success = True
         else:
+            # Nenhum evento `kind == "mask"` comprova neutralização: um
+            # hook instalado ou uma consulta observada não é máscara.
             success = None
         return {
             "success": success,
@@ -919,29 +970,34 @@ class AntiProxyCheck:
         return lines[:10]
 
     def _classify_death(
-        self, logcat: dict, baseline: Optional[dict], app_alive: bool
+        self, logcat: dict, baseline: Optional[dict], app_alive: Optional[bool]
     ) -> Optional[str]:
-        if app_alive:
+        if app_alive is not False:
+            # ``None`` = estado desconhecido; não há morte a classificar.
             return None
         baseline_died = bool(
             baseline and baseline.get("available")
             and baseline.get("alive_at_end") is False
         )
-        baseline_healthy = bool(
-            baseline and baseline.get("available")
-            and baseline.get("alive_at_end") is True
-        )
         if baseline_died:
             return "baseline_death"
         if logcat.get("agent_terminated"):
             return "instrumentation_crash"
-        if has_high_confidence(logcat):
+        # Só uma reação de proxy/VPN sustenta a classificação. Uma linha
+        # de TLS ou de anti-Frida é de outro vetor e não prova que a
+        # proteção de proxy/VPN resistiu.
+        if has_high_confidence(
+            logcat, allowed_categories=("proxy", "vpn")
+        ) or self._threat_lines(logcat):
             return "rasp_reaction"
         death = logcat.get("death") or {}
         if logcat.get("available") and death.get("kind") in ("crash", "anr"):
-            if baseline_healthy and logcat.get("crash_origin") != "instrumentation":
-                return "rasp_reaction"
-            return "instrumentation_crash"
+            # Um crash genérico, sem evidência de proxy/VPN, não é reação
+            # deste vetor: pode ser instrumentação, outro RASP ou falha
+            # do próprio app.
+            if logcat.get("crash_origin") == "instrumentation":
+                return "instrumentation_crash"
+            return "unclassified_death"
         return "unclassified_death"
 
     # ------------------------------------------------------------------
@@ -1042,7 +1098,17 @@ class AntiProxyCheck:
                     or "bypass inconclusivo: morte não atribuível ao RASP"
                 )
             elif bypass_details.get("success") is True:
-                bypass_successful = True
+                # "Venceu" exige um evento real de máscara de proxy/VPN.
+                # Neutralização de TLS é de outro vetor e não prova que o
+                # app deixou de enxergar proxy/VPN.
+                if bypass_details.get("masked_channels"):
+                    bypass_successful = True
+                else:
+                    bypass_successful = None
+                    bypass_skipped_reason = (
+                        "bypass sem máscara real de proxy/VPN: "
+                        "nenhum canal decisivo foi neutralizado"
+                    )
             elif bypass_details.get("exposed_channels"):
                 bypass_successful = False
             elif bypass_details.get("success") is False:
@@ -1071,6 +1137,15 @@ class AntiProxyCheck:
                 verdict_reason = (
                     "app consulta APIs de proxy/VPN sem reação observada; "
                     "proteção não confirmada"
+                )
+            elif app_detection.get("observed") and not (
+                app_detection.get("detection_methods_found")
+            ):
+                # O app foi observado e nunca consultou proxy/VPN: não há
+                # proteção a avaliar. Isso é SKIP, não falha de RASP.
+                status_hint = "SKIP"
+                verdict_reason = (
+                    "app não consultou proxy/VPN na janela observada"
                 )
             else:
                 status_hint = "FALHOU"
@@ -1104,22 +1179,26 @@ class AntiProxyCheck:
         if static_analysis and static_analysis.get("present"):
             protection_sources.append("static_asc")
 
-        proxy_detected = any(
-            "proxy" in str(item).lower()
-            for item in app_detection.get("strong_signals") or []
+        reaction_value = app_detection.get("reaction_observed")
+        if reaction_value is None:
+            # Compatibilidade com detecções antigas/pré-calculadas que
+            # não traziam o campo: ``detected`` só era verdadeiro com
+            # reação observada.
+            reaction_value = bool(app_detection.get("detected"))
+        reaction_observed = bool(reaction_value)
+        normalized_channels = app_detection.get("channels") or {}
+        proxy_detected = bool(reaction_observed) and bool(
+            normalized_channels.get("proxy")
         )
-        vpn_detected = any(
-            "vpn" in str(item).lower()
-            for item in app_detection.get("strong_signals") or []
+        vpn_detected = bool(reaction_observed) and bool(
+            normalized_channels.get("vpn")
         )
 
         result = {
             "protection_detected": protection_detected,
             "proxy_detected": proxy_detected,
             "vpn_detected": vpn_detected,
-            "reaction_observed": bool(
-                app_detection.get("reaction_observed")
-            ),
+            "reaction_observed": reaction_observed,
             "query_only": bool(app_detection.get("query_only")),
             "bypass_successful": bypass_successful,
             "bypass_method": bypass_method if bypass_details else None,

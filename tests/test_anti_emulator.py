@@ -12,6 +12,7 @@ O check tem duas partes distintas:
 from __future__ import annotations
 
 import zipfile
+from unittest import mock
 
 from checks.anti_emulator import AntiEmulatorCheck
 
@@ -314,6 +315,26 @@ class TestEvidenceHelpers:
         res = AntiEmulatorCheck(clean_dm)._classify_death(logcat, None, True)
         assert res is None
 
+    def test_generic_crash_without_emulator_evidence_is_unclassified(
+        self, clean_dm
+    ):
+        """Crash genérico não vira reação anti-emulador só por haver baseline."""
+        logcat = {
+            "available": True,
+            "categories": {},
+            "high_categories": {},
+            "death": {
+                "detected": True,
+                "kind": "crash",
+                "signal": "SIGABRT",
+            },
+            "security_signals": [],
+        }
+        res = AntiEmulatorCheck(clean_dm)._classify_death(
+            logcat, {"available": True, "alive_at_end": True}, False
+        )
+        assert res == "unclassified_death"
+
     def test_threat_lines_from_target(self, clean_dm):
         """Linha do app que acusa detecção de emulador é evidência."""
         logcat = {
@@ -430,6 +451,173 @@ class TestRunAll:
         )
         assert res["device_environment"]["is_emulator"] is False
         assert res["device_is_emulator"] is False
+
+
+class TestDynamicEvidence:
+    """Consulta decisiva é indício; só reação explícita detecta."""
+
+    def _check(self, alive=True, lines=None, payload=None):
+        dm = mock.MagicMock()
+        dm.is_app_alive.return_value = alive
+        dm.logcat_since.return_value = list(lines or [])
+        dm.baseline = None
+        check = AntiEmulatorCheck(dm, mode="bypass")
+        check._device_context_cache = {
+            "is_emulator": False,
+            "evaluated_vectors": ["emulator_props"],
+        }
+
+        def fake_load(session, path, on_message=None, **kwargs):
+            if on_message and payload:
+                on_message({"type": "send", "payload": payload}, None)
+            return mock.MagicMock()
+
+        patches = [
+            mock.patch("checks.anti_emulator.load_script_file", side_effect=fake_load),
+            mock.patch("checks.anti_emulator.load_stealth", return_value=[]),
+            mock.patch("checks.anti_emulator.OBSERVATION_POLL_INTERVAL", 0.0),
+        ]
+        for patch in patches:
+            patch.start()
+        try:
+            result = check.check_emulator_detection_in_app(
+                mock.MagicMock(), window=1, pid=123,
+                package_name="com.example.app", logcat_mark=0,
+            )
+        finally:
+            for patch in patches:
+                patch.stop()
+        return result
+
+    def test_decisive_query_only_is_indicated_not_detected(self):
+        result = self._check(payload={
+            "type": "emulator-detection",
+            "channel": "decisive",
+            "method": "SystemProperties.get",
+            "detail": "ro.kernel.qemu",
+            "kind": "query",
+        })
+        assert result["indicated"] is True
+        assert result["detected"] is False
+        assert result["query_only"] is True
+        assert result["reaction_observed"] is False
+
+    def test_unknown_liveness_is_inconclusive(self):
+        result = self._check(alive=None)
+        assert result["app_alive_at_end"] is None
+        assert result["detected"] is False
+        assert result["observation_status"] == "inconclusive"
+
+    def test_unclassified_death_is_inconclusive(self):
+        result = self._check(alive=False, lines=[])
+        assert result["detected"] is False
+        assert result["death_classification"] == "unclassified_death"
+        assert result["observation_status"] == "inconclusive"
+
+    def test_tls_logcat_does_not_sustain_emulator(self):
+        line = (
+            "10-29 13:00:00.000 123 456 E com.example.app: "
+            "SSLHandshakeException: pinning failed"
+        )
+        result = self._check(lines=[line])
+        assert result["detected"] is False
+
+    def test_emulator_logcat_is_reaction(self):
+        line = (
+            "10-29 13:00:00.000 123 456 E com.example.app: emulator detected"
+        )
+        result = self._check(lines=[line])
+        assert result["detected"] is True
+        assert result["strong_signals"]
+
+
+class TestMaskAdaptation:
+    """Máscara é adaptativa e não injeta perfil de emulador em físico."""
+
+    def test_physical_device_flag_is_false(self, clean_dm):
+        check = AntiEmulatorCheck(clean_dm)
+        replacements = check._script_replacements("mask")
+        assert replacements["__RASPILOT_EMU_DEVICE_IS_EMULATOR__"] == "false"
+        assert check._device_context()["is_emulator"] is False
+
+    def test_avd_flag_is_true(self, avd_dm):
+        check = AntiEmulatorCheck(avd_dm)
+        replacements = check._script_replacements("mask")
+        assert replacements["__RASPILOT_EMU_DEVICE_IS_EMULATOR__"] == "true"
+
+    def test_script_preserves_physical_values(self, clean_dm):
+        from checks.anti_emulator import SPOOF_SCRIPT
+        from script_loader import render_script
+
+        check = AntiEmulatorCheck(clean_dm)
+        replacements = check._script_replacements("mask")
+        assert replacements["__RASPILOT_EMU_ABI__"] != '"x86_64"'
+        assert replacements["__RASPILOT_EMU_BUILD_TYPE__"] == '"user"'
+        with open(SPOOF_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        rendered = render_script(source, replacements)
+        assert "ADAPTIVE_MASK" in rendered
+        assert "PHYSICAL_PROPS" in rendered
+        assert "__RASPILOT_EMU_DEVICE_IS_EMULATOR__" not in rendered
+        assert "'ro.product.cpu.abi': 'x86_64'" not in rendered
+        assert "TYPE: 'userdebug'" not in rendered
+
+    def test_native_and_java_file_coverage_present(self):
+        from checks.anti_emulator import SPOOF_SCRIPT
+
+        with open(SPOOF_SCRIPT, encoding="utf-8") as fh:
+            source = fh.read()
+        for token in (
+            "'stat'", "'lstat'", "'__statx'", "'open'", "'openat'",
+            "'open64'", "'fopen'", "'opendir'",
+            "isFile", "isDirectory", "listFiles",
+            "Os.access", "Os.stat",
+        ):
+            assert token in source, token
+
+
+class _EmuModule:
+    """Módulo fake: devolve uma lista de eventos pré-definida."""
+
+    def __init__(self, evidence, alive=True):
+        self.evidence = evidence
+        self.alive = alive
+
+    def detect(self):
+        return {"available": True, "name": "fake"}
+
+    def run_phase(self, config, window=12, interact=False, **kwargs):
+        return {"ok": True, "run": {
+            "pid": 123, "app_alive_at_end": self.alive,
+            "evidence": self.evidence, "lines": [], "module_ready": True,
+        }, "error": None}
+
+    def scoped_modules_for(self, package_name):
+        return []
+
+
+class TestModuleEvidence:
+    """Só neutralize real conta como máscara."""
+
+    def test_observe_decisive_is_not_masked(self):
+        evidence = [{
+            "kind": "observe", "channel": "emulator:decisive",
+            "method": "SystemProperties.get", "detail": "ro.kernel.qemu",
+        }]
+        check = AntiEmulatorCheck(object(), method="module", xposed=_EmuModule(evidence))
+        result = check.attempt_module_bypass("com.example.app", window=1)
+        assert result["masked_channels"] == []
+        assert result["success"] is None
+
+    def test_neutralize_decisive_is_masked(self):
+        evidence = [{
+            "kind": "neutralize", "channel": "emulator:decisive",
+            "method": "SystemProperties.get", "detail": "ro.kernel.qemu",
+        }]
+        check = AntiEmulatorCheck(object(), method="module", xposed=_EmuModule(evidence))
+        result = check.attempt_module_bypass("com.example.app", window=1)
+        assert result["masked_channels"]
+        assert result["success"] is True
 
 
 class TestScriptReplacements:

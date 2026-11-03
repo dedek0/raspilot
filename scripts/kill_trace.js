@@ -24,6 +24,14 @@ function report(msg) {
     } catch (e) { /* host indisponível */ }
 }
 
+// Ciclo de vida do script: o carregamento NÃO é um kill e não pode ser
+// classificado como auto-destruição do app.
+function reportReady(msg) {
+    try {
+        send({ type: 'raspilot-kill-trace-ready', message: msg });
+    } catch (e) { /* host indisponível */ }
+}
+
 function javaStack() {
     try {
         var JT = Java.use('java.lang.Thread');
@@ -63,8 +71,11 @@ function attachNative(name, describe) {
 }
 
 function installNative() {
-    attachNative('exit', function (args) { return '(' + args[0].toInt32() + ')'; });
-    attachNative('_exit', function (args) { return '(' + args[0].toInt32() + ')'; });
+    ['exit', '_exit', '_Exit', 'exit_group'].forEach(function (name) {
+        attachNative(name, function (args) {
+            return '(' + args[0].toInt32() + ')';
+        });
+    });
     attachNative('abort', null);
     attachNative('kill', function (args) {
         return '(pid=' + args[0].toInt32() + ' sig=' + args[1].toInt32() + ')';
@@ -140,7 +151,7 @@ function installJava() {
 function main() {
     installNative();
     installJava();
-    report('kill-trace carregado');
+    reportReady('kill-trace carregado');
 }
 
 main();

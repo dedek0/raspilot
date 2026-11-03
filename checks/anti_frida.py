@@ -17,14 +17,17 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 from checks.static import vector_view
-from checks.stealth import load_stealth, unload_stealth
+from checks.stealth import (
+    ANTI_FRIDA_BYPASS_SCRIPT,
+    load_stealth,
+    unload_stealth,
+)
 from device_manager import frida_port_replacements
 from logcat_analyzer import (
     analyze_since,
     classify_failure,
     format_detection_signals,
     format_evidence,
-    has_high_confidence,
 )
 from script_loader import (
     enumerate_module_names,
@@ -67,8 +70,36 @@ FRIDA_THREAD_WEAK_NAMES = ("gmain",)
 # Strings que um app anti-frida costuma procurar.
 FRIDA_KEYWORDS = ("frida", "gum-js-loop", "gadget", "libfrida")
 
+# Categorias de logcat que são evidência DESTE vetor. TLS e debug são
+# reações de outros vetores (pinning e anti-debug) e não podem sustentar
+# um veredito de detecção de Frida por si sós.
+FRIDA_LOG_CATEGORIES = ("frida",)
 
-def _contains_token(text: str, term: str) -> bool:
+# Espera após o teardown para capturar kills assíncronos de RASP (o alvo
+# costuma encerrar alguns segundos depois da injeção/remoção dos hooks).
+POST_WINDOW_RECHECK_SECONDS = 3.0
+
+
+def _logcat_frida_signals(logcat: dict, limit: int = 4) -> List[str]:
+    """Sinais de logcat específicos do vetor anti-Frida."""
+    if not isinstance(logcat, dict):
+        return []
+    return format_detection_signals(logcat, FRIDA_LOG_CATEGORIES, limit=limit)
+
+
+def _is_actual_kill(message: str) -> bool:
+    """Distingue um kill real de mensagem de ciclo de vida do kill_trace.
+
+    O ``kill_trace.js`` emite um evento próprio ao carregar. Só um kill
+    com pilha/chamada (``... <- ...``) é evidência de auto-destruição.
+    """
+    text = str(message or "")
+    return "<-" in text or "backtrace" in text.lower()
+
+
+def _contains_token(
+    text: str, term: str, ignore: Optional[str] = None
+) -> bool:
     """Indica se ``term`` aparece em ``text`` como token isolado.
 
     O casamento é por fronteira: o caractere anterior e o posterior
@@ -79,12 +110,17 @@ def _contains_token(text: str, term: str) -> bool:
     Args:
         text: Texto já em minúsculas.
         term: Termo procurado, em minúsculas.
+        ignore: Trecho removido antes da busca (o package name do alvo).
+            Remove a ocorrência do próprio app mesmo quando o termo está
+            isolado no path (ex: ``/data/app/com.example.frida-1``).
 
     Returns:
         True se o termo aparecer isolado no texto.
     """
     if not term:
         return False
+    if ignore:
+        text = text.replace(str(ignore).lower(), "")
     start = 0
     while True:
         idx = text.find(term, start)
@@ -135,6 +171,24 @@ var FRIDA_TOKENS = [
     're.frida.server'
 ];
 
+// Nome do próprio app sob auditoria. Um path do pacote alvo que contém
+// "frida" (ex: /data/app/com.example.frida-1/...) não é detecção.
+var RASPILOT_PACKAGE_NAME = (typeof __RASPILOT_PACKAGE_NAME__ !== 'undefined')
+    ? ('' + __RASPILOT_PACKAGE_NAME__).toLowerCase()
+    : '';
+
+function withoutTargetPackage(lower) {
+    var pkg = RASPILOT_PACKAGE_NAME;
+    if (!pkg) { return lower; }
+    var out = lower;
+    var idx = out.indexOf(pkg);
+    while (idx !== -1) {
+        out = out.substring(0, idx) + out.substring(idx + pkg.length);
+        idx = out.indexOf(pkg);
+    }
+    return out;
+}
+
 function isTokenBoundary(ch) {
     return ch === '' || !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'));
 }
@@ -153,7 +207,7 @@ function containsToken(lower, term) {
 function looksLikeFrida(str) {
     try {
         if (str === null || str === undefined) { return false; }
-        var lower = ('' + str).toLowerCase();
+        var lower = withoutTargetPackage(('' + str).toLowerCase());
         for (var i = 0; i < FRIDA_TOKENS.length; i++) {
             if (containsToken(lower, FRIDA_TOKENS[i])) { return true; }
         }
@@ -319,38 +373,61 @@ try {
 } catch (e) { reportHookError('instalação de memcmp falhou: ' + e); }
 }
 
+// Guarda a implementação anterior de um método antes de substituí-la.
+//
+// O anti-Frida e o anti-hooking são carregados no mesmo processo pela
+// observação combinada. Sem encadear, o segundo script sobrescreve o
+// ``implementation`` do primeiro e uma das camadas deixa de observar
+// (File.exists e Runtime.exec são os casos clássicos).
+function previousImplementation(target) {
+    try {
+        return target.implementation || null;
+    } catch (e) {
+        return null;
+    }
+}
+
 function installJavaHooks() {
     try {
         var File = Java.use('java.io.File');
+        var prevExists = previousImplementation(File.exists);
         File.exists.implementation = function () {
             var path = '' + this.getAbsolutePath();
             if (looksLikeFrida(path)) {
                 reportDetection('File.exists', path);
             }
+            if (prevExists) { return prevExists.call(this); }
             return this.exists();
         };
     } catch (e) { /* Java indisponível */ }
 
     try {
         var Runtime = Java.use('java.lang.Runtime');
-        Runtime.exec.overload('java.lang.String').implementation = function (cmd) {
+        var execString = Runtime.exec.overload('java.lang.String');
+        var execArray = Runtime.exec.overload('[Ljava.lang.String;');
+        var prevExecString = previousImplementation(execString);
+        var prevExecArray = previousImplementation(execArray);
+        execString.implementation = function (cmd) {
             if (looksLikeFrida(cmd)) {
                 reportDetection('Runtime.exec', '' + cmd);
             }
+            if (prevExecString) { return prevExecString.call(this, cmd); }
             return this.exec(cmd);
         };
-        Runtime.exec.overload('[Ljava.lang.String;').implementation = function (cmdArr) {
+        execArray.implementation = function (cmdArr) {
             var joined = '';
             try { joined = cmdArr.join(' '); } catch (e) { joined = '' + cmdArr; }
             if (looksLikeFrida(joined)) {
                 reportDetection('Runtime.exec[]', joined);
             }
+            if (prevExecArray) { return prevExecArray.call(this, cmdArr); }
             return this.exec(cmdArr);
         };
     } catch (e) { /* Java indisponível */ }
 
     try {
         var ProcessBuilder = Java.use('java.lang.ProcessBuilder');
+        var prevStart = previousImplementation(ProcessBuilder.start);
         ProcessBuilder.start.implementation = function () {
             var cmd = this.command();
             var joined = '';
@@ -358,6 +435,7 @@ function installJavaHooks() {
             if (looksLikeFrida(joined)) {
                 reportDetection('ProcessBuilder.start', joined);
             }
+            if (prevStart) { return prevStart.call(this); }
             return this.start();
         };
     } catch (e) { /* Java indisponível */ }
@@ -586,10 +664,14 @@ class AntiFridaCheck:
                 }
 
         evidence: List[str] = []
+        own_package = getattr(self.dm, "last_spawn_package", None)
         try:
             for name in self._enumerate_module_names(sess):
                 lowered = name.lower()
-                if any(_contains_token(lowered, k) for k in FRIDA_KEYWORDS):
+                if any(
+                    _contains_token(lowered, k, ignore=own_package)
+                    for k in FRIDA_KEYWORDS
+                ):
                     evidence.append(name)
         except Exception as exc:
             return {
@@ -711,6 +793,9 @@ class AntiFridaCheck:
             ``death_classification``, ``baseline`` e ``logcat``.
         """
         found: List[str] = []
+        neutralized: List[str] = []
+        bypass_logs: List[str] = []
+        script_errors: List[str] = []
         script = None
         java_script = None
         kill_script = None
@@ -732,10 +817,39 @@ class AntiFridaCheck:
                         )
                         return
                     if payload.get("type") == "app-kill":
-                        entry = "app_kill: " + payload.get("message", "")
+                        text = str(payload.get("message") or "")
+                        # O prelúdio do kill_trace deixou de usar
+                        # ``app-kill``; ainda assim, só um kill com
+                        # chamada/pilha é evidência de auto-destruição.
+                        if not _is_actual_kill(text):
+                            logger.debug("Evento de kill_trace sem pilha ignorado: %s", text)
+                            return
+                        entry = "app_kill: " + text
                         if entry not in found:
                             found.append(entry)
                             logger.info("App encerrou via kill trace -> %s", entry)
+                        return
+                    if payload.get("type") == "bypass-evidence":
+                        text = str(payload.get("message") or payload.get("detail") or "")
+                        if text and text not in neutralized:
+                            neutralized.append(text)
+                        return
+                    if payload.get("type") == "raspilot-bypass":
+                        text = str(payload.get("message") or "")
+                        if text and text not in bypass_logs:
+                            bypass_logs.append(text)
+                        return
+                    if payload.get("type") in (
+                        "raspilot-script-error", "frida-detection-error"
+                    ):
+                        text = str(payload.get("message") or "")
+                        if text and text not in script_errors:
+                            script_errors.append(text)
+                        return
+                    if payload.get("type") == "raspilot-kill-trace-ready":
+                        # Ciclo de vida do script de diagnóstico: o
+                        # carregamento não é um kill.
+                        logger.debug("kill_trace carregado: %s", payload.get("message"))
                         return
                     if payload.get("type") != "frida-detection":
                         # Mensagens de ciclo de vida do prelude
@@ -836,40 +950,66 @@ class AntiFridaCheck:
                     logger.debug("Falha ao capturar morte na falha de script", exc_info=True)
 
             found: List[str] = []
-            if failure.get("is_rasp"):
-                found.extend(
-                    format_detection_signals(
-                        logcat, ("root", "frida", "debug", "integrity"), limit=4
+            kind = str(failure.get("kind", "unknown"))
+            agent_terminated = bool(
+                logcat.get("agent_terminated") or kind == "rasp_agent_terminated"
+            )
+            # Só evidência específica de Frida sustenta detecção. TLS,
+            # debug e root pertencem a outros vetores.
+            frida_signals = _logcat_frida_signals(logcat)
+            if frida_signals and not agent_terminated:
+                found.extend(frida_signals)
+                if app_alive is False:
+                    found.append(
+                        "app_terminated: sessão encerrada durante o carregamento "
+                        "(reação do RASP)"
                     )
-                )
-                for item in logcat.get("security_signals", []) or []:
-                    if isinstance(item, dict) and item.get("category") == "frida_agent_crash":
-                        found.append(f"frida_agent_crash: {item.get('line', '')}")
-                        break
-                found.append(
-                    "app_terminated: sessão encerrada durante o carregamento "
-                    "(reação do RASP)"
-                )
-                if death_cause:
-                    found.append(f"app_kill_external: {death_cause.get('summary', '?')}")
+                    if death_cause:
+                        found.append(
+                            f"app_kill_external: {death_cause.get('summary', '?')}"
+                        )
                 return {
                     "detection_methods_found": found,
                     "vulnerable": False,
                     "app_alive_at_end": app_alive,
                     "observed": True,
-                    "observation_status": "rasp_reaction",
+                    "observation_status": (
+                        "rasp_reaction" if app_alive is False else "ok"
+                    ),
                     "death_cause": death_cause,
-                    "death_classification": "rasp_reaction",
+                    "death_classification": (
+                        "rasp_reaction" if app_alive is False else None
+                    ),
                     "baseline": baseline,
                     "logcat": logcat,
                     "logcat_evidence": format_evidence(logcat),
                     "details": (
-                        "Sessão encerrada durante o carregamento com evidência de "
-                        "segurança no logcat — reação do RASP"
+                        "Sessão encerrada durante o carregamento com evidência "
+                        "específica de detecção de Frida"
                     ),
                 }
 
-            kind = str(failure.get("kind", "unknown"))
+            if agent_terminated:
+                # Agente derrubado dentro do processo: falha da
+                # instrumentação, não reação do app.
+                return {
+                    "detection_methods_found": [],
+                    "vulnerable": None,
+                    "app_alive_at_end": app_alive,
+                    "observed": False,
+                    "observation_status": "inconclusive",
+                    "death_cause": death_cause,
+                    "death_classification": "agent_terminated",
+                    "baseline": baseline,
+                    "logcat": logcat,
+                    "logcat_evidence": format_evidence(logcat),
+                    "session_unsafe": True,
+                    "error": (
+                        "o agente de instrumentação terminou dentro do processo "
+                        "alvo; a observação é inconclusiva"
+                    ),
+                }
+
             status = "error" if kind in ("unknown", "unknown_death") else kind
             if kind == "start_timeout":
                 error = (
@@ -921,9 +1061,11 @@ class AntiFridaCheck:
         baseline_healthy = bool(
             baseline and baseline.get("available") and baseline.get("alive_at_end") is True
         )
-        # Rechecagem: o app pode ter morrido depois da janela (ex: durante
-        # o carregamento Java que estourou timeout).
+        # Rechecagem tardia: reações de RASP costumam ser assíncronas e
+        # podem encerrar o processo alguns segundos depois da janela
+        # (inclusive após o teardown dos scripts).
         if died_after is None and pid is not None:
+            time.sleep(max(0.0, POST_WINDOW_RECHECK_SECONDS))
             try:
                 if self.dm.is_app_alive(pid) is False:
                     died_after = max(1, int(window))
@@ -939,30 +1081,18 @@ class AntiFridaCheck:
         # Evidências de segurança vistas apenas no logcat (sem hooks).
         # Uma linha por categoria, para não inflar o resultado com um
         # stack trace inteiro do agente.
-        for entry in format_detection_signals(
-            logcat, ("root", "frida", "debug", "integrity"), limit=4
-        ):
+        for entry in _logcat_frida_signals(logcat):
             if entry not in found:
                 found.append(entry)
         if logcat.get("agent_terminated"):
             # O agente Frida foi derrubado dentro do processo (stack em
             # runtime.cc). Isso é falha da instrumentação, não prova de
             # que o app detectou o Frida: a observação fica inconclusiva.
-            agent_line = None
-            for item in logcat.get("security_signals", []) or []:
-                if isinstance(item, dict) and item.get("category") == "frida_agent_crash":
-                    agent_line = f"frida_agent_crash: {item.get('line', '')}"
-                    break
-            if app_alive:
-                observation_status = "error"
-                error = (
-                    "o agente de instrumentação terminou dentro do processo "
-                    "alvo; a observação é inconclusiva"
-                )
-                if agent_line:
-                    found.append(agent_line)
-            elif agent_line:
-                found.append(agent_line)
+            observation_status = "inconclusive"
+            error = (
+                "o agente de instrumentação terminou dentro do processo "
+                "alvo; a observação é inconclusiva"
+            )
 
         if app_alive and self.no_java and not found:
             observation_status = "native_only"
@@ -985,10 +1115,19 @@ class AntiFridaCheck:
             except Exception:
                 logger.debug("Falha ao capturar causa da morte", exc_info=True)
             logcat_death = logcat.get("death") or {}
-            logcat_rasp = has_high_confidence(logcat)
+            logcat_rasp = bool(_logcat_frida_signals(logcat))
             kill_traced = any(item.startswith("app_kill") for item in found)
+            agent_terminated = bool(logcat.get("agent_terminated"))
 
-            if kill_traced:
+            if agent_terminated:
+                # Falha da instrumentação, não "proteção resistiu".
+                death_classification = "agent_terminated"
+                observation_status = "inconclusive"
+                error = (
+                    "o agente de instrumentação terminou dentro do processo "
+                    "alvo; não é possível atribuir a morte ao RASP"
+                )
+            elif kill_traced:
                 death_classification = "rasp_kill"
             elif baseline_died:
                 # O app já morre sozinho sem instrumentação. Não dá para
@@ -1128,11 +1267,14 @@ class AntiFridaCheck:
         detection_signals: List[str] = []
         script_errors: List[str] = []
         stealth_loaded: List[tuple] = []
+        stealth_missing: List[str] = []
         session = None
         pid: Optional[int] = None
         resumed = False
         error: Optional[str] = None
+        java_load_error: Optional[str] = None
         kill_script = None
+        java_bypass_script = None
         logcat_mark = None
         try:
             marker = getattr(self.dm, "logcat_mark", None)
@@ -1151,9 +1293,23 @@ class AntiFridaCheck:
                 elif ptype == "raspilot-neutralized" and text:
                     if text not in neutralized:
                         neutralized.append(text)
+                elif ptype == "bypass-evidence" and text:
+                    # Evidência real de ação exercitada e neutralizada
+                    # (mesmo contrato usado pelo bypass anti-hook).
+                    if text not in neutralized:
+                        neutralized.append(text)
                 elif ptype == "frida-detection" and text:
                     if text not in detection_signals:
                         detection_signals.append(text)
+                elif ptype == "app-kill":
+                    if _is_actual_kill(text):
+                        entry = "app_kill: " + text
+                        if entry not in bypass_logs:
+                            bypass_logs.append(entry)
+                    else:
+                        logger.debug("Evento de kill_trace sem pilha ignorado: %s", text)
+                elif ptype == "raspilot-kill-trace-ready":
+                    logger.debug("kill_trace carregado no bypass: %s", text)
                 elif ptype in ("frida-detection-error", "raspilot-script-error"):
                     if text:
                         script_errors.append(text)
@@ -1170,11 +1326,31 @@ class AntiFridaCheck:
                 include_proc_filter=True,
                 load_native_frida=True,
             )
-            # Um único script de observação de reação: se o app tentar se
-            # matar, o kill_trace registra; a evasão deve impedir a morte.
+            # ``load_stealth`` devolve explicitamente as camadas que
+            # falharam. Uma camada ausente não pode ser confundida com
+            # "app sobreviveu porque a evasão funcionou".
+            stealth_missing = list(getattr(stealth_loaded, "missing", []) or [])
             self.dm.resume_app()
             resumed = True
             if not self.no_java:
+                # Fase Java da evasão, depois do resume e com a bridge:
+                # sem esta carga, File.exists/Runtime.exec/ProcessBuilder
+                # do bypass nunca eram instalados.
+                try:
+                    java_bypass_script = load_script_file(
+                        session,
+                        ANTI_FRIDA_BYPASS_SCRIPT,
+                        on_message=on_message,
+                        replacements=self._script_replacements(java_only=True),
+                        with_java_bridge=True,
+                        name="raspilot-frida-bypass-java",
+                        load_timeout=5.0,
+                    )
+                except Exception as exc:
+                    java_load_error = str(exc)
+                    logger.warning(
+                        "Hooks Java do bypass anti-Frida não carregaram: %s", exc
+                    )
                 try:
                     kill_script = load_script_file(
                         session,
@@ -1213,8 +1389,21 @@ class AntiFridaCheck:
                     safe_unload(kill_script)
             except Exception:
                 logger.debug("Falha ao descarregar kill_trace", exc_info=True)
+            safe_unload(java_bypass_script)
             unload_stealth(stealth_loaded)
             safe_detach(session)
+
+        # Rechecagem tardia após o teardown: RASP pode matar o processo
+        # alguns segundos depois da injeção, já com os hooks removidos.
+        if app_alive is not False and pid is not None:
+            time.sleep(max(0.0, POST_WINDOW_RECHECK_SECONDS))
+            try:
+                rechecked = self.dm.is_app_alive(pid)
+                if rechecked is False:
+                    app_alive = False
+                    logger.info("Processo %s morreu após o bypass", pid)
+            except Exception:
+                logger.debug("Falha na rechecagem de vida do bypass", exc_info=True)
 
         logcat = {}
         if logcat_mark is not None:
@@ -1223,34 +1412,64 @@ class AntiFridaCheck:
             except Exception:
                 logger.debug("Falha ao correlacionar logcat no bypass", exc_info=True)
 
-        logcat_rasp = bool(
-            (logcat.get("failure") or {}).get("is_rasp")
-            if isinstance(logcat.get("failure"), dict)
-            else logcat.get("is_rasp")
+        failure = classify_failure(logcat, self._baseline()) if logcat else {}
+        logcat_rasp = bool(_logcat_frida_signals(logcat))
+        agent_terminated = bool(
+            logcat.get("agent_terminated")
+            or failure.get("kind") == "rasp_agent_terminated"
         )
         instrumentation_issue = bool(
             logcat.get("instrumentation_kill")
-            or logcat.get("agent_terminated")
+            or agent_terminated
+            or failure.get("kind") in ("start_timeout", "instrumentation_crash")
+        )
+        # Self-reports de instalação provam que a instrumentação está
+        # ativa; são evidência de bypass exercitado, mas nunca substituem
+        # uma neutralização/detecção concreta.
+        installed_hook = any(
+            marker in log
+            for log in bypass_logs
+            for marker in ("hookado", "substituído", "instalado")
+        )
+        evidence = (
+            bool(neutralized)
+            or bool(detection_signals)
+            or installed_hook
         )
         if error:
             success = None
             reason = f"bypass anti-Frida: {error}"
         elif app_alive is False:
             success = False
-            reason = "app encerrou durante o bypass: a proteção resistiu à evasão"
+            reason = (
+                "app encerrou durante o bypass: a proteção resistiu à evasão"
+            )
         elif instrumentation_issue:
             success = None
-            reason = "a instrumentação caiu durante o bypass; resultado inconclusivo"
+            reason = (
+                "a instrumentação caiu durante o bypass; resultado inconclusivo"
+            )
         elif logcat_rasp:
             success = False
-            reason = "logcat registrou reação de RASP durante o bypass"
-        elif app_alive is True:
-            # "App vivo" sozinho não prova que a evasão foi instalada:
-            # sem nenhuma camada de stealth carregada e sem evidência de
-            # neutralização/detecção, o resultado é inconclusivo.
-            evidence = bool(stealth_loaded) or bool(neutralized) or bool(
-                detection_signals
+            reason = "logcat registrou reação de RASP específica de Frida"
+        elif java_load_error:
+            success = None
+            reason = (
+                "camada Java do bypass não carregou; resultado inconclusivo"
             )
+        elif script_errors and not evidence:
+            success = None
+            reason = (
+                "erros de script impediram confirmar a evasão; resultado "
+                f"inconclusivo: {'; '.join(script_errors[:3])}"
+            )
+        elif stealth_missing:
+            success = None
+            reason = (
+                "camadas de stealth não carregaram; a evasão está incompleta: "
+                + ", ".join(stealth_missing)
+            )
+        elif app_alive is True:
             if evidence:
                 success = True
                 reason = (
@@ -1260,8 +1479,8 @@ class AntiFridaCheck:
             else:
                 success = None
                 reason = (
-                    "bypass não exercitado: nenhuma camada de stealth "
-                    "carregada e nenhuma evidência de neutralização/detecção"
+                    "bypass não exercitado: nenhuma neutralização, detecção "
+                    "ou gancho instalado foi observado"
                 )
         else:
             success = None
@@ -1274,10 +1493,12 @@ class AntiFridaCheck:
             "stealth_loaded": [
                 os.path.basename(path) for path, _ in stealth_loaded
             ],
+            "stealth_missing": stealth_missing,
             "neutralized": neutralized,
             "bypass_logs": bypass_logs,
             "detection_signals": detection_signals,
             "script_errors": script_errors,
+            "java_load_error": java_load_error,
             "logcat": logcat,
             "details": reason,
             "timestamp": _now_iso(),

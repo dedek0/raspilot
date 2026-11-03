@@ -28,7 +28,6 @@ from logcat_analyzer import (
     classify_failure,
     format_detection_signals,
     format_evidence,
-    has_high_confidence,
 )
 from script_loader import (
     load_java_bundle_files,
@@ -55,10 +54,27 @@ OBSERVATION_POLL_INTERVAL = 1.0
 
 
 # Categorias de logcat aceitas como evidência de detecção em cada check.
-# "root" e "emulator" não são evidência de Frida nem de hooking: são
-# checagens de ambiente, e o app as faz por conta própria.
-FRIDA_CATEGORIES = ("frida", "debug")
-HOOK_CATEGORIES = ("hooking", "debug")
+# Cada vetor só aceita a própria categoria: TLS (pinning), debug
+# (anti-debug), root e emulador são reações de outros vetores e não
+# podem, sozinhas, sustentar um veredito de Frida/hooking.
+FRIDA_CATEGORIES = ("frida",)
+HOOK_CATEGORIES = ("hooking",)
+
+# Espera após o teardown para capturar kills assíncronos de RASP.
+POST_WINDOW_RECHECK_SECONDS = 3.0
+
+
+def _signal_entries(logcat: dict, categories, limit: int = 4) -> List[str]:
+    """Sinais de logcat específicos de um vetor."""
+    if not isinstance(logcat, dict):
+        return []
+    return format_detection_signals(logcat, categories, limit=limit)
+
+
+def _is_actual_kill(message: str) -> bool:
+    """Só um kill com chamada/pilha é evidência de auto-destruição."""
+    text = str(message or "")
+    return "<-" in text or "backtrace" in text.lower()
 
 # Tempo máximo de carga dos scripts Java. A carga da bridge é dominada
 # pela inicialização do runtime Java no processo alvo e pela varredura de
@@ -120,7 +136,8 @@ def _frida_detection(
     neutralized_actions: Optional[List[str]] = None,
 ) -> dict:
     """Consolida o resultado anti-Frida a partir dos sinais coletados."""
-    for entry in format_detection_signals(logcat, FRIDA_CATEGORIES, limit=4):
+    frida_signals = _signal_entries(logcat, FRIDA_CATEGORIES)
+    for entry in frida_signals:
         if entry not in found:
             found.append(entry)
     agent_crash = _agent_terminated(logcat)
@@ -163,11 +180,17 @@ def _frida_detection(
 
     if not app_alive:
         logcat_death = logcat.get("death") or {}
-        logcat_rasp = has_high_confidence(logcat) or bool(
-            logcat.get("vendor_signals")
-        )
+        logcat_rasp = bool(frida_signals)
         kill_traced = any(item.startswith("app_kill") for item in found)
-        if kill_traced:
+        if _agent_terminated(logcat):
+            # Falha da instrumentação: não é "proteção resistiu".
+            death_classification = "agent_terminated"
+            observation_status = "inconclusive"
+            error = (
+                "o agente de instrumentação terminou dentro do processo "
+                "alvo; não é possível atribuir a morte ao RASP"
+            )
+        elif kill_traced:
             death_classification = "rasp_kill"
         elif baseline_died:
             death_classification = "baseline_death"
@@ -176,7 +199,7 @@ def _frida_detection(
                 "app encerrou no baseline sem instrumentação; não é possível "
                 "isolar uma reação ao Frida"
             )
-        elif logcat_rasp or _agent_terminated(logcat):
+        elif logcat_rasp:
             death_classification = "rasp_reaction"
         elif logcat.get("instrumentation_kill"):
             death_classification = "start_timeout"
@@ -274,7 +297,8 @@ def _hooking_detection(
         bucket = weak if method in WEAK_DETECTION_METHODS else strong
         bucket.append(entry)
 
-    for entry in format_detection_signals(logcat, HOOK_CATEGORIES, limit=4):
+    hook_log_signals = _signal_entries(logcat, HOOK_CATEGORIES)
+    for entry in hook_log_signals:
         method, _, detail = entry.partition(": ")
         add_signal(method, detail)
     # frida_agent_crash é uma falha da instrumentação/Frida, não uma
@@ -309,18 +333,18 @@ def _hooking_detection(
 
     if not app_alive:
         logcat_death = logcat.get("death") or {}
-        logcat_rasp = has_high_confidence(logcat) or bool(
-            logcat.get("vendor_signals")
-        )
-        hook_logcat = any(
-            isinstance(item, dict)
-            and item.get("category") == "hooking"
-            and item.get("confidence") == "high"
-            for item in logcat.get("security_signals", []) or []
-        )
-        hook_specific = bool(strong) or hook_logcat
+        logcat_rasp = bool(hook_log_signals)
+        hook_specific = bool(strong) or logcat_rasp
         kill_traced = any(item.startswith("app_kill") for item in strong)
-        if kill_traced:
+        if _agent_terminated(logcat):
+            # Falha da instrumentação: não é proteção anti-hook.
+            death_classification = "agent_terminated"
+            observation_status = "inconclusive"
+            error = (
+                "o agente de instrumentação terminou dentro do processo "
+                "alvo; não é possível atribuir a morte ao anti-hook"
+            )
+        elif kill_traced:
             death_classification = "rasp_kill"
         elif baseline_died:
             death_classification = "baseline_death"
@@ -483,10 +507,22 @@ def run_combined_observation(
                     bucket.append(entry)
                 return
             if ptype == "app-kill":
-                entry = "app_kill: " + payload.get("message", "")
+                text = str(payload.get("message") or "")
+                if not _is_actual_kill(text):
+                    logger.debug("Evento de kill_trace sem pilha ignorado: %s", text)
+                    return
+                entry = "app_kill: " + text
                 for target in (frida_found, hook_strong):
                     if entry not in target:
                         target.append(entry)
+                return
+            if ptype == "raspilot-kill-trace-ready":
+                logger.debug("kill_trace carregado: %s", payload.get("message"))
+                return
+            if ptype == "bypass-evidence":
+                msg = str(payload.get("message") or "")
+                if msg and msg not in neutralized_actions:
+                    neutralized_actions.append(msg)
                 return
             if ptype in ("frida-detection-error", "hook-detection-error"):
                 logger.debug("Hook de observação não instalou: %s", payload.get("message"))
@@ -614,6 +650,7 @@ def run_combined_observation(
                 logger.debug("Falha no resume de emergência", exc_info=True)
 
     if died_after is None and pid is not None:
+        time.sleep(max(0.0, POST_WINDOW_RECHECK_SECONDS))
         try:
             if dm.is_app_alive(pid) is False:
                 died_after = max(1, int(window))
@@ -728,6 +765,7 @@ def run_combined_bypass(
     java_hook = None
     died_after: Optional[int] = None
     pid: Optional[int] = None
+    resumed = False
     logcat_mark = get_logcat_mark(dm)
 
     def on_message(message, data):  # noqa: ANN001 - assinatura frida
@@ -735,10 +773,22 @@ def run_combined_bypass(
             payload = message.get("payload", {})
             ptype = payload.get("type")
             if ptype == "app-kill":
-                msg = "app-kill: " + payload.get("message", "")
+                text = str(payload.get("message") or "")
+                if not _is_actual_kill(text):
+                    logger.debug("Evento de kill_trace sem pilha ignorado: %s", text)
+                    return
+                msg = "app-kill: " + text
                 for target in (hook_logs, ssl_logs):
                     if msg not in target:
                         target.append(msg)
+                return
+            if ptype == "raspilot-kill-trace-ready":
+                logger.debug("kill_trace carregado: %s", payload.get("message"))
+                return
+            if ptype == "raspilot-bypass":
+                msg = payload.get("message", "")
+                if msg and msg not in hook_logs:
+                    hook_logs.append(msg)
                 return
             if ptype == "bypass-evidence":
                 # Evidência real: a checagem do app foi exercitada e o
@@ -852,6 +902,7 @@ def run_combined_bypass(
                 with_java_bridge=False, load_timeout=3.0,
             )
         dm.resume_app()
+        resumed = True
         pid = dm.last_spawn_pid or dm.get_app_pid(package_name)
 
         if not no_java:
@@ -913,11 +964,26 @@ def run_combined_bypass(
         for target in (hook_logs, ssl_logs):
             target.append(f"[script-error] {exc}")
     finally:
+        if not resumed and session is not None:
+            # Um erro antes do resume não pode deixar o spawn suspenso.
+            try:
+                dm.resume_app()
+            except Exception:
+                logger.debug("Falha no resume de emergência do bypass", exc_info=True)
         for script in (native_hook, native_ssl, proc_script, java_hook):
             safe_unload(script)
         unload_stealth(stealth_loaded)
         if session is not None:
             safe_detach(session)
+
+    # Rechecagem tardia após o teardown.
+    if died_after is None and pid is not None:
+        time.sleep(max(0.0, POST_WINDOW_RECHECK_SECONDS))
+        try:
+            if dm.is_app_alive(pid) is False:
+                died_after = max(1, int(window))
+        except Exception:
+            logger.debug("Falha na rechecagem de vida do bypass", exc_info=True)
 
     # O PID é mantido mesmo quando o app morreu: sem ele, a correlação com
     # o logcat passa a depender apenas do package name e a mesma linha

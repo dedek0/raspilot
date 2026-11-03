@@ -79,6 +79,29 @@ HIGH_CONFIDENCE_PATTERNS = {
         r"trust anchor|trust manager)\b",
         re.I,
     ),
+    # Reação explícita de proxy/VPN. Termos genéricos ("proxy", "vpn")
+    # continuam de baixa confiança: aparecem em mensagens de rede comuns.
+    "proxy": re.compile(
+        r"\b(proxy detected|detected proxy|proxy detection|untrusted proxy|"
+        r"proxy is not allowed|proxy not allowed|transparent proxy|"
+        r"mitm proxy|network proxy detected)\b",
+        re.I,
+    ),
+    "vpn": re.compile(
+        r"\b(vpn detected|detected vpn|vpn detection|"
+        r"vpn is not allowed|vpn not allowed|vpn connection detected)\b",
+        re.I,
+    ),
+    # Reação explícita de anti-emulador. "emulator" sozinho segue como
+    # contexto de baixa confiança.
+    "emulator": re.compile(
+        r"\b(emulator detected|detected emulator|detecting emulator|"
+        r"emulator build|emulatorbuild|is an emulator|"
+        r"virtual environment|virtualenv|"
+        r"dexguardemulatordetected|googleemulatordetected|"
+        r"emulatorabidetected|emulatorfound|isprobablyanemulator)\b",
+        re.I,
+    ),
 }
 
 # Classes de TLS comuns aparecem em logs de inicialização sem qualquer
@@ -166,7 +189,10 @@ SECURITY_PATTERNS = {
 # Categorias que, isoladamente, indicam que o app reagiu a uma ameaça.
 # TLS é tratado separadamente (é sintoma de pinning, não necessariamente
 # reação do RASP).
-RASP_CATEGORIES = ("root", "frida", "hooking", "emulator", "debug", "integrity")
+RASP_CATEGORIES = (
+    "root", "frida", "hooking", "emulator", "debug", "integrity",
+    "proxy", "vpn",
+)
 
 # Categorias de confiança alta — as únicas que sustentam um veredito.
 HIGH_CONFIDENCE_CATEGORIES = tuple(
@@ -802,20 +828,68 @@ def format_detection_signals(
     return output
 
 
-def has_high_confidence(analysis: Dict[str, object]) -> bool:
-    """Indica se a análise contém alguma categoria de confiança alta.
+def high_categories_for(
+    analysis: Dict[str, object],
+    allowed_categories: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Lista as categorias de confiança alta presentes na análise.
+
+    A lista devolvida usa o nome-base da categoria (``frida``, ``tls``,
+    ``proxy``...). ``allowed_categories`` restringe o resultado às
+    categorias que o vetor em análise aceita como evidência própria: uma
+    falha de TLS ou uma linha anti-Frida não pode sustentar, por
+    exemplo, um veredito de proxy/VPN.
+
+    Args:
+        analysis: Resultado de :func:`analyze_logcat`.
+        allowed_categories: Categorias aceitas pelo vetor (opcional).
+            Quando ``None``, todas as categorias de confiança alta valem.
+
+    Returns:
+        Lista de nomes-base de categoria, sem repetição.
+    """
+    names: List[str] = []
+    high = analysis.get("high_categories")
+    if isinstance(high, dict) and high:
+        names = [str(name) for name, count in high.items() if count]
+    else:
+        # Compatibilidade com análises antigas/dublês que só preenchem
+        # o mapa legado ``categories``. As chaves podem vir como
+        # ``frida`` ou ``high:frida``.
+        categories = analysis.get("categories") or {}
+        if isinstance(categories, dict):
+            for category in HIGH_CONFIDENCE_CATEGORIES:
+                if category in categories:
+                    names.append(category.split(":", 1)[-1])
+    ordered: List[str] = []
+    for name in names:
+        base = name.split(":", 1)[-1]
+        if base not in ordered:
+            ordered.append(base)
+    if allowed_categories is not None:
+        allowed = {str(item).split(":", 1)[-1] for item in allowed_categories}
+        ordered = [name for name in ordered if name in allowed]
+    return ordered
+
+
+def has_high_confidence(
+    analysis: Dict[str, object],
+    allowed_categories: Optional[Sequence[str]] = None,
+) -> bool:
+    """Indica se a análise contém categoria de confiança alta aceita.
 
     A análise atual expõe ``high_categories``. O fallback para
     ``categories`` mantém compatibilidade com análises antigas e com
     dublês de teste que só preenchem o mapa legado.
+
+    Args:
+        analysis: Resultado de :func:`analyze_logcat`.
+        allowed_categories: Quando informado, só estas categorias-base
+            contam (ex: ``("proxy", "vpn")`` para o anti-proxy). Sem o
+            filtro, qualquer categoria de confiança alta conta — o
+            comportamento histórico usado por :func:`classify_failure`.
     """
-    high = analysis.get("high_categories")
-    if isinstance(high, dict):
-        return bool(high)
-    categories = analysis.get("categories") or {}
-    return any(
-        category in categories for category in HIGH_CONFIDENCE_CATEGORIES
-    )
+    return bool(high_categories_for(analysis, allowed_categories))
 
 
 def classify_failure(

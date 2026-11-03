@@ -3,34 +3,52 @@
  *
  * Filtra as leituras de /proc que apps RASP usam para detectar
  * instrumentação, escondendo os artefatos do próprio Frida:
- *   - /proc/.../maps: remove linhas de libs de hook (frida, xposed,
+ *   - /proc/.../maps: neutraliza linhas de libs de hook (frida, xposed,
  *     lsposed, gadget, gum-js...)
  *   - /proc/.../status: zera TracerPid (anti-ptrace)
  *   - /proc/net/tcp(6): remove as linhas das portas Frida 27042/27043
  *     (port-scan via /proc, comum em anti-frida)
+ *   - /proc/net/unix: neutraliza sockets de loader/agente
  *   - /proc/.../task/.../comm e /proc/.../comm: oculta nomes de threads
  *     de hook (ex: gum-js-loop)
+ *   - readlink de /proc/self/fd e /proc/self/map_files: reescreve o
+ *     alvo quando ele aponta para loader/agente
  *
- * Implementado via rastreio de fds/FILE* em open/openat/fopen e filtro
- * do conteúdo em read/fgets. Módulo de leitura (não bloqueia paths);
- * o bloqueio de paths de frameworks fica no anti_hooking_bypass.js.
- * É observatório no host: reporta cada neutralização via
- * type 'raspilot-hooking-bypass' (vira evidência de bypass).
+ * Implementado via rastreio compartilhado de fds, streams FILE e DIR em
+ * open/openat/open64/fopen/fdopen/opendir/dup/fcntl e filtro do conteúdo
+ * em read/pread/readv/preadv/fgets/readdir. Módulo de leitura (não
+ * bloqueia paths comuns); o bloqueio de paths de frameworks fica no
+ * anti_hooking_bypass.js. É observatório no host: reporta cada
+ * neutralização via type 'raspilot-hooking-bypass' (vira evidência de
+ * bypass).
+ *
+ * Java FileChannel/FileInputStream não precisam de hook Java: as leituras
+ * de NIO/IO terminam em read(2)/pread(2)/readv(2), cobertas aqui.
  *
  * Marca: RASPilot — Piloto Automático de Auditoria RASP para Android.
  */
 
 'use strict';
 
-// fd/FILE* abertos de arquivos de /proc tratados (kind: maps|status|net|comm).
+// Tabelas compartilhadas entre a camada libc e a camada syscall. Manter
+// uma única tabela evita que um fd aberto por syscall(openat) fique
+// invisível para read() (e vice-versa).
 var fdKind = {};
 var fpKind = {};
-var rawFdKind = {};
+var dirKind = {};
 var SYSCALL_NR = null;
 if (Process.arch === 'arm64') {
-    SYSCALL_NR = { read: 63, openat: 56, close: 57, readlinkat: 78, ptrace: 117 };
+    SYSCALL_NR = {
+        read: 63, openat: 56, close: 57, pread64: 67, readv: 65,
+        preadv: 69, readlinkat: 78, newfstatat: 79, statx: 291,
+        ptrace: 117
+    };
 } else if (Process.arch === 'x64') {
-    SYSCALL_NR = { read: 0, openat: 257, close: 3, readlinkat: 267, ptrace: 101 };
+    SYSCALL_NR = {
+        read: 0, open: 2, close: 3, pread64: 17, readv: 19,
+        openat: 257, newfstatat: 262, readlinkat: 267, statx: 332,
+        preadv: 295, ptrace: 101
+    };
 }
 
 function report(msg) {
@@ -79,40 +97,86 @@ function containsToken(lower, term) {
     return false;
 }
 
+var HOOK_KEYWORDS = [
+    'frida', 'libfrida', 'xposed', 'lsposed', 'lspd', 'edxposed',
+    'substrate', 'sandhook', 'yahfa', 'lsplant', 'whale', 'dobby',
+    'riru', 'zygisk', 'gadget', 'gum-js', 'linjector', 'andhook',
+    'shadowhook', 'libloader64_v8', 'libloader32_v7', 'lloader'
+];
+
 function matchesHookFramework(str) {
     try {
         if (str === null || str === undefined) { return false; }
         var lower = ('' + str).toLowerCase();
-        var keywords = [
-            'frida', 'libfrida', 'xposed', 'lsposed', 'lspd', 'edxposed',
-            'substrate', 'sandhook', 'yahfa', 'lsplant', 'whale', 'dobby',
-            'riru', 'zygisk', 'gadget', 'gum-js', 'linjector', 'andhook',
-            'shadowhook', 'libloader64_v8', 'libloader32_v7'
-        ];
-        for (var i = 0; i < keywords.length; i++) {
-            if (containsToken(lower, keywords[i])) { return true; }
+        for (var i = 0; i < HOOK_KEYWORDS.length; i++) {
+            if (containsToken(lower, HOOK_KEYWORDS[i])) { return true; }
         }
     } catch (e) { /* best-effort */ }
     return false;
 }
 
-// 'maps' | 'status' | 'net' | 'comm' | null (não é /proc tratável).
+function repeatChar(ch, count) {
+    var out = '';
+    for (var i = 0; i < count; i++) { out += ch; }
+    return out;
+}
+
+// Substitui marcadores por 'x' mantendo exatamente o mesmo comprimento.
+// Usado em linhas de maps/net/readlink: nenhum buffer encolhe e nenhuma
+// linha some, então o arquivo continua com o mesmo tamanho e estrutura.
+function maskMarkers(text) {
+    var out = '' + text;
+    try {
+        var lower = out.toLowerCase();
+        for (var i = 0; i < HOOK_KEYWORDS.length; i++) {
+            var term = HOOK_KEYWORDS[i];
+            var idx = lower.indexOf(term);
+            while (idx !== -1) {
+                var before = idx === 0 ? '' : lower.charAt(idx - 1);
+                var after = lower.charAt(idx + term.length);
+                if (isTokenBoundary(before) && isTokenBoundary(after)) {
+                    out = out.substring(0, idx) +
+                        repeatChar('x', term.length) +
+                        out.substring(idx + term.length);
+                    lower = out.toLowerCase();
+                }
+                idx = lower.indexOf(term, idx + term.length);
+            }
+        }
+    } catch (e) { /* best-effort */ }
+    return out;
+}
+
+// 'maps' | 'status' | 'net' | 'unix' | 'comm' | null (não é /proc tratável).
 function classifyProcPath(path) {
     try {
         var p = '' + path;
         if (p.indexOf('/proc/') !== 0) { return null; }
         if (p.indexOf('maps') !== -1) { return 'maps'; }
         if (p.indexOf('status') !== -1) { return 'status'; }
+        if (p.indexOf('/net/unix') !== -1) { return 'unix'; }
         if (p.indexOf('/net/tcp') !== -1) { return 'net'; }
         if (p.indexOf('/comm') !== -1) { return 'comm'; }
     } catch (e) { /* best-effort */ }
     return null;
 }
 
+function isProcDir(path) {
+    try {
+        var p = '' + path;
+        if (p.indexOf('/proc/') !== 0) { return false; }
+        return p.indexOf('/proc/self/fd') === 0 ||
+            p.indexOf('/proc/self/map_files') === 0 ||
+            p.indexOf('/proc/') === 0;
+    } catch (e) { /* best-effort */ }
+    return false;
+}
+
 function kindLabel(kind) {
     if (kind === 'maps') { return '/proc/self/maps'; }
     if (kind === 'status') { return '/proc/self/status'; }
     if (kind === 'net') { return '/proc/net/tcp'; }
+    if (kind === 'unix') { return '/proc/net/unix'; }
     return '/proc/.../comm';
 }
 
@@ -127,12 +191,33 @@ function strToBytes(s) {
 // ----------------------------------------------------------------------
 // Filtros de conteúdo
 // ----------------------------------------------------------------------
+function sanitizeMapsLine(line) {
+    var slash = line.indexOf('/');
+    if (slash === -1) { return maskMarkers(line); }
+    // Mantém os campos address/perms/offset/dev/inode intactos e troca
+    // só o pathname por um caminho benigno de mesmo comprimento.
+    var prefix = line.substring(0, slash);
+    var pathLen = line.length - slash;
+    var benign = '/data/app/base.apk';
+    if (benign.length < pathLen) {
+        benign += repeatChar('x', pathLen - benign.length);
+    } else {
+        benign = benign.substring(0, pathLen);
+    }
+    if (benign.charAt(0) !== '/') { benign = '/' + benign.substring(1); }
+    return prefix + benign;
+}
+
 function filterMaps(text) {
     var lines = text.split('\n');
     var kept = [];
     var removed = 0;
     for (var i = 0; i < lines.length; i++) {
-        if (lines[i].indexOf('/') !== -1 && matchesHookFramework(lines[i])) {
+        if (matchesHookFramework(lines[i])) {
+            // Não remove a linha: substitui o pathname por um benigno do
+            // mesmo tamanho. Assim o número de linhas e o tamanho total
+            // do maps continuam idênticos ao arquivo real.
+            kept.push(sanitizeMapsLine(lines[i]));
             removed++;
             continue;
         }
@@ -142,7 +227,7 @@ function filterMaps(text) {
         text: kept.join('\n'),
         changed: removed > 0,
         count: removed,
-        label: 'linhas de libs de hook removidas'
+        label: 'linhas de libs de hook neutralizadas'
     };
 }
 
@@ -164,35 +249,73 @@ function filterStatus(text) {
 }
 
 // Portas Frida em hex (uppercase) como aparecem em /proc/net/tcp(6).
-// Inclui as portas clássicas e a porta stealth configurada no host.
-// A forma decimal também é injetada (diagnóstico/consistência).
-var FRIDA_NET_PORT = __RASPILOT_FRIDA_PORT__;
-var FRIDA_NET_PORTS = ['69A2', '69A3', __RASPILOT_FRIDA_PORT_HEX__];
+// Inclui as portas clássicas e a porta stealth configurada no host. O
+// hexadecimal é derivado da porta decimal em runtime: não há placeholder
+// hexadecimal solto, então uma porta não substituída nunca gera JS
+// inválido.
+function hex4(value) {
+    var n = Number(value);
+    if (!isFinite(n) || n <= 0) { n = 27999; }
+    var h = Math.floor(n).toString(16).toUpperCase();
+    while (h.length < 4) { h = '0' + h; }
+    return h.substring(h.length - 4);
+}
+
+var FRIDA_NET_PORT = (typeof __RASPILOT_FRIDA_PORT__ !== 'undefined')
+    ? __RASPILOT_FRIDA_PORT__
+    : 27999;
+var FRIDA_NET_PORTS = ['69A2', '69A3', hex4(FRIDA_NET_PORT)];
+
+function maskNetPorts(line) {
+    var out = line;
+    for (var p = 0; p < FRIDA_NET_PORTS.length; p++) {
+        var port = FRIDA_NET_PORTS[p];
+        if (!port) { continue; }
+        var needle = ':' + port;
+        var idx = out.toUpperCase().indexOf(needle);
+        while (idx !== -1) {
+            // Troca só os quatro dígitos hex, preservando endereço,
+            // estado e demais campos da linha.
+            out = out.substring(0, idx + 1) + '0000' +
+                out.substring(idx + 1 + port.length);
+            idx = out.toUpperCase().indexOf(needle, idx + 5);
+        }
+    }
+    return maskMarkers(out);
+}
 
 function filterNetTcp(text) {
     var lines = text.split('\n');
-    var kept = [];
     var removed = 0;
     for (var i = 0; i < lines.length; i++) {
-        var hide = false;
-        for (var p = 0; p < FRIDA_NET_PORTS.length; p++) {
-            var port = FRIDA_NET_PORTS[p];
-            if (port && lines[i].indexOf(':' + port) !== -1) {
-                hide = true;
-                break;
-            }
-        }
-        if (hide) {
+        var masked = maskNetPorts(lines[i]);
+        if (masked !== lines[i]) {
+            lines[i] = masked;
             removed++;
-            continue;
         }
-        kept.push(lines[i]);
     }
     return {
-        text: kept.join('\n'),
+        text: lines.join('\n'),
         changed: removed > 0,
         count: removed,
-        label: 'portas Frida removidas'
+        label: 'portas Frida neutralizadas'
+    };
+}
+
+function filterNetUnix(text) {
+    var lines = text.split('\n');
+    var removed = 0;
+    for (var i = 0; i < lines.length; i++) {
+        if (matchesHookFramework(lines[i])) {
+            lines[i] = maskMarkers(lines[i]);
+            removed++;
+        }
+    }
+    return {
+        text: lines.join('\n'),
+        changed: removed > 0,
+        count: removed,
+        label: 'sockets de loader/agente neutralizados'
     };
 }
 
@@ -222,6 +345,7 @@ function filterProc(kind, text) {
     if (kind === 'maps') { return filterMaps(text); }
     if (kind === 'status') { return filterStatus(text); }
     if (kind === 'net') { return filterNetTcp(text); }
+    if (kind === 'unix') { return filterNetUnix(text); }
     return filterComm(text);
 }
 
@@ -229,25 +353,57 @@ function filterProc(kind, text) {
 //
 // O offset do arquivo no kernel já avançou com a leitura: devolver menos
 // bytes do que o app pediu faz o app perder a diferença e enxergar um
-// /proc truncado no meio do registro, o que é um sinal de adulteração e
-// pode derrubar parsers que dependem da estrutura do arquivo.
-//
-// O preenchimento é feito com quebras de linha: a contagem de linhas do
-// arquivo permanece a mesma e o tamanho devolvido é idêntico ao original.
-// O cálculo é feito em bytes, e não em caracteres, para não estourar o
-// buffer quando o conteúdo tiver caracteres multibyte.
+// /proc truncado no meio do registro, o que é um sinal de adulteração.
+// O preenchimento usa espaços (não quebras de linha) para não inventar
+// linhas em arquivos estruturados.
 function padToSize(text, size) {
     var current = strToBytes(text).length;
     if (current >= size) { return null; }
-    return text + '\n'.repeat(size - current);
+    return text + repeatChar(' ', size - current);
+}
+
+// Aplica o filtro em um buffer já preenchido pelo kernel. Devolve true se
+// o conteúdo mudou. O tamanho devolvido ao app é sempre preservado.
+function filterBuffer(kind, buf, n, label) {
+    if (kind === null || n <= 0) { return false; }
+    try {
+        var orig = buf.readUtf8String(n);
+        if (orig === null || orig.length === 0) { return false; }
+        var res = filterProc(kind, orig);
+        if (!res.changed) { return false; }
+        var text = padToSize(res.text, n);
+        if (text === null) { return false; }
+        buf.writeByteArray(strToBytes(text));
+        reportEvidence('neutralizado: ' + kindLabel(kind) + ' em ' + label +
+            ' → ' + res.count + ' ' + res.label);
+        return true;
+    } catch (e) { /* best-effort */ }
+    return false;
 }
 
 // ----------------------------------------------------------------------
-// Rastreio de fds/FILE* de /proc
+// Rastreio compartilhado de fds/FILE*/DIR*
 // ----------------------------------------------------------------------
+function lookupFd(fd) {
+    if (fd < 0) { return null; }
+    return fdKind[fd] || null;
+}
+
+function trackFd(fd, kind) {
+    if (fd >= 0 && kind !== null && kind !== undefined) { fdKind[fd] = kind; }
+}
+
+function untrackFd(fd) {
+    if (fdKind[fd] !== undefined) { delete fdKind[fd]; }
+}
+
 function hookProcOpenFamily() {
-    ['open', 'openat', 'openat64'].forEach(function (name) {
-        var pathIndex = (name === 'open') ? 0 : 1;
+    var opens = [
+        ['open', 0], ['open64', 0], ['openat', 1], ['openat64', 1]
+    ];
+    opens.forEach(function (item) {
+        var name = item[0];
+        var pathIndex = item[1];
         try {
             var addr = raspilotFindExport('libc.so', name);
             if (addr === null) { return; }
@@ -260,8 +416,7 @@ function hookProcOpenFamily() {
                 },
                 onLeave: function (retval) {
                     if (this._kind === null) { return; }
-                    var fd = retval.toInt32();
-                    if (fd >= 0) { fdKind[fd] = this._kind; }
+                    trackFd(retval.toInt32(), this._kind);
                 }
             });
         } catch (e) { /* falha silenciosa — outro hook pode cobrir */ }
@@ -285,8 +440,147 @@ function hookProcOpenFamily() {
             });
         } catch (e) { /* best-effort */ }
     });
+
+    // fdopen herda o kind do fd já rastreado (open/openat/syscall).
+    try {
+        var fdopenAddr = raspilotFindExport('libc.so', 'fdopen');
+        if (fdopenAddr !== null) {
+            Interceptor.attach(fdopenAddr, {
+                onEnter: function (args) {
+                    this._kind = lookupFd(args[0].toInt32());
+                },
+                onLeave: function (retval) {
+                    if (this._kind === null || retval.isNull()) { return; }
+                    fpKind[retval.toString()] = this._kind;
+                }
+            });
+        }
+    } catch (e) { /* best-effort */ }
+
+    // opendir/readdir: esconde nomes de threads/arquivos de hook em
+    // diretórios de /proc. d_name fica no offset 19 em dirent64
+    // (arm64/x64); em ABIs 32-bit o hook é omitido para não corromper.
+    try {
+        var opendirAddr = raspilotFindExport('libc.so', 'opendir');
+        if (opendirAddr !== null) {
+            Interceptor.attach(opendirAddr, {
+                onEnter: function (args) {
+                    this._proc = false;
+                    try { this._proc = isProcDir(args[0].readCString()); }
+                    catch (e) { /* best-effort */ }
+                },
+                onLeave: function (retval) {
+                    if (this._proc && !retval.isNull()) {
+                        dirKind[retval.toString()] = true;
+                    }
+                }
+            });
+        }
+    } catch (e) { /* best-effort */ }
+
+    if (Process.arch === 'arm64' || Process.arch === 'x64') {
+        ['readdir', 'readdir64'].forEach(function (name) {
+            try {
+                var addr = raspilotFindExport('libc.so', name);
+                if (addr === null) { return; }
+                Interceptor.attach(addr, {
+                    onEnter: function (args) {
+                        this._tracked = dirKind[args[0].toString()] === true;
+                    },
+                    onLeave: function (retval) {
+                        if (!this._tracked || retval.isNull()) { return; }
+                        try {
+                            var namePtr = retval.add(19);
+                            var entry = namePtr.readCString();
+                            if (entry !== null && matchesHookFramework(entry)) {
+                                namePtr.writeByteArray(strToBytes(maskMarkers(entry)));
+                                reportEvidence('neutralizado: entrada readdir(' + entry + ')');
+                            }
+                        } catch (e) { /* best-effort */ }
+                    }
+                });
+            } catch (e) { /* best-effort */ }
+        });
+    }
+
+    try {
+        var closedirAddr = raspilotFindExport('libc.so', 'closedir');
+        if (closedirAddr !== null) {
+            Interceptor.attach(closedirAddr, {
+                onEnter: function (args) {
+                    try { delete dirKind[args[0].toString()]; }
+                    catch (e) { /* best-effort */ }
+                }
+            });
+        }
+    } catch (e) { /* best-effort */ }
 }
 
+function hookFdAliases() {
+    // dup/dup2/dup3/fcntl(F_DUPFD) criam um novo fd para o mesmo arquivo;
+    // sem propagar o kind o app escaparia do filtro lendo pelo alias.
+    ['dup'].forEach(function (name) {
+        try {
+            var addr = raspilotFindExport('libc.so', name);
+            if (addr === null) { return; }
+            Interceptor.attach(addr, {
+                onEnter: function (args) { this._old = args[0].toInt32(); },
+                onLeave: function (retval) {
+                    trackFd(retval.toInt32(), lookupFd(this._old));
+                }
+            });
+        } catch (e) { /* best-effort */ }
+    });
+
+    ['dup2', 'dup3'].forEach(function (name) {
+        try {
+            var addr = raspilotFindExport('libc.so', name);
+            if (addr === null) { return; }
+            Interceptor.attach(addr, {
+                onEnter: function (args) {
+                    this._old = args[0].toInt32();
+                    this._new = args[1].toInt32();
+                    this._kind = lookupFd(this._old);
+                },
+                onLeave: function (retval) {
+                    if (retval.toInt32() < 0) { return; }
+                    // Mesmo que dup2 falhe no meio, o alvo só é rastreado
+                    // quando o kernel confirma a duplicação.
+                    untrackFd(this._new);
+                    trackFd(this._new, this._kind);
+                }
+            });
+        } catch (e) { /* best-effort */ }
+    });
+
+    try {
+        var fcntlAddr = raspilotFindExport('libc.so', 'fcntl');
+        if (fcntlAddr !== null) {
+            Interceptor.attach(fcntlAddr, {
+                onEnter: function (args) {
+                    this._old = args[0].toInt32();
+                    this._cmd = args[1].toInt32();
+                    this._kind = null;
+                    // F_DUPFD=0, F_DUPFD_CLOEXEC=1030.
+                    if (this._cmd === 0 || this._cmd === 1030) {
+                        this._kind = lookupFd(this._old);
+                    }
+                },
+                onLeave: function (retval) {
+                    if (this._kind === null) { return; }
+                    trackFd(retval.toInt32(), this._kind);
+                }
+            });
+        }
+    } catch (e) { /* best-effort */ }
+}
+
+// read() é o caminho mais quente do processo inteiro. O callback mantém
+// apenas duas leituras de tabela no enter e retorna imediatamente quando
+// o fd não é de /proc; nenhum parse de string acontece nesse caso. A
+// alternativa (CModule/trampoline nativo) exigiria compilar por ABI e
+// manter um callback JS de qualquer forma para os fds rastreados, então
+// a versão mínima em JS é mantida e documentada aqui.
 function hookProcReads() {
     try {
         var readAddr = raspilotFindExport('libc.so', 'read');
@@ -294,30 +588,68 @@ function hookProcReads() {
             Interceptor.attach(readAddr, {
                 onEnter: function (args) {
                     this._fd = args[0].toInt32();
-                    this._buf = args[1];
                     this._kind = fdKind[this._fd] || null;
+                    if (this._kind === null) { return; }
+                    this._buf = args[1];
                 },
                 onLeave: function (retval) {
                     if (this._kind === null) { return; }
-                    var n = retval.toInt32();
-                    if (n <= 0) { return; }
-                    try {
-                        var orig = this._buf.readUtf8String(n);
-                        if (orig === null || orig.length === 0) { return; }
-                        var res = filterProc(this._kind, orig);
-                        if (!res.changed) { return; }
-                        // O tamanho devolvido ao app é preservado: só o
-                        // conteúdo muda.
-                        var text = padToSize(res.text, n);
-                        if (text === null) { return; }
-                        this._buf.writeByteArray(strToBytes(text));
-                        reportEvidence('neutralizado: ' + kindLabel(this._kind) + ' em read() → ' +
-                               res.count + ' ' + res.label);
-                    } catch (e) { /* best-effort */ }
+                    filterBuffer(this._kind, this._buf, retval.toInt32(), 'read()');
                 }
             });
         }
     } catch (e) { /* best-effort */ }
+
+    // pread/pread64: mesma semântica de read, mas com offset explícito.
+    ['pread', 'pread64'].forEach(function (name) {
+        try {
+            var addr = raspilotFindExport('libc.so', name);
+            if (addr === null) { return; }
+            Interceptor.attach(addr, {
+                onEnter: function (args) {
+                    var fd = args[0].toInt32();
+                    this._kind = fdKind[fd] || null;
+                    if (this._kind === null) { return; }
+                    this._buf = args[1];
+                },
+                onLeave: function (retval) {
+                    if (this._kind === null) { return; }
+                    filterBuffer(this._kind, this._buf, retval.toInt32(), name + '()');
+                }
+            });
+        } catch (e) { /* best-effort */ }
+    });
+
+    // readv/preadv: filtra cada iovec separadamente, preservando o
+    // comprimento de cada buffer. Fragmentos que cruzam um registro podem
+    // não casar, mas o próximo readv continua a partir do offset correto.
+    ['readv', 'preadv'].forEach(function (name) {
+        try {
+            var addr = raspilotFindExport('libc.so', name);
+            if (addr === null) { return; }
+            Interceptor.attach(addr, {
+                onEnter: function (args) {
+                    var fd = args[0].toInt32();
+                    this._kind = fdKind[fd] || null;
+                    if (this._kind === null) { return; }
+                    this._iov = args[1];
+                    this._iovcnt = Math.min(args[2].toInt32(), 64);
+                },
+                onLeave: function (retval) {
+                    if (this._kind === null || retval.toInt32() <= 0) { return; }
+                    var ptrSize = (Process.pointerSize === 8) ? 8 : 4;
+                    for (var i = 0; i < this._iovcnt; i++) {
+                        try {
+                            var base = this._iov.add(i * ptrSize * 2);
+                            var buf = base.readPointer();
+                            var len = base.add(ptrSize).readUInt();
+                            filterBuffer(this._kind, buf, len, name + '()');
+                        } catch (e) { /* best-effort */ }
+                    }
+                }
+            });
+        } catch (e) { /* best-effort */ }
+    });
 
     try {
         var fgetsAddr = raspilotFindExport('libc.so', 'fgets');
@@ -325,8 +657,7 @@ function hookProcReads() {
             Interceptor.attach(fgetsAddr, {
                 onEnter: function (args) {
                     this._buf = args[0];
-                    this._fp = args[2].toString();
-                    this._kind = fpKind[this._fp] || null;
+                    this._kind = fpKind[args[2].toString()] || null;
                 },
                 onLeave: function (retval) {
                     if (this._kind === null || retval.isNull()) { return; }
@@ -335,14 +666,11 @@ function hookProcReads() {
                         if (orig === null || orig.length === 0) { return; }
                         var res = filterProc(this._kind, orig);
                         if (!res.changed) { return; }
-                        // O comprimento devolvido é preservado: o stdio já
-                        // avançou no arquivo e devolver menos caracteres
-                        // desalinharia as leituras seguintes.
-                        var text = padToSize(res.text, orig.length);
+                        var text = padToSize(res.text, strToBytes(orig).length);
                         if (text === null) { return; }
                         this._buf.writeByteArray(strToBytes(text));
-                        reportEvidence('neutralizado: ' + kindLabel(this._kind) + ' em fgets() → ' +
-                               res.count + ' ' + res.label);
+                        reportEvidence('neutralizado: ' + kindLabel(this._kind) +
+                            ' em fgets() → ' + res.count + ' ' + res.label);
                     } catch (e) { /* best-effort */ }
                 }
             });
@@ -355,11 +683,8 @@ function hookProcReads() {
         if (closeAddr !== null) {
             Interceptor.attach(closeAddr, {
                 onEnter: function (args) {
-                    try {
-                        var fd = args[0].toInt32();
-                        if (fdKind[fd] !== undefined) { delete fdKind[fd]; }
-                        if (rawFdKind[fd] !== undefined) { delete rawFdKind[fd]; }
-                    } catch (e) { /* best-effort */ }
+                    try { untrackFd(args[0].toInt32()); }
+                    catch (e) { /* best-effort */ }
                 }
             });
         }
@@ -378,6 +703,40 @@ function hookProcReads() {
             });
         }
     } catch (e) { /* best-effort */ }
+}
+
+// stat/lstat/newfstatat/statx: o app pode confirmar a existência de um
+// path de loader sem abrir o arquivo. Devolve ENOENT para esses paths.
+function hookProcStats() {
+    var stats = [
+        ['stat', 0], ['lstat', 0], ['stat64', 0], ['lstat64', 0],
+        ['__statx', 1], ['statx', 1], ['fstatat', 1], ['fstatat64', 1],
+        ['newfstatat', 1]
+    ];
+    stats.forEach(function (item) {
+        var name = item[0];
+        var pathIndex = item[1];
+        try {
+            var addr = raspilotFindExport('libc.so', name);
+            if (addr === null) { return; }
+            Interceptor.attach(addr, {
+                onEnter: function (args) {
+                    this._block = false;
+                    this._path = '';
+                    try {
+                        this._path = args[pathIndex].readCString();
+                        this._block = matchesHookFramework(this._path);
+                    } catch (e) { /* best-effort */ }
+                },
+                onLeave: function (retval) {
+                    if (!this._block) { return; }
+                    setErrno(2);
+                    retval.replace(ptr(-1));
+                    reportEvidence('neutralizado: ' + name + '(' + this._path + ') -> ENOENT');
+                }
+            });
+        } catch (e) { /* best-effort */ }
+    });
 }
 
 function hookThreadNames() {
@@ -399,16 +758,33 @@ function hookThreadNames() {
     } catch (e) { /* best-effort */ }
 }
 
+function rewriteReadlinkTarget(buf, n, label) {
+    if (n <= 0) { return false; }
+    try {
+        var orig = buf.readUtf8String(n);
+        if (orig === null || orig.length === 0) { return false; }
+        if (!matchesHookFramework(orig)) { return false; }
+        // maskMarkers preserva o comprimento: o retorno de readlink não
+        // muda e o alvo continua sendo um path plausível.
+        buf.writeByteArray(strToBytes(maskMarkers(orig)));
+        reportEvidence('neutralizado: alvo de ' + label + ' reescrito');
+        return true;
+    } catch (e) { /* best-effort */ }
+    return false;
+}
+
 function hookReadlinkFamily() {
     ['readlink', 'readlinkat'].forEach(function (name) {
         try {
             var addr = raspilotFindExport('libc.so', name);
             if (addr === null) { return; }
             var pathIndex = (name === 'readlinkat') ? 1 : 0;
+            var bufIndex = (name === 'readlinkat') ? 2 : 1;
             Interceptor.attach(addr, {
                 onEnter: function (args) {
                     this._block = false;
                     this._path = '';
+                    this._buf = args[bufIndex];
                     try {
                         var path = args[pathIndex].readCString();
                         this._path = path;
@@ -416,10 +792,17 @@ function hookReadlinkFamily() {
                     } catch (e) { /* best-effort */ }
                 },
                 onLeave: function (retval) {
+                    var n = retval.toInt32();
                     if (this._block) {
-                        setErrno(2);
-                        retval.replace(ptr(-1));
-                        reportEvidence('neutralizado: ' + name + '(' + this._path + ') -> ENOENT');
+                        if (n >= 0 || n === -1) {
+                            setErrno(2);
+                            retval.replace(ptr(-1));
+                            reportEvidence('neutralizado: ' + name + '(' + this._path + ') -> ENOENT');
+                        }
+                        return;
+                    }
+                    if (n > 0) {
+                        rewriteReadlinkTarget(this._buf, n, name + '(' + this._path + ')');
                     }
                 }
             });
@@ -461,55 +844,76 @@ function hookRawSyscall() {
                 this._kind = null;
                 this._block = false;
                 this._path = '';
+                this._stat = false;
                 try {
-                    if (this._nr === SYSCALL_NR.openat) {
-                        this._path = args[2].readCString();
+                    if (this._nr === SYSCALL_NR.openat || this._nr === SYSCALL_NR.open) {
+                        var pathArg = (this._nr === SYSCALL_NR.open) ? args[1] : args[2];
+                        this._path = pathArg.readCString();
                         this._kind = classifyProcPath(this._path);
                         this._block = matchesHookFramework(this._path);
-                    } else if (this._nr === SYSCALL_NR.read) {
+                    } else if (this._nr === SYSCALL_NR.read ||
+                               this._nr === SYSCALL_NR.pread64) {
                         this._fd = args[1].toInt32();
                         this._buf = args[2];
-                        this._kind = rawFdKind[this._fd] || null;
+                        this._kind = fdKind[this._fd] || null;
+                    } else if (this._nr === SYSCALL_NR.readv ||
+                               this._nr === SYSCALL_NR.preadv) {
+                        this._fd = args[1].toInt32();
+                        this._iov = args[2];
+                        this._iovcnt = Math.min(args[3].toInt32(), 64);
+                        this._kind = fdKind[this._fd] || null;
                     } else if (this._nr === SYSCALL_NR.readlinkat) {
                         this._path = args[2].readCString();
+                        this._buf = args[3];
+                        this._block = matchesHookFramework(this._path);
+                    } else if (this._nr === SYSCALL_NR.newfstatat ||
+                               this._nr === SYSCALL_NR.statx) {
+                        this._path = args[2].readCString();
+                        this._stat = true;
                         this._block = matchesHookFramework(this._path);
                     } else if (this._nr === SYSCALL_NR.ptrace) {
                         this._traced = args[1].toInt32() === 0;
                     } else if (this._nr === SYSCALL_NR.close) {
-                        delete rawFdKind[args[1].toInt32()];
+                        untrackFd(args[1].toInt32());
                     }
                 } catch (e) { /* best-effort */ }
             },
             onLeave: function (retval) {
                 try {
-                    if (this._nr === SYSCALL_NR.openat) {
+                    if (this._nr === SYSCALL_NR.openat || this._nr === SYSCALL_NR.open) {
                         if (this._block) {
                             setErrno(2);
                             retval.replace(ptr(-1));
-                            reportEvidence('neutralizado: syscall(openat,' + this._path + ') -> ENOENT');
+                            reportEvidence('neutralizado: syscall(open,' + this._path + ') -> ENOENT');
                         } else if (this._kind !== null) {
-                            var fd = retval.toInt32();
-                            if (fd >= 0) { rawFdKind[fd] = this._kind; }
+                            trackFd(retval.toInt32(), this._kind);
                         }
-                    } else if (this._nr === SYSCALL_NR.read && this._kind !== null) {
-                        var n = retval.toInt32();
-                        if (n > 0) {
-                            var orig = this._buf.readUtf8String(n);
-                            if (orig !== null && orig.length > 0) {
-                                var res = filterProc(this._kind, orig);
-                                if (res.changed) {
-                                    var text = padToSize(res.text, n);
-                                    if (text === null) { return; }
-                                    this._buf.writeByteArray(strToBytes(text));
-                                    reportEvidence('neutralizado: ' + kindLabel(this._kind) +
-                                           ' em syscall(read) → ' + res.count + ' ' + res.label);
-                                }
+                    } else if (this._nr === SYSCALL_NR.read ||
+                               this._nr === SYSCALL_NR.pread64) {
+                        filterBuffer(this._kind, this._buf, retval.toInt32(), 'syscall(read)');
+                    } else if (this._nr === SYSCALL_NR.readv ||
+                               this._nr === SYSCALL_NR.preadv) {
+                        if (this._kind !== null && retval.toInt32() > 0) {
+                            var ptrSize = (Process.pointerSize === 8) ? 8 : 4;
+                            for (var i = 0; i < this._iovcnt; i++) {
+                                var base = this._iov.add(i * ptrSize * 2);
+                                filterBuffer(this._kind, base.readPointer(),
+                                    base.add(ptrSize).readUInt(), 'syscall(readv)');
                             }
                         }
-                    } else if (this._nr === SYSCALL_NR.readlinkat && this._block) {
+                    } else if (this._nr === SYSCALL_NR.readlinkat) {
+                        var n = retval.toInt32();
+                        if (this._block) {
+                            setErrno(2);
+                            retval.replace(ptr(-1));
+                            reportEvidence('neutralizado: syscall(readlinkat,' + this._path + ') -> ENOENT');
+                        } else if (n > 0) {
+                            rewriteReadlinkTarget(this._buf, n, 'syscall(readlinkat)');
+                        }
+                    } else if (this._stat && this._block) {
                         setErrno(2);
                         retval.replace(ptr(-1));
-                        reportEvidence('neutralizado: syscall(readlinkat,' + this._path + ') -> ENOENT');
+                        reportEvidence('neutralizado: syscall(stat,' + this._path + ') -> ENOENT');
                     } else if (this._nr === SYSCALL_NR.ptrace && this._traced) {
                         retval.replace(ptr(0));
                         reportEvidence('neutralizado: syscall(ptrace) -> 0');
@@ -522,7 +926,9 @@ function hookRawSyscall() {
 
 function main() {
     hookProcOpenFamily();
+    hookFdAliases();
     hookProcReads();
+    hookProcStats();
     hookReadlinkFamily();
     hookPtrace();
     hookRawSyscall();

@@ -12,7 +12,7 @@ from unittest import mock
 
 from checks.anti_emulator import AntiEmulatorCheck
 from checks.anti_hooking import AntiHookingCheck
-from instrumentation import ModuleConfig
+from instrumentation import ModuleConfig, XposedManager
 
 
 class FakeXposed:
@@ -341,12 +341,15 @@ def test_bypass_emulador_modulo_com_app_vivo(clean_dm):
 
 
 def test_bypass_emulador_modulo_com_app_morto(clean_dm):
-    """App encerrado durante o bypass: o app bloqueou a auditoria."""
+    """Morte não atribuível ao RASP durante o bypass é inconclusiva."""
     manager = FakeXposed(phases={("bypass", "mask"): _run(alive=False)})
     check = AntiEmulatorCheck(clean_dm, method="module", xposed=manager)
     result = check.attempt_module_bypass("com.example.app", window=1)
-    assert result["success"] is False
+    assert result["success"] is None
+    assert result["inconclusive"] is True
+    assert result["blocked"] is False
     assert result["app_alive_at_end"] is False
+    assert "inconclusivo" in result["error"]
 
 
 def test_bypass_emulador_modulo_sem_evidencia_e_inconclusivo(clean_dm):
@@ -399,7 +402,9 @@ def test_bypass_emulador_modulo_morte_pos_janela(clean_dm):
     result = check.attempt_module_bypass("com.example.app", window=1)
     assert result["post_window_death"] is True
     assert result["app_alive_at_end"] is False
-    assert result["success"] is False
+    assert result["success"] is None
+    assert result["inconclusive"] is True
+    assert "inconclusivo" in result["error"]
 
 
 def test_run_all_emulador_modulo_sem_evidencia_vira_skip(clean_dm):
@@ -457,3 +462,51 @@ def test_run_all_emulador_so_canal_secundario_vira_skip(clean_dm):
     assert result["protection_detected"] is True
     assert result["bypass_successful"] is None
     assert "canal decisivo" in result["bypass_skipped_reason"]
+
+
+# ----------------------------------------------------------------------
+# Gerenciador do módulo: limpeza e liveness
+# ----------------------------------------------------------------------
+def test_run_phase_cleans_up_when_prepare_fails():
+    """Falha na preparação não pode deixar escopo/habilitação sujos."""
+    manager = XposedManager(mock.MagicMock(), "com.example.app")
+    manager.prepare = mock.MagicMock(return_value={
+        "ok": False, "steps": [], "error": "config falhou",
+    })
+    manager.cleanup = mock.MagicMock(return_value=[
+        {"step": "scope_restore", "ok": True, "detail": "restaurado"},
+    ])
+    result = manager.run_phase(ModuleConfig(hook="bypass"))
+    assert result["ok"] is False
+    assert result["error"] == "config falhou"
+    manager.cleanup.assert_called_once()
+    assert result["cleanup"][0]["step"] == "scope_restore"
+
+
+def test_cleanup_restores_scope_even_after_partial_apply():
+    """scope_touched restaura mesmo quando a aplicação falhou no meio."""
+    manager = XposedManager(mock.MagicMock(), "com.example.app")
+    manager.original_scope = []
+    manager.scope_applied = False
+    manager.scope_touched = True
+    manager._cli = mock.MagicMock(return_value={"ok": True, "stdout": "", "stderr": ""})
+    actions = manager.cleanup()
+    steps = [item["step"] for item in actions]
+    assert "scope_restore" in steps
+    assert manager.scope_touched is False
+    # Escopo vazio é válido para limpar o alvo do módulo.
+    sent = manager._cli.call_args_list
+    assert any("scope" in str(call) and "set" in str(call) for call in sent)
+
+
+def test_launch_without_pid_reports_unknown_liveness():
+    """Sem PID a liveness é None (desconhecida), não True."""
+    dm = mock.MagicMock()
+    dm.logcat_mark.return_value = 0
+    dm.get_app_pid.return_value = None
+    dm.run_shell.return_value = {"ok": True, "stdout": "", "stderr": ""}
+    dm.logcat_since.return_value = []
+    manager = XposedManager(dm, "com.example.app")
+    with mock.patch("instrumentation.manager.time.sleep"):
+        run = manager.launch(window=1, interact=False)
+    assert run["app_alive_at_end"] is None

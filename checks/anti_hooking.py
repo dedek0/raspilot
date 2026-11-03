@@ -48,7 +48,6 @@ from logcat_analyzer import (
     format_detection_signals,
     format_evidence,
     get_logcat_mark,
-    has_high_confidence,
 )
 from script_loader import (
     enumerate_module_names,
@@ -201,6 +200,27 @@ WEAK_DETECTION_METHODS = (
     "comm_scan",
 )
 
+# Categorias de logcat que são evidência DESTE vetor. TLS (pinning),
+# debug (anti-debug), root e emulador são reações de outros vetores e
+# não podem, sozinhas, sustentar um veredito anti-hook.
+HOOK_LOG_CATEGORIES = ("hooking",)
+
+# Espera após o teardown para capturar kills assíncronos de RASP.
+POST_WINDOW_RECHECK_SECONDS = 3.0
+
+
+def _logcat_hook_signals(logcat: dict, limit: int = 4) -> List[str]:
+    """Sinais de logcat específicos do vetor anti-hooking."""
+    if not isinstance(logcat, dict):
+        return []
+    return format_detection_signals(logcat, HOOK_LOG_CATEGORIES, limit=limit)
+
+
+def _is_actual_kill(message: str) -> bool:
+    """Só um kill com chamada/pilha é evidência de auto-destruição."""
+    text = str(message or "")
+    return "<-" in text or "backtrace" in text.lower()
+
 # Trechos de log do anti_hooking_bypass.js que comprovam que uma checagem
 # anti-hook foi neutralizada em runtime (diferente de mero "hook instalado").
 # Tipo de mensagem que carrega evidência real de bypass: a checagem do
@@ -235,8 +255,27 @@ var RASPILOT_JAVA_ONLY = (typeof __RASPILOT_JAVA_ONLY__ !== 'undefined')
 var HOOK_KEYWORDS = [
     'xposed', 'lsposed', 'lspd', 'edxposed', 'substrate',
     'sandhook', 'yahfa', 'lsplant', 'whale', 'dobby', 'riru', 'zygisk',
-    'andhook', 'shadowhook'
+    'andhook', 'shadowhook', 'bytehook', 'xhook', 'lspatch', 'taichi',
+    'pine'
 ];
+
+// Nome do app auditado: um path do próprio pacote que contém o termo
+// não é detecção de framework.
+var RASPILOT_PACKAGE_NAME = (typeof __RASPILOT_PACKAGE_NAME__ !== 'undefined')
+    ? ('' + __RASPILOT_PACKAGE_NAME__).toLowerCase()
+    : '';
+
+function withoutTargetPackage(lower) {
+    var pkg = RASPILOT_PACKAGE_NAME;
+    if (!pkg) { return lower; }
+    var out = lower;
+    var idx = out.indexOf(pkg);
+    while (idx !== -1) {
+        out = out.substring(0, idx) + out.substring(idx + pkg.length);
+        idx = out.indexOf(pkg);
+    }
+    return out;
+}
 
 // Casa um termo como TOKEN, e não como substring solta.
 //
@@ -262,7 +301,7 @@ function containsToken(lower, term) {
 function matchesHookFramework(str) {
     try {
         if (str === null || str === undefined) { return false; }
-        var lower = ('' + str).toLowerCase();
+        var lower = withoutTargetPackage(('' + str).toLowerCase());
         for (var i = 0; i < HOOK_KEYWORDS.length; i++) {
             if (containsToken(lower, HOOK_KEYWORDS[i])) { return true; }
         }
@@ -504,9 +543,21 @@ function installJavaHooks() {
         };
     } catch (e) { /* Java indisponível */ }
 
+    // Guarda a implementação anterior: no mesmo processo a camada
+    // anti-Frida também observa File.exists/Runtime.exec e a segunda
+    // instalação sobrescreveria a primeira.
+    function previousImplementation(target) {
+        try {
+            return target.implementation || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
     // File.exists — sondagem de paths de frameworks e de /proc.
     try {
         var File = Java.use('java.io.File');
+        var prevExists = previousImplementation(File.exists);
         File.exists.implementation = function () {
             var path = '' + this.getAbsolutePath();
             try {
@@ -514,6 +565,7 @@ function installJavaHooks() {
                 if (probe !== null) { report(probe, path + ' via File.exists'); }
                 else if (matchesHookFramework(path)) { report('File.exists', path); }
             } catch (e) { /* best-effort */ }
+            if (prevExists) { return prevExists.call(this); }
             return this.exists();
         };
     } catch (e) { /* Java indisponível */ }
@@ -521,24 +573,31 @@ function installJavaHooks() {
     // Runtime.exec / ProcessBuilder — comandos citando frameworks.
     try {
         var Runtime = Java.use('java.lang.Runtime');
-        Runtime.exec.overload('java.lang.String').implementation = function (cmd) {
+        var execString = Runtime.exec.overload('java.lang.String');
+        var execArray = Runtime.exec.overload('[Ljava.lang.String;');
+        var prevExecString = previousImplementation(execString);
+        var prevExecArray = previousImplementation(execArray);
+        execString.implementation = function (cmd) {
             try {
                 if (matchesHookFramework(cmd)) { report('Runtime.exec', '' + cmd); }
             } catch (e) { /* best-effort */ }
+            if (prevExecString) { return prevExecString.call(this, cmd); }
             return this.exec(cmd);
         };
-        Runtime.exec.overload('[Ljava.lang.String;').implementation = function (cmdArr) {
+        execArray.implementation = function (cmdArr) {
             var joined = '';
             try { joined = cmdArr.join(' '); } catch (e) { joined = '' + cmdArr; }
             try {
                 if (matchesHookFramework(joined)) { report('Runtime.exec[]', joined); }
             } catch (e) { /* best-effort */ }
+            if (prevExecArray) { return prevExecArray.call(this, cmdArr); }
             return this.exec(cmdArr);
         };
     } catch (e) { /* Java indisponível */ }
 
     try {
         var ProcessBuilder = Java.use('java.lang.ProcessBuilder');
+        var prevStart = previousImplementation(ProcessBuilder.start);
         ProcessBuilder.start.implementation = function () {
             var cmd = this.command();
             var joined = '';
@@ -546,6 +605,7 @@ function installJavaHooks() {
             try {
                 if (matchesHookFramework(joined)) { report('ProcessBuilder.start', joined); }
             } catch (e) { /* best-effort */ }
+            if (prevStart) { return prevStart.call(this); }
             return this.start();
         };
     } catch (e) { /* Java indisponível */ }
@@ -1043,8 +1103,29 @@ class AntiHookingCheck:
                     )
                     return
                 if payload.get("type") == "app-kill":
-                    # Quem matou o processo (kill_trace.js) — sinal forte.
-                    add_signal("app_kill", payload.get("message", ""))
+                    # Quem matou o processo (kill_trace.js) — sinal forte
+                    # apenas quando há chamada/pilha; o prelúdio de
+                    # carregamento não é um kill.
+                    text = str(payload.get("message") or "")
+                    if _is_actual_kill(text):
+                        add_signal("app_kill", text)
+                    return
+                if payload.get("type") == "raspilot-kill-trace-ready":
+                    logger.debug("kill_trace carregado: %s", payload.get("message"))
+                    return
+                if payload.get("type") == "bypass-evidence":
+                    # Evidência de neutralização vinda de uma camada de
+                    # bypass carregada junto: não é checagem do app.
+                    text = str(payload.get("message") or "")
+                    if text:
+                        logger.debug("Bypass já neutralizou: %s", text)
+                    return
+                if payload.get("type") in (
+                    "raspilot-script-error", "hook-detection-error"
+                ):
+                    logger.warning(
+                        "Erro em script anti-hook: %s", payload.get("message")
+                    )
                     return
                 if payload.get("type") != "hook-detection":
                     return
@@ -1126,23 +1207,44 @@ class AntiHookingCheck:
                 except Exception:
                     logger.debug("Falha ao capturar morte na falha de script", exc_info=True)
 
-            if failure.get("is_rasp"):
-                for entry in format_detection_signals(
-                    logcat, ("root", "hooking", "emulator", "debug", "integrity"),
-                    limit=4,
-                ):
+            agent_terminated = bool(
+                logcat.get("agent_terminated")
+                or failure.get("kind") == "rasp_agent_terminated"
+            )
+            hook_signals = _logcat_hook_signals(logcat)
+            if agent_terminated:
+                return {
+                    "detected": False,
+                    "detection_methods_found": [],
+                    "strong_signals": [],
+                    "weak_signals": [],
+                    "app_alive_at_end": app_alive,
+                    "observed": False,
+                    "observation_status": "inconclusive",
+                    "death_cause": death_cause,
+                    "death_classification": "agent_terminated",
+                    "baseline": baseline,
+                    "logcat": logcat,
+                    "logcat_evidence": format_evidence(logcat),
+                    "session_unsafe": True,
+                    "error": (
+                        "o agente de instrumentação terminou dentro do processo "
+                        "alvo; a observação é inconclusiva"
+                    ),
+                }
+            if hook_signals:
+                for entry in hook_signals:
                     method, _, detail = entry.partition(": ")
                     add_signal(method, detail)
-                for item in logcat.get("security_signals", []) or []:
-                    if isinstance(item, dict) and item.get("category") == "frida_agent_crash":
-                        add_signal("frida_agent_crash", item.get("line", ""))
-                        break
-                add_signal(
-                    "app_terminated",
-                    "sessão encerrada durante o carregamento (reação do RASP)",
-                )
-                if death_cause:
-                    add_signal("app_kill_external", death_cause.get("summary", "?"))
+                if app_alive is False:
+                    add_signal(
+                        "app_terminated",
+                        "sessão encerrada durante o carregamento (reação do RASP)",
+                    )
+                    if death_cause:
+                        add_signal(
+                            "app_kill_external", death_cause.get("summary", "?")
+                        )
                 return {
                     "detected": True,
                     "detection_methods_found": found,
@@ -1215,6 +1317,7 @@ class AntiHookingCheck:
             baseline and baseline.get("available") and baseline.get("alive_at_end") is True
         )
         if died_after is None and pid is not None:
+            time.sleep(max(0.0, POST_WINDOW_RECHECK_SECONDS))
             try:
                 if self.dm.is_app_alive(pid) is False:
                     died_after = max(1, int(window))
@@ -1222,24 +1325,21 @@ class AntiHookingCheck:
             except Exception:
                 logger.debug("Falha na rechecagem de vida", exc_info=True)
 
-        # Evidências de segurança observadas apenas no logcat. TLS/Frida
-        # ficam de fora: são sintomas de pinning/anti-Frida, não de
-        # anti-hooking. Uma linha por categoria.
-        for entry in format_detection_signals(
-            logcat, ("root", "hooking", "emulator", "debug", "integrity"), limit=4
-        ):
+        # Evidências de segurança observadas apenas no logcat. TLS/Frida/
+        # root/emulador/debug ficam de fora: são sintomas de outros
+        # vetores, não de anti-hooking. Uma linha por categoria.
+        for entry in _logcat_hook_signals(logcat):
             method, _, detail = entry.partition(": ")
             add_signal(method, detail)
         if logcat.get("agent_terminated"):
             # Falha da instrumentação (o agente quebrou dentro do
             # processo): é contexto, não checagem anti-hook do app.
-            for item in logcat.get("security_signals", []) or []:
-                if isinstance(item, dict) and item.get("category") == "frida_agent_crash":
-                    entry = f"frida_agent_crash: {item.get('line', '')}"
-                    if entry not in found:
-                        found.append(entry)
-                        weak.append(entry)
-                    break
+            observation_note = (
+                "o agente de instrumentação terminou dentro do processo "
+                "alvo; a observação é inconclusiva"
+            )
+        else:
+            observation_note = None
 
         death_cause: Optional[dict] = None
         death_classification: Optional[str] = None
@@ -1247,7 +1347,10 @@ class AntiHookingCheck:
         error: Optional[str] = None
         app_alive = died_after is None
 
-        if app_alive and self.no_java and not strong:
+        if observation_note:
+            observation_status = "inconclusive"
+            error = observation_note
+        elif app_alive and self.no_java and not strong:
             observation_status = "native_only"
             error = (
                 "hooks Java desativados (--no-java); a observação nativa não "
@@ -1269,10 +1372,20 @@ class AntiHookingCheck:
                 logger.debug("Falha ao capturar causa da morte", exc_info=True)
 
             logcat_death = logcat.get("death") or {}
-            logcat_rasp = has_high_confidence(logcat)
+            logcat_rasp = bool(_logcat_hook_signals(logcat))
             kill_traced = any(item.startswith("app_kill") for item in strong)
+            agent_terminated = bool(logcat.get("agent_terminated"))
 
-            if kill_traced:
+            if agent_terminated:
+                # O agente caiu dentro do processo: falha da
+                # instrumentação, não reação anti-hook.
+                death_classification = "agent_terminated"
+                observation_status = "inconclusive"
+                error = (
+                    "o agente de instrumentação terminou dentro do processo "
+                    "alvo; não é possível atribuir a morte ao RASP"
+                )
+            elif kill_traced:
                 death_classification = "rasp_kill"
             elif baseline_died:
                 # Já morria sozinho no baseline: não é possível isolar uma
@@ -1394,23 +1507,45 @@ class AntiHookingCheck:
         java_load_error: Optional[str] = None
         stealth_loaded: List[tuple] = []
         died_after: Optional[int] = None
+        resumed = False
+        pid: Optional[int] = None
 
         def on_message(message, data):  # noqa: ANN001 - assinatura frida
             if message.get("type") == "send":
                 payload = message.get("payload", {})
-                if payload.get("type") == "app-kill":
-                    msg = "app-kill: " + payload.get("message", "")
-                    if msg and msg not in bypass_logs:
-                        bypass_logs.append(msg)
+                ptype = payload.get("type")
+                if ptype == "app-kill":
+                    text = str(payload.get("message") or "")
+                    if _is_actual_kill(text):
+                        msg = "app-kill: " + text
+                        if msg not in bypass_logs:
+                            bypass_logs.append(msg)
+                    else:
+                        logger.debug("Evento de kill_trace sem pilha ignorado: %s", text)
                     return
-                if payload.get("type") == BYPASS_EVIDENCE_TYPE:
+                if ptype == "raspilot-kill-trace-ready":
+                    logger.debug("kill_trace carregado: %s", payload.get("message"))
+                    return
+                if ptype == BYPASS_EVIDENCE_TYPE:
                     msg = payload.get("message", "")
                     if msg and msg not in bypass_evidence:
                         bypass_evidence.append(msg)
                     if msg and msg not in bypass_logs:
                         bypass_logs.append(msg)
                     return
-                if payload.get("type") != "raspilot-hooking-bypass":
+                if ptype == "raspilot-neutralized":
+                    msg = payload.get("message", "")
+                    if msg and msg not in bypass_evidence:
+                        bypass_evidence.append(msg)
+                    if msg and msg not in bypass_logs:
+                        bypass_logs.append(msg)
+                    return
+                if ptype == "raspilot-script-error":
+                    msg = f"[script-error] {payload.get('message', '')}"
+                    if msg not in bypass_logs:
+                        bypass_logs.append(msg)
+                    return
+                if ptype != "raspilot-hooking-bypass":
                     return
                 msg = payload.get("message", "")
                 if msg and msg not in bypass_logs:
@@ -1451,6 +1586,7 @@ class AntiHookingCheck:
                     load_timeout=5.0,
                 )
             self.dm.resume_app()
+            resumed = True
             pid = self.dm.last_spawn_pid or self.dm.get_app_pid(package_name)
             # Fase 2 (após o resume): hooks Java de bypass.
             try:
@@ -1509,9 +1645,20 @@ class AntiHookingCheck:
                         "death_cause: " + str(death_cause.get("summary", "?"))
                     )
 
-            # Reação do RASP durante o carregamento: a proteção resistiu
-            # (inclusive quando o agente foi derrubado e o app sobreviveu).
-            if failure.get("is_rasp"):
+            # Reação do RASP específica do vetor durante o carregamento.
+            # Agente derrubado/instrumentação são inconclusivos, não
+            # "proteção resistiu".
+            agent_terminated = bool(
+                logcat.get("agent_terminated")
+                or failure.get("kind") == "rasp_agent_terminated"
+            )
+            hook_signals = _logcat_hook_signals(logcat)
+            if (
+                failure.get("is_rasp")
+                and not agent_terminated
+                and hook_signals
+                and app_alive is False
+            ):
                 return {
                     "success": False,
                     "blocked": True,
@@ -1524,7 +1671,11 @@ class AntiHookingCheck:
                     "error": None,
                 }
 
-            kind = str(failure.get("kind", "unknown"))
+            kind = (
+                "agent_terminated"
+                if agent_terminated
+                else str(failure.get("kind", "unknown"))
+            )
             status = "error" if kind in ("unknown", "unknown_death") else kind
             if kind == "start_timeout":
                 error = (
@@ -1552,6 +1703,13 @@ class AntiHookingCheck:
                 "error": error,
             }
         finally:
+            if not resumed and session is not None:
+                # Nunca deixar um spawn suspenso preso quando a fase
+                # falha antes do resume (ex: script nativo não carrega).
+                try:
+                    self.dm.resume_app()
+                except Exception:
+                    logger.debug("Falha no resume de emergência do bypass", exc_info=True)
             safe_unload(script)
             safe_unload(java_script)
             safe_unload(proc_script)
@@ -1559,6 +1717,17 @@ class AntiHookingCheck:
             unload_stealth(stealth_loaded)
             if session is not None:
                 safe_detach(session)
+
+        # Rechecagem tardia após o teardown: kills de RASP podem chegar
+        # alguns segundos depois da janela.
+        if died_after is None and pid is not None:
+            time.sleep(max(0.0, POST_WINDOW_RECHECK_SECONDS))
+            try:
+                if self.dm.is_app_alive(pid) is False:
+                    died_after = max(1, int(window))
+                    logger.info("Processo %s morreu após o bypass anti-hook", pid)
+            except Exception:
+                logger.debug("Falha na rechecagem de vida do bypass", exc_info=True)
 
         if died_after is not None:
             bypass_logs.append(
@@ -1588,9 +1757,10 @@ class AntiHookingCheck:
             and "hookado" not in log
             and not log.endswith("carregado")
         ]
-        alive = died_after is None
+        # Tri-state: sem PID não há como confirmar que o app sobreviveu.
+        alive: Optional[bool] = None if pid is None else (died_after is None)
         exercised = bool(effective)
-        success: Optional[bool] = exercised and alive
+        success: Optional[bool] = True if exercised and alive is True else None
         skipped_reason: Optional[str] = None
         logcat = analyze_since(
             self.dm, logcat_mark, package_name, locals().get("pid")
@@ -1599,14 +1769,31 @@ class AntiHookingCheck:
         # causa é atribuível ao RASP. Isso é uma conclusão sobre a
         # proteção (ela resistiu), não uma etapa que não rodou.
         failure = classify_failure(logcat, self._baseline())
-        blocked = bool(not alive and failure.get("is_rasp"))
-        death_kind = str(failure.get("kind", "unknown"))
+        agent_terminated = bool(
+            logcat.get("agent_terminated")
+            or failure.get("kind") == "rasp_agent_terminated"
+        )
+        blocked = bool(
+            alive is False
+            and failure.get("is_rasp")
+            and not agent_terminated
+        )
+        death_kind = (
+            "agent_terminated"
+            if agent_terminated
+            else str(failure.get("kind", "unknown"))
+        )
         error: Optional[str] = None
-        if alive and java_load_error:
+        if alive is True and java_load_error:
             # Hooks Java são essenciais para o anti-hooking; neutralizar
             # só a camada nativa não permite afirmar que o bypass venceu.
             success = False
             error = f"hooks Java do bypass não carregaram: {java_load_error}"
+        elif alive is None:
+            success = None
+            skipped_reason = (
+                "não foi possível confirmar se o app sobreviveu ao bypass"
+            )
         elif not alive:
             # O app encerrou durante o bypass. Só é "bloqueou a
             # auditoria" quando a morte é atribuível ao RASP; uma morte
@@ -1849,8 +2036,15 @@ class AntiHookingCheck:
         for item in hook_probes:
             logs.append(f"[probe] {item}")
 
-        alive = bool(run.get("app_alive_at_end"))
         pid = run.get("pid")
+        alive: Optional[bool] = run.get("app_alive_at_end")
+        if alive is None and pid is not None:
+            # Ausência de amostra não é "morto": consulta o estado real.
+            try:
+                value = self.dm.is_app_alive(pid)
+                alive = value if isinstance(value, bool) else None
+            except Exception:
+                alive = None
         artifacts = manager.framework_artifacts(pid)
         conflicts = manager.scoped_modules_for(package_name)
         if conflicts:
@@ -1867,7 +2061,8 @@ class AntiHookingCheck:
         # janela, mas reação de RASP costuma ser assíncrona (kill ~15s
         # após o resume). Uma morte logo após a janela invalida a
         # conclusão de "app vivo".
-        if alive and pid is not None:
+        if alive is True and pid is not None:
+            time.sleep(max(0.0, POST_WINDOW_RECHECK_SECONDS))
             try:
                 if self.dm.is_app_alive(pid) is False:
                     alive = False
@@ -1877,25 +2072,25 @@ class AntiHookingCheck:
             except Exception:
                 logger.debug("Re-checagem de vida do app falhou", exc_info=True)
 
-        if not alive:
+        if alive is False:
             try:
                 death_cause = self.dm.capture_death_cause(pid=pid, package=package_name)
             except Exception:
                 logger.debug("Falha ao capturar causa da morte", exc_info=True)
             failure = classify_failure(logcat, self._baseline())
             death_classification = str(failure.get("kind", "unknown"))
-            is_rasp = bool(failure.get("is_rasp"))
+            is_rasp = bool(failure.get("is_rasp")) and (
+                death_classification != "rasp_agent_terminated"
+            )
         else:
             is_rasp = False
 
-        # Evidência real: a checagem do app foi exercitada (consulta
-        # observada/neutralizada). hook_installed/hook_applied/layer_verified
-        # são sondas internas do próprio módulo (lidas com probing=true em
-        # HookShield.install/runVisibilityProbe) — provam que a camada está
-        # ativa e ocultando artefatos, não que o app chegou a consultá-los.
-        # Tratá-las como prova de bypass gera "FALHOU" para qualquer app
-        # sem anti-hook ativo ou simplesmente não exercitado na janela.
-        exercised = bool(neutralized) or bool(observed)
+        # Evidência real: só uma checagem efetivamente neutralizada
+        # sustenta o sucesso. ``observed`` prova que o app consultou o
+        # artefato, não que o bypass o enganou. hook_installed/
+        # hook_applied/layer_verified são sondas internas do módulo e
+        # também não substituem uma neutralização.
+        exercised = bool(neutralized)
         evidence_strength = "none"
         if neutralized:
             evidence_strength = "neutralized"
@@ -1910,20 +2105,20 @@ class AntiHookingCheck:
         error: Optional[str] = None
         skipped_reason: Optional[str] = None
         verdict_reason: Optional[str] = None
-        if alive:
-            if exercised:
+        if alive is True:
+            if exercised and not layer_incomplete:
                 # O app continuou vivo com o framework de hooking presente
-                # e as checagens anti-hook exercitadas: a proteção não
+                # e as checagens anti-hook neutralizadas: a proteção não
                 # interrompeu a auditoria.
                 success = True
-                if not neutralized:
-                    verdict_reason = (
-                        "checagens anti-hook observadas sem neutralização "
-                        "em Java na janela de bypass"
-                    )
-                    logs.append(f"[bypass] {verdict_reason}")
-                else:
-                    verdict_reason = "checagens anti-hook neutralizadas; app vivo"
+                verdict_reason = "checagens anti-hook neutralizadas; app vivo"
+            elif exercised and layer_incomplete:
+                success = None
+                skipped_reason = (
+                    "bypass incompleto: houve neutralização, mas artefatos "
+                    "do framework ainda estão visíveis no processo"
+                )
+                logs.append(f"[bypass] {skipped_reason}")
             elif hook_installed or hook_applied or layer_verified:
                 success = None
                 parts = []
@@ -1935,11 +2130,18 @@ class AntiHookingCheck:
                     parts.append("artefatos ocultos verificados pelo próprio módulo")
                 if layer_incomplete:
                     parts.append("artefatos do framework ainda visíveis")
+                if observed:
+                    parts.append("consulta do app observada, mas não neutralizada")
                 skipped_reason = (
                     "bypass não exercitado: " + "; ".join(parts)
-                    + " — mas nenhuma consulta do app foi observada ou "
-                    "neutralizada na janela (sonda interna do módulo não "
-                    "prova que o app tentou detectar o framework)"
+                    + " — nenhuma checagem foi neutralizada na janela"
+                )
+                logs.append(f"[bypass] {skipped_reason}")
+            elif observed:
+                success = None
+                skipped_reason = (
+                    "bypass não exercitado: checagens anti-hook foram apenas "
+                    "observadas, sem neutralização"
                 )
                 logs.append(f"[bypass] {skipped_reason}")
             else:
@@ -1950,6 +2152,11 @@ class AntiHookingCheck:
                     "confirmou o hook na janela"
                 )
                 logs.append(f"[bypass] {skipped_reason}")
+        elif alive is None:
+            success = None
+            skipped_reason = (
+                "não foi possível confirmar se o app sobreviveu à fase do módulo"
+            )
         elif is_rasp:
             blocked = True
             error = (
@@ -1985,6 +2192,7 @@ class AntiHookingCheck:
             "hook_installed": hook_installed,
             "hook_applied": hook_applied,
             "layer_verified": layer_verified,
+            "layer_incomplete": layer_incomplete,
             "observation": observation,
             "observation_probes": observation_probes,
             "observed_checks": observed,

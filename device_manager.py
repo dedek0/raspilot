@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from datetime import datetime, timedelta
 from typing import Deque, Dict, List, Optional, Tuple
 
 from logcat_analyzer import analyze_logcat, analyze_since
@@ -93,18 +94,139 @@ def frida_port_replacements(dm: object) -> Dict[str, str]:
         dm: Instância de ``DeviceManager`` (ou fake compatível).
 
     Returns:
-        Dict com ``__RASPILOT_FRIDA_PORT__`` e
-        ``__RASPILOT_FRIDA_PORT_HEX__``.
+        Dict com ``__RASPILOT_FRIDA_PORT__`` (o hexadecimal vai apenas
+        como comentário de diagnóstico; o script deriva o valor real).
     """
     value = getattr(dm, "frida_port", None)
     try:
         port = int(value)
     except (TypeError, ValueError):
         port = FRIDA_PORT
+    # O hexadecimal segue como comentário de diagnóstico dentro do valor
+    # decimal. Ele não é mais necessário para montar a lista de portas
+    # (proc_filter.js deriva o hex da porta decimal em runtime), mas fica
+    # visível no script renderizado para inspeção. Como comentário, nunca
+    # deixa o JS inválido.
     return {
-        "__RASPILOT_FRIDA_PORT__": str(port),
-        "__RASPILOT_FRIDA_PORT_HEX__": f"{port:04X}",
+        "__RASPILOT_FRIDA_PORT__": f"{port} /* hex {port:04X} */",
     }
+
+
+# Timestamp do logcat threadtime: "MM-DD HH:MM:SS.mmm ...". O ano não
+# aparece; ele é inferido do relógio atual (com correção na virada).
+_LOGCAT_TS_RE = re.compile(
+    r"^(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})\.(\d{3})"
+)
+
+# Linhas geradas pelo próprio pipeline ao executar `am force-stop` /
+# `am kill`. Elas não descrevem uma morte causada pelo app e não podem ser
+# atribuídas à fase atual.
+_TOOL_KILL_MARKERS = (
+    "force stop", "force-stop", "force stopping", "from shell",
+)
+
+
+def _logcat_timestamp(line: str) -> Optional[float]:
+    """Converte o prefixo threadtime de uma linha de logcat em epoch."""
+    match = _LOGCAT_TS_RE.match(line or "")
+    if not match:
+        return None
+    now = datetime.now()
+    month, day, hour, minute, second, millis = (int(v) for v in match.groups())
+    try:
+        parsed = datetime(
+            now.year, month, day, hour, minute, second, millis * 1000
+        )
+    except ValueError:
+        return None
+    # Logcat não traz ano. Se a data parece estar no futuro, a sessão
+    # atravessou a virada do ano.
+    if parsed > now + timedelta(days=1):
+        try:
+            parsed = parsed.replace(year=now.year - 1)
+        except ValueError:
+            return None
+    return parsed.timestamp()
+
+
+def _coerce_since(value: object) -> Optional[float]:
+    """Normaliza ``since`` (epoch, datetime ou timestamp textual)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    year = datetime.now().year
+    # Formatos sem ano são interpretados no ano corrente. Prefixar o ano
+    # evita o parsing ambíguo/deprecado de strptime para "MM-DD".
+    candidates = [text]
+    if re.match(r"^\d{2}-\d{2}[ T]", text):
+        candidates.insert(0, f"{year}-{text}")
+    for candidate in candidates:
+        for fmt in (
+            "%Y-%m-%d %H:%M:%S.%f",
+            "%Y-%m-%d %H:%M:%S",
+        ):
+            try:
+                parsed = datetime.strptime(candidate, fmt)
+            except ValueError:
+                continue
+            return parsed.timestamp()
+    return None
+
+
+def _line_in_window(
+    line: str, since: Optional[float], exclusive: bool = False
+) -> bool:
+    """True se a linha pertence à janela da fase.
+
+    Linhas sem timestamp (continuação de backtrace) são mantidas: o
+    registro anterior já decidiu a janela e cortá-las quebraria o
+    tombstone no meio.
+    """
+    if since is None:
+        return True
+    timestamp = _logcat_timestamp(line)
+    if timestamp is None:
+        return True
+    return timestamp > since if exclusive else timestamp >= since
+
+
+def _is_tool_authored_kill(line: str) -> bool:
+    """Reconhece force-stop/kill emitidos pelas ferramentas de auditoria."""
+    low = (line or "").lower()
+    if (
+        "force stopping" in low
+        or "from shell" in low
+        or "am force-stop" in low
+        or "am kill " in low
+        or "killall " in low
+        or "pkill " in low
+    ):
+        return True
+    if "am_kill" in low or "killing " in low:
+        return any(marker in low for marker in _TOOL_KILL_MARKERS)
+    return False
+
+
+def _infer_logcat_tag(line: str) -> str:
+    low = (line or "").lower()
+    if any(
+        marker in low
+        for marker in ("fatal signal", "native crash", "tombstone", "backtrace")
+    ):
+        return "crash"
+    if "activitymanager" in low or "am_" in low:
+        return "events"
+    return "main"
 
 
 class DeviceConnectionError(Exception):
@@ -663,6 +785,24 @@ class DeviceManager:
         if res.get("ok") and res.get("stdout"):
             return res["stdout"].splitlines()
         return []
+
+    def _logcat_mark_timestamp(self, mark: int) -> Optional[float]:
+        """Timestamp da última linha anterior a ``mark``.
+
+        Usado como limite de fallback quando o leitor contínuo morreu e é
+        preciso consultar um snapshot ``logcat -d``: sem esse limite o
+        snapshot traria um force-stop antigo do setup e o atribuiria à
+        fase atual.
+        """
+        try:
+            with self._logcat_lock:
+                first_available = self._logcat_count - len(self._logcat_lines)
+                index = int(mark) - first_available - 1
+                if 0 <= index < len(self._logcat_lines):
+                    return _logcat_timestamp(self._logcat_lines[index])
+        except Exception:
+            logger.debug("Falha ao obter timestamp do mark %s", mark, exc_info=True)
+        return None
 
     def reverse_port(self, device_port: int, host_port: int, timeout: int = DEFAULT_ADB_TIMEOUT) -> bool:
         """Mapeia uma porta do dispositivo para o host (``adb reverse``).
@@ -1595,7 +1735,11 @@ class DeviceManager:
         return None
 
     def capture_death_cause(
-        self, pid: Optional[int] = None, package: Optional[str] = None
+        self,
+        pid: Optional[int] = None,
+        package: Optional[str] = None,
+        mark: Optional[int] = None,
+        since: Optional[object] = None,
     ) -> dict:
         """Captura evidências externas de como um processo morreu.
 
@@ -1607,10 +1751,21 @@ class DeviceManager:
         Args:
             pid: PID do processo que morreu (melhora o filtro).
             package: Package name do alvo (melhora o filtro).
+            mark: Marcador de :meth:`logcat_mark` obtido no início da
+                fase. Quando informado, só linhas posteriores ao marcador
+                são consideradas (inclusive no fallback de snapshot).
+            since: Timestamp (epoch, ``datetime`` ou texto threadtime) do
+                início da fase. Alternativa/complemento ao ``mark``.
 
         Returns:
             Dict com ``evidence`` (linhas), ``signal`` (ex: ``'SIGSEGV'``,
             ou ``None``) e ``summary`` (str legível).
+
+        Notas:
+            Sem ``mark``/``since`` o comportamento é o histórico: varre os
+            snapshots inteiros. Com janela de fase, força-stops/kills
+            emitidos pelas próprias ferramentas são descartados para não
+            atribuir ao app uma morte provocada pelo setup.
         """
         needles: List[str] = []
         if pid is not None:
@@ -1624,6 +1779,15 @@ class DeviceManager:
             else None
         )
 
+        phase_mode = mark is not None or since is not None
+        window_since = _coerce_since(since)
+        window_exclusive = False
+        if mark is not None:
+            mark_time = self._logcat_mark_timestamp(mark)
+            if window_since is None:
+                window_since = mark_time
+                window_exclusive = mark_time is not None
+
         evidence: List[str] = []
         death_keywords = (
             "fatal signal", "sigsegv", "sigabrt", "sigbus", "sigkill",
@@ -1631,37 +1795,83 @@ class DeviceManager:
             "am_kill", "killing ", "force stop", "fatal exception",
             "anr in", "application not responding", "exited due to signal",
         )
-        # crash: com pid conhecido, exige o pid como palavra na linha
-        # (evita atribuir crash antigo cujo endereço/pid contenha o nº
-        # por acaso); sem pid, aceita linhas fatais genéricas.
-        # events: só linhas que citam o alvo.
-        # main: só linhas que citam o alvo E têm conteúdo de morte (evita
-        # despejar centenas de logs normais no relatório).
-        for cmd, tag, generic_ok in (
-            ("logcat -d -b crash -t 300 2>/dev/null", "crash", pid is None),
-            ("logcat -d -b events -t 500 2>/dev/null", "events", False),
-            ("logcat -d -t 400 2>/dev/null", "main", False),
-        ):
-            res = self.run_shell(cmd, timeout=10)
-            if not res["ok"]:
-                continue
-            for line in res["stdout"].splitlines():
-                low = line.lower()
-                if tag == "crash" and crash_pid_re is not None:
-                    matched = bool(crash_pid_re.search(line))
-                elif tag == "main":
-                    matched = any(n in line for n in needles) and any(
-                        k in low for k in death_keywords
-                    )
-                else:
-                    matched = any(n in line for n in needles)
-                if matched:
-                    evidence.append(f"{tag}: {line.strip()}")
+
+        def _keep(line: str) -> bool:
+            """Aplica a janela e o descarte de kills da ferramenta."""
+            if not phase_mode:
+                return True
+            if _is_tool_authored_kill(line):
+                return False
+            return _line_in_window(line, window_since, window_exclusive)
+
+        def _match_line(line: str, tag: str, generic_ok: bool) -> bool:
+            low = line.lower()
+            if tag == "crash" and crash_pid_re is not None:
+                matched = bool(crash_pid_re.search(line))
+            elif tag == "main":
+                matched = any(n in line for n in needles) and any(
+                    k in low for k in death_keywords
+                )
+            else:
+                matched = any(n in line for n in needles)
+            if matched:
+                return True
+            return generic_ok and any(k in low for k in death_keywords)
+
+        # Com um mark de fase, o buffer contínuo já é a fonte mais precisa
+        # (e barata): ele não inclui o setup anterior à fase. Só cai para
+        # os snapshots se não houver linhas posteriores ao mark.
+        phase_lines: List[str] = []
+        if mark is not None:
+            try:
+                phase_lines = self.logcat_since(mark)
+            except Exception:
+                logger.debug("Falha ao ler logcat desde o mark", exc_info=True)
+
+        if phase_lines:
+            explicit_since = _coerce_since(since)
+            for line in phase_lines:
+                # logcat_since(mark) já limita pelo mark; aqui só se
+                # descarta kill da ferramenta e, se houver `since`
+                # explícito mais recente, aplica a janela temporal.
+                if phase_mode and _is_tool_authored_kill(line):
                     continue
-                if not generic_ok:
+                if explicit_since is not None and not _line_in_window(
+                    line, explicit_since
+                ):
                     continue
-                if any(k in low for k in death_keywords):
+                tag = _infer_logcat_tag(line)
+                if _match_line(line, tag, pid is None):
                     evidence.append(f"{tag}: {line.strip()}")
+        else:
+            # crash: com pid conhecido, exige o pid como palavra na linha
+            # (evita atribuir crash antigo cujo endereço/pid contenha o nº
+            # por acaso); sem pid, aceita linhas fatais genéricas.
+            # events: só linhas que citam o alvo.
+            # main: só linhas que citam o alvo E têm conteúdo de morte.
+            if phase_mode:
+                # Snapshot maior quando há janela: o fallback precisa
+                # alcançar o mark mesmo com muito ruído no buffer.
+                commands = (
+                    ("logcat -d -b crash -t 3000 2>/dev/null", "crash", pid is None),
+                    ("logcat -d -b events -t 5000 2>/dev/null", "events", False),
+                    ("logcat -d -t 3000 2>/dev/null", "main", False),
+                )
+            else:
+                commands = (
+                    ("logcat -d -b crash -t 300 2>/dev/null", "crash", pid is None),
+                    ("logcat -d -b events -t 500 2>/dev/null", "events", False),
+                    ("logcat -d -t 400 2>/dev/null", "main", False),
+                )
+            for cmd, tag, generic_ok in commands:
+                res = self.run_shell(cmd, timeout=10)
+                if not res["ok"]:
+                    continue
+                for line in res["stdout"].splitlines():
+                    if not _keep(line):
+                        continue
+                    if _match_line(line, tag, generic_ok):
+                        evidence.append(f"{tag}: {line.strip()}")
 
         signal: Optional[str] = None
         signal_nr: Optional[int] = None

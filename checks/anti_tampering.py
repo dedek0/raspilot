@@ -20,6 +20,7 @@ from __future__ import annotations
 import glob
 import logging
 import os
+import re
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -29,7 +30,7 @@ from checks.apk_utils import pull_apk, scan_apk
 from checks.static import vector_view
 from checks.static.queries import TAMPER_SIGNATURES
 from checks.stealth import load_stealth, unload_stealth
-from logcat_analyzer import analyze_since
+from logcat_analyzer import analyze_logcat, analyze_since, classify_failure
 from script_loader import load_script_file, safe_detach, safe_unload
 
 if TYPE_CHECKING:  # evita import circular em tempo de importação
@@ -47,6 +48,19 @@ TAMPER_SCRIPT = os.path.join(
     "tamper_probe.js",
 )
 
+# Técnicas que a sonda em memória realmente exercita: APIs que devolvem
+# assinatura. Técnicas fora desta lista (hash de conteúdo, CRC, Play
+# Integrity, digest nativo) não podem sustentar "bypass venceu".
+_SIGNATURE_TECHNIQUE_TOKENS = (
+    "get_signatures", "get_signing_certificates", "checksignatures",
+    "signinginfo", "packageinfo;->signatures", "packageinfo.signatures",
+    "signing certificates", "getsigningcertificates",
+)
+_UNSUPPORTED_TAMPER_TOKENS = (
+    "messagedigest", "sha-256", "sha256", "crc32", "checksum", "digest",
+    "play integrity", "safetynet", "integritytoken", "native",
+)
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -56,15 +70,33 @@ def _confidence(descriptions: List[str]) -> str:
     text = " ".join(item.lower() for item in descriptions)
     if any(token in text for token in (
         "get_signatures", "get_signing_certificates", "checksignatures",
-        "signinginfo", "play integrity", "safetynet", "integritytoken",
+        "signinginfo", "packageinfo;->signatures", "play integrity",
+        "safetynet", "integritytoken",
     )):
         return "high"
     if any(token in text for token in (
         "messagedigest", "getpackagecodepath", "getpackageresourcepath",
-        "crc32", "checksum",
+        "crc32", "checksum", "digest",
     )):
         return "medium"
     return "low"
+
+
+def _probe_capability(evidence: Sequence[str], effective: bool) -> str:
+    """Classifica a técnica estática frente ao que a sonda exercita.
+
+    Returns:
+        ``signature`` quando há indício de leitura de assinatura,
+        ``unsupported`` quando só há técnicas fora do alcance da sonda
+        (hash/CRC/Play Integrity/nativo) e ``unknown`` quando não há
+        evidência suficiente.
+    """
+    text = " ".join(str(item).lower() for item in evidence or [])
+    if any(token in text for token in _SIGNATURE_TECHNIQUE_TOKENS):
+        return "signature"
+    if effective and any(token in text for token in _UNSUPPORTED_TAMPER_TOKENS):
+        return "unsupported"
+    return "unknown"
 
 
 class AntiTamperingCheck:
@@ -134,9 +166,19 @@ class AntiTamperingCheck:
                 for item in view.get("findings") or []
                 if item.get("evidence")
             ]
+            technique_text = [
+                str(item.get(key) or "")
+                for item in view.get("findings") or []
+                for key in ("value", "label", "evidence")
+            ]
+            effective = bool(view.get("effective"))
+            present = bool(view.get("present"))
+            capability = _probe_capability(technique_text, effective)
+            coverage = view.get("coverage") or {}
             return {
-                "tamper_detected": bool(view.get("present")),
-                "static_detected": bool(view.get("present")),
+                "tamper_detected": effective,
+                "static_detected": effective,
+                "static_present": present,
                 "types": sorted(
                     {
                         item.get("kind")
@@ -148,11 +190,17 @@ class AntiTamperingCheck:
                 "confidence": view.get("confidence"),
                 "owners": view.get("owners") or {},
                 "app_evidence": bool(view.get("app_evidence")),
+                "probe_capability": capability,
+                "coverage_gaps": list(coverage.get("possible_gaps") or []),
                 "asc": view,
                 "details": (
                     "referências de integridade/tampering no APK"
-                    if view.get("present")
-                    else "nenhuma referência de integridade no APK"
+                    if effective
+                    else (
+                        "apenas indícios fracos de integridade no APK"
+                        if present
+                        else "nenhuma referência de integridade no APK"
+                    )
                 ),
             }
 
@@ -167,34 +215,51 @@ class AntiTamperingCheck:
                 return {
                     "tamper_detected": False,
                     "static_detected": False,
+                    "static_present": False,
                     "types": [],
                     "evidence": [],
                     "confidence": "none",
+                    "probe_capability": "unknown",
                     "error": f"Não foi possível obter o APK de {package_name}",
                     "details": "APK indisponível",
                 }
             found: Dict[str, List[str]] = {}
+            scan_errors: List[str] = []
             for apk in apks:
                 try:
                     partial = scan_apk(apk, [("tamper", TAMPER_SIGNATURES)])
-                except Exception:
-                    logger.debug("Falha ao escanear APK para tampering", exc_info=True)
+                except Exception as exc:
+                    logger.warning("Falha ao escanear APK para tampering", exc_info=True)
+                    scan_errors.append(f"{os.path.basename(apk)}: {exc}")
                     continue
                 for key, values in partial.items():
                     found.setdefault(key, []).extend(values)
         evidence = found.get("tamper") or []
-        return {
-            "tamper_detected": bool(evidence),
-            "static_detected": bool(evidence),
+        confidence = _confidence(evidence)
+        effective = bool(evidence) and confidence in ("medium", "high")
+        result = {
+            "tamper_detected": effective,
+            "static_detected": effective,
+            "static_present": bool(evidence),
             "types": ["signature"] if evidence else [],
             "evidence": evidence,
-            "confidence": _confidence(evidence),
+            "confidence": confidence,
+            "probe_capability": _probe_capability(evidence, effective),
             "details": (
                 "referências de integridade/tampering no APK"
-                if evidence
-                else "nenhuma referência de integridade no APK"
+                if effective
+                else (
+                    "apenas indícios fracos de integridade no APK"
+                    if evidence
+                    else "nenhuma referência de integridade no APK"
+                )
             ),
         }
+        if scan_errors:
+            # Um APK corrompido/ilegível não pode virar "nada encontrado":
+            # o erro fica explícito para o relatório.
+            result["error"] = "falha ao ler APK: " + "; ".join(scan_errors)
+        return result
 
     # ------------------------------------------------------------------
     # Dinâmico
@@ -207,6 +272,11 @@ class AntiTamperingCheck:
             return bool(self.xposed.detect().get("available"))
         except Exception:
             return False
+
+    def _baseline(self) -> Optional[dict]:
+        """Retorna o baseline do device, quando disponível."""
+        baseline = getattr(self.dm, "baseline", None)
+        return baseline if isinstance(baseline, dict) else None
 
     def _module_phase(self, package_name: str, window: int, tamper: bool) -> dict:
         """Executa a fase de controle/alteração pelo módulo do dispositivo."""
@@ -231,20 +301,51 @@ class AntiTamperingCheck:
             f"{item.get('method')}: {item.get('detail')}".strip(": ")
             for item in run.get("neutralized", [])
         ))
+        probes = list(run.get("probes") or [])
+        probe_text = [
+            f"{item.get('method')}: {item.get('detail')}".strip(": ")
+            for item in probes
+        ]
+        hook_installed = any(
+            str(item.get("method") or "").startswith("hook-installed:")
+            or str(item.get("method") or "") == "probe-installed"
+            or "hook-installed:" in str(item.get("detail") or "")
+            for item in probes
+        )
+        events = list(run.get("observed", [])) + list(run.get("neutralized", []))
+        signature_read = any(
+            str(item.get("method") or "").startswith("signature-read:")
+            for item in events
+        )
         error = phase.get("error") or run.get("error")
-        # O módulo pode emitir evidência mesmo quando a linha "ready"
-        # não aparece no recorte do logcat. Evidência de hook vale mais
-        # que o aviso genérico de "módulo não carregado".
-        if neutralized or observed:
+        # Evidência de sonda real vale mais que o aviso genérico de
+        # "módulo não carregado": o probe-installed só é emitido pelo
+        # módulo quando algum hook foi instalado.
+        if hook_installed or signature_read:
             error = None
+        failure = run.get("failure")
+        logcat: Dict[str, object] = {}
+        if not isinstance(failure, dict) or not failure.get("kind"):
+            logcat = analyze_logcat(
+                run.get("lines") or [],
+                package=package_name,
+                pid=run.get("pid"),
+            )
+            failure = classify_failure(logcat, self._baseline())
         return {
             "app_alive": run.get("app_alive_at_end"),
-            "tamper_installed": bool(neutralized or observed),
+            "tamper_installed": bool(hook_installed and signature_read),
+            "hook_installed": bool(hook_installed),
+            "signature_read": bool(signature_read),
             "sham": not tamper,
-            "messages": observed + [f"neutralized: {item}" for item in neutralized],
+            "messages": observed + [f"neutralized: {item}" for item in neutralized]
+            + probe_text,
             "neutralized": neutralized,
             "observed": observed,
+            "probes": probe_text,
             "module_ready": bool(run.get("module_ready")),
+            "failure": failure,
+            "logcat": logcat,
             "error": str(error) if error else None,
         }
 
@@ -362,27 +463,33 @@ class AntiTamperingCheck:
                 logcat = analyze_since(self.dm, logcat_mark, package_name, pid)
             except Exception:
                 logger.debug("Falha ao correlacionar logcat no tamper", exc_info=True)
+        failure = classify_failure(logcat, self._baseline())
 
-        installed = any(
-            token in str(item).lower()
-            for item in messages
-            for token in (
-                "instalando hooks", "hooks instalados",
-                "sonda de assinatura", "hookado", "alterado",
-            )
+        hook_installed = False
+        for item in messages:
+            match = re.match(r"hook-installed:\s*(\d+)", str(item))
+            if match and int(match.group(1)) > 0:
+                hook_installed = True
+                break
+        signature_read = any(
+            str(item).startswith("signature-read:") for item in messages
         )
+        installed = bool(hook_installed and signature_read)
         return {
             "app_alive": app_alive,
             "tamper_installed": installed,
+            "hook_installed": hook_installed,
+            "signature_read": signature_read,
             "sham": not tamper,
             "messages": messages,
-            "error": "; ".join(errors) if errors else None,
+            "failure": failure,
             "logcat": logcat,
+            "error": "; ".join(errors) if errors else None,
         }
 
     def probe_in_memory(self, package_name: str, window: int = 12) -> dict:
         """Compara controle sem tamper com a sonda de assinatura alterada."""
-        baseline = getattr(self.dm, "baseline", None)
+        baseline = self._baseline()
         if isinstance(baseline, dict) and baseline.get("available") and baseline.get(
             "alive_at_end"
         ) is False:
@@ -401,14 +508,21 @@ class AntiTamperingCheck:
         phase = self._module_phase if use_module else self._phase
         method = "module" if use_module else "frida"
         control = phase(package_name, window, tamper=False)
-        if control.get("error") or control.get("app_alive") is not True:
+        if control.get("app_alive") is not True:
             return {
                 "tamper_detected": None,
                 "bypass_successful": None,
                 "probe_method": method,
                 "skipped_reason": (
-                    "controle sem tamper não ficou vivo: "
-                    + str(control.get("error") or "app encerrou")
+                    "controle sem tamper não confirmou app vivo: "
+                    + str(
+                        control.get("error")
+                        or (
+                            "liveness desconhecida"
+                            if control.get("app_alive") is None
+                            else "app encerrou"
+                        )
+                    )
                 ),
                 "control_alive": control.get("app_alive"),
                 "tamper_alive": None,
@@ -445,21 +559,70 @@ class AntiTamperingCheck:
                 "timestamp": _now_iso(),
             }
 
-        detected = tamper.get("app_alive") is False
-        bypass = tamper.get("app_alive") is True
+        tamper_alive = tamper.get("app_alive")
+        if tamper_alive is None:
+            return {
+                "tamper_detected": None,
+                "bypass_successful": None,
+                "probe_method": method,
+                "skipped_reason": (
+                    "liveness do app na fase de tamper desconhecida; "
+                    "resultado inconclusivo"
+                ),
+                "control_alive": control.get("app_alive"),
+                "tamper_alive": None,
+                "control": control,
+                "probe": tamper,
+                "details": "sonda inconclusiva",
+                "timestamp": _now_iso(),
+            }
+
+        failure = tamper.get("failure") if isinstance(tamper.get("failure"), dict) else {}
+        death_kind = str(failure.get("kind") or "unknown")
+        if tamper_alive is False:
+            # Só uma reação atribuível ao RASP conta como detecção. Crash da
+            # instrumentação, start timeout ou morte sem classificação não
+            # provam que o app bloqueou a alteração.
+            if not failure.get("is_rasp"):
+                return {
+                    "tamper_detected": None,
+                    "bypass_successful": None,
+                    "probe_method": method,
+                    "skipped_reason": (
+                        "app encerrou na fase de tamper sem reação RASP "
+                        f"atribuível ({death_kind}); resultado inconclusivo"
+                    ),
+                    "control_alive": control.get("app_alive"),
+                    "tamper_alive": False,
+                    "control": control,
+                    "probe": tamper,
+                    "details": "sonda inconclusiva",
+                    "timestamp": _now_iso(),
+                }
+            return {
+                "tamper_detected": True,
+                "bypass_successful": False,
+                "probe_method": method,
+                "control_alive": control.get("app_alive"),
+                "tamper_alive": False,
+                "control": control,
+                "probe": tamper,
+                "details": (
+                    "app encerrou na fase com assinatura alterada "
+                    f"({death_kind}): tampering detectado"
+                ),
+                "timestamp": _now_iso(),
+            }
+
         return {
-            "tamper_detected": detected,
-            "bypass_successful": bypass,
+            "tamper_detected": False,
+            "bypass_successful": True,
             "probe_method": method,
             "control_alive": control.get("app_alive"),
-            "tamper_alive": tamper.get("app_alive"),
+            "tamper_alive": True,
             "control": control,
             "probe": tamper,
-            "details": (
-                "app encerrou na fase com assinatura alterada: tampering detectado"
-                if detected
-                else "app sobreviveu à assinatura alterada: tampering não bloqueado"
-            ),
+            "details": "app sobreviveu à assinatura alterada: tampering não bloqueado",
             "timestamp": _now_iso(),
         }
 
@@ -526,6 +689,32 @@ class AntiTamperingCheck:
         tamper_detected = None if probe is None else probe.get("tamper_detected")
         bypass_successful = None if probe is None else probe.get("bypass_successful")
         static_present = bool(static.get("static_detected"))
+        capability = str(static.get("probe_capability") or "unknown")
+        coverage_gap = None
+        if capability == "unsupported":
+            coverage_gap = (
+                "técnica estática sem equivalente na sonda de assinatura "
+                "(hash/CRC/Play Integrity/nativo); assinatura não exercitada"
+            )
+            if (
+                probe is not None
+                and probe.get("probe_method") != "repack"
+                and bypass_successful is True
+            ):
+                # O app sobreviveu, mas a checagem estática encontrada não
+                # é a que a sonda exercita: não há como declarar bypass.
+                tamper_detected = None
+                bypass_successful = None
+                probe = dict(probe)
+                probe.update({
+                    "bypass_successful": None,
+                    "tamper_detected": None,
+                    "skipped_reason": coverage_gap,
+                    "coverage_gap": coverage_gap,
+                })
+                bypass_skipped_reason = coverage_gap
+            elif bypass_successful is None and static_present:
+                bypass_skipped_reason = coverage_gap
         protection_detected = static_present or bool(tamper_detected)
 
         status_hint = None
@@ -592,6 +781,7 @@ class AntiTamperingCheck:
             ),
             "bypass_details": probe,
             "bypass_skipped_reason": bypass_skipped_reason,
+            "coverage_gap": coverage_gap,
             "static_detection": static,
             "static_analysis": (
                 {
@@ -599,13 +789,25 @@ class AntiTamperingCheck:
                     "version": (static.get("asc") or {}).get("version"),
                     "vector": "tamper",
                     "present": static_present,
+                    "static_present": bool(static.get("static_present")),
+                    "effective": static_present,
                     "confidence": static.get("confidence"),
+                    "probe_capability": capability,
+                    "coverage_gaps": static.get("coverage_gaps") or [],
                     "owners": static.get("owners") or {},
                     "app_evidence": bool(static.get("app_evidence")),
                     "coverage": (static.get("asc") or {}).get("coverage"),
                 }
                 if static.get("asc")
-                else None
+                else {
+                    "vector": "tamper",
+                    "present": static_present,
+                    "static_present": bool(static.get("static_present")),
+                    "effective": static_present,
+                    "confidence": static.get("confidence"),
+                    "probe_capability": capability,
+                    "coverage_gaps": static.get("coverage_gaps") or [],
+                }
             ),
             "app_detection": app_detection,
             "status_hint": status_hint,
