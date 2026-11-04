@@ -1515,9 +1515,12 @@ class AntiFridaCheck:
                 logcat.get("agent_terminated") or kind == "rasp_agent_terminated"
             )
             # Só evidência específica de Frida sustenta detecção. TLS,
-            # debug e root pertencem a outros vetores.
+            # debug e root pertencem a outros vetores. ``agent_terminated``
+            # não invalida essa evidência: a morte do agente pode ser a
+            # CONSEQUÊNCIA da detecção (o app mata o agente depois de
+            # perceber a instrumentação), e não apenas um crash isolado.
             frida_signals = _logcat_frida_signals(logcat)
-            if frida_signals and not agent_terminated:
+            if frida_signals:
                 found.extend(frida_signals)
                 if app_alive is False:
                     found.append(
@@ -1644,10 +1647,14 @@ class AntiFridaCheck:
         for entry in _logcat_frida_signals(logcat):
             if entry not in found:
                 found.append(entry)
-        if logcat.get("agent_terminated"):
+        if logcat.get("agent_terminated") and not found:
             # O agente Frida foi derrubado dentro do processo (stack em
-            # runtime.cc). Isso é falha da instrumentação, não prova de
-            # que o app detectou o Frida: a observação fica inconclusiva.
+            # runtime.cc) sem nenhum sinal específico de detecção antes
+            # disso: é falha da instrumentação, não prova de que o app
+            # detectou o Frida — a observação fica inconclusiva. Quando
+            # há sinais de detecção (``found``) anteriores à queda do
+            # agente, a morte do agente é a CONSEQUÊNCIA da detecção, e
+            # não descarta a evidência já capturada.
             observation_status = "inconclusive"
             error = (
                 "o agente de instrumentação terminou dentro do processo "
@@ -1679,14 +1686,20 @@ class AntiFridaCheck:
             kill_traced = any(item.startswith("app_kill") for item in found)
             agent_terminated = bool(logcat.get("agent_terminated"))
 
-            if agent_terminated:
-                # Falha da instrumentação, não "proteção resistiu".
+            if agent_terminated and not found:
+                # Falha da instrumentação, não "proteção resistiu" — só
+                # quando não há evidência de detecção prévia (``found``).
                 death_classification = "agent_terminated"
                 observation_status = "inconclusive"
                 error = (
                     "o agente de instrumentação terminou dentro do processo "
                     "alvo; não é possível atribuir a morte ao RASP"
                 )
+            elif agent_terminated:
+                # O app detectou o Frida (``found`` já preenchido) e o
+                # agente morreu em seguida: a morte é consequência da
+                # detecção, não invalida a evidência já capturada.
+                death_classification = "rasp_kill"
             elif kill_traced:
                 death_classification = "rasp_kill"
             elif baseline_died:

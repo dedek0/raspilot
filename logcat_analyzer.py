@@ -536,6 +536,7 @@ def analyze_logcat(
     categories: Dict[str, int] = {}
     high_categories: Dict[str, int] = {}
     target_lines: List[str] = []
+    operator_framework_lines: List[str] = []
 
     for raw in lines:
         line = _clip(raw)
@@ -562,6 +563,8 @@ def analyze_logcat(
             continue
 
         is_operator_framework = _is_operator_framework_line(line)
+        if is_operator_framework:
+            operator_framework_lines.append(line)
 
         for category, pattern in SECURITY_PATTERNS.items():
             if not pattern.search(line):
@@ -720,6 +723,8 @@ def analyze_logcat(
         "agent_terminated": agent_terminated,
         "instrumentation_kill": instrumentation_kill,
         "crash_origin": crash_origin,
+        "operator_framework_detected": bool(operator_framework_lines),
+        "operator_framework_lines": operator_framework_lines[-MAX_EVIDENCE_LINES:],
         "summary": detail,
         "suggestions": suggestions,
     }
@@ -951,6 +956,12 @@ def classify_failure(
             kind = "rasp_reaction"
         else:
             kind = "instrumentation_crash"
+    elif death.get("detected") and analysis.get("operator_framework_detected"):
+        # Morte sem categoria RASP própria, mas com o framework de
+        # hooking do módulo (Xposed/Vector/LSPosed) presente no logcat:
+        # provável anti-hook/anti-root detectando o próprio framework
+        # de instrumentação, não o vetor sob teste.
+        kind = "operator_framework_death"
     elif death.get("detected"):
         kind = "unknown_death"
     else:
@@ -960,7 +971,8 @@ def classify_failure(
         "kind": kind,
         "is_rasp": kind in ("rasp_reaction", "rasp_agent_terminated"),
         "is_instrumentation": kind in (
-            "start_timeout", "baseline_death", "instrumentation_crash"
+            "start_timeout", "baseline_death", "instrumentation_crash",
+            "operator_framework_death",
         ),
         "summary": str(analysis.get("summary", "")),
     }

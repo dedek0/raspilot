@@ -224,10 +224,13 @@ def _frida_detection(
     observation_status = "ok"
     error: Optional[str] = None
 
-    if app_alive and agent_crash:
-        # O agente do Frida quebrou dentro do processo: é falha da
+    if app_alive and agent_crash and not found:
+        # O agente do Frida quebrou dentro do processo sem nenhum sinal
+        # de detecção próprio capturado antes: é falha da
         # instrumentação, não reação do app. A observação é
-        # inconclusiva — nunca "o app detectou o Frida".
+        # inconclusiva — nunca "o app detectou o Frida". Quando há
+        # sinais (``found``), a queda do agente é consequência da
+        # detecção e não invalida a evidência já coletada.
         observation_status = "error"
         error = (
             "o agente de instrumentação terminou dentro do processo alvo; "
@@ -250,8 +253,11 @@ def _frida_detection(
         logcat_death = logcat.get("death") or {}
         logcat_rasp = bool(frida_signals)
         kill_traced = any(item.startswith("app_kill") for item in found)
-        if _agent_terminated(logcat):
-            # Falha da instrumentação: não é "proteção resistiu".
+        if _agent_terminated(logcat) and not (logcat_rasp or kill_traced):
+            # Falha da instrumentação, sem sinal de detecção próprio:
+            # não é "proteção resistiu". Quando há ``logcat_rasp`` ou
+            # ``kill_traced``, a queda do agente é consequência da
+            # detecção já capturada, não motivo para descartá-la.
             death_classification = "agent_terminated"
             observation_status = "inconclusive"
             error = (
@@ -404,8 +410,10 @@ def _hooking_detection(
         logcat_rasp = bool(hook_log_signals)
         hook_specific = bool(strong) or logcat_rasp
         kill_traced = any(item.startswith("app_kill") for item in strong)
-        if _agent_terminated(logcat):
-            # Falha da instrumentação: não é proteção anti-hook.
+        if _agent_terminated(logcat) and not hook_specific:
+            # Falha da instrumentação, sem sinal anti-hook próprio: não
+            # é proteção anti-hook. Com ``hook_specific``, a queda do
+            # agente é consequência da detecção já capturada.
             death_classification = "agent_terminated"
             observation_status = "inconclusive"
             error = (

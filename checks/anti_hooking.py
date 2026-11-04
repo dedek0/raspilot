@@ -1667,7 +1667,7 @@ class AntiHookingCheck:
                 or failure.get("kind") == "rasp_agent_terminated"
             )
             hook_signals = _logcat_hook_signals(logcat)
-            if agent_terminated:
+            if agent_terminated and not hook_signals:
                 return {
                     "detected": False,
                     "detection_methods_found": [],
@@ -1786,9 +1786,12 @@ class AntiHookingCheck:
         for entry in _logcat_hook_signals(logcat):
             method, _, detail = entry.partition(": ")
             add_signal(method, detail)
-        if logcat.get("agent_terminated"):
+        if logcat.get("agent_terminated") and not strong:
             # Falha da instrumentação (o agente quebrou dentro do
-            # processo): é contexto, não checagem anti-hook do app.
+            # processo), sem nenhum sinal anti-hook próprio já capturado:
+            # é contexto, não checagem anti-hook do app. Quando há sinais
+            # fortes, a morte do agente é consequência da detecção, e não
+            # invalida a evidência.
             observation_note = (
                 "o agente de instrumentação terminou dentro do processo "
                 "alvo; a observação é inconclusiva"
@@ -1831,15 +1834,19 @@ class AntiHookingCheck:
             kill_traced = any(item.startswith("app_kill") for item in strong)
             agent_terminated = bool(logcat.get("agent_terminated"))
 
-            if agent_terminated:
-                # O agente caiu dentro do processo: falha da
-                # instrumentação, não reação anti-hook.
+            if agent_terminated and not strong:
+                # O agente caiu dentro do processo sem sinal anti-hook
+                # próprio: falha da instrumentação, não reação anti-hook.
                 death_classification = "agent_terminated"
                 observation_status = "inconclusive"
                 error = (
                     "o agente de instrumentação terminou dentro do processo "
                     "alvo; não é possível atribuir a morte ao RASP"
                 )
+            elif agent_terminated:
+                # Sinal anti-hook já capturado antes da queda do agente:
+                # a morte é consequência da detecção, não a invalida.
+                death_classification = "rasp_kill"
             elif kill_traced:
                 death_classification = "rasp_kill"
             elif baseline_died:
@@ -2131,7 +2138,6 @@ class AntiHookingCheck:
             hook_signals = _logcat_hook_signals(logcat)
             if (
                 failure.get("is_rasp")
-                and not agent_terminated
                 and hook_signals
                 and app_alive is False
             ):
@@ -2246,9 +2252,13 @@ class AntiHookingCheck:
         # causa é atribuível ao RASP. Isso é uma conclusão sobre a
         # proteção (ela resistiu), não uma etapa que não rodou.
         failure = classify_failure(logcat, self._baseline())
+        hook_signals = _logcat_hook_signals(logcat)
         agent_terminated = bool(
-            logcat.get("agent_terminated")
-            or failure.get("kind") == "rasp_agent_terminated"
+            (
+                logcat.get("agent_terminated")
+                or failure.get("kind") == "rasp_agent_terminated"
+            )
+            and not hook_signals
         )
         blocked = bool(
             alive is False
