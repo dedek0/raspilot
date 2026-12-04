@@ -804,6 +804,14 @@ class AntiProxyCheck:
         elif alive is False and death == "baseline_death" and not strong:
             observation_status = "baseline_death"
             error = "app encerrou no baseline sem instrumentação"
+        elif alive is False and death == "operator_framework_death" and not strong:
+            observation_status = "inconclusive"
+            error = (
+                "app encerrou durante o probe com o framework de hooking "
+                "(Xposed/Vector) presente no logcat; a morte é provavelmente "
+                "anti-hook/anti-root reagindo ao framework, não à checagem "
+                "de proxy/VPN"
+            )
         elif alive is False and death == "unclassified_death" and not strong:
             observation_status = "inconclusive"
             error = (
@@ -1033,7 +1041,11 @@ class AntiProxyCheck:
             # do próprio app.
             if logcat.get("crash_origin") == "instrumentation":
                 return "instrumentation_crash"
+            if logcat.get("operator_framework_detected"):
+                return "operator_framework_death"
             return "unclassified_death"
+        if logcat.get("operator_framework_detected"):
+            return "operator_framework_death"
         return "unclassified_death"
 
     # ------------------------------------------------------------------

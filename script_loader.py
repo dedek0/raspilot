@@ -198,6 +198,49 @@ function raspilotApplyJavaCacheDir() {
     }
 }
 
+// Decide se a chamada interceptada partiu de código do próprio app.
+//
+// Os ganchos nativos de observação (strcmp/strstr/memcmp) vêem TODAS as
+// chamadas do processo — inclusive as do próprio agente do Frida, cujo
+// motor compara strings internas ('/frida/runtime/core.js') milhares de
+// vezes por segundo. Sem atribuir o chamador, o runtime do agente vira
+// "app detectou Frida". A atribuição usa o endereço de retorno: só é
+// código do app o sítio de chamada dentro de módulo carregado do
+// diretório do próprio app (/data/app, /data/data). Chamadas do agente
+// (mapeamento anônimo/memfd) e de bibliotecas do sistema ficam fora.
+//
+// O cache é por endereço de retorno: o mesmo sítio de chamada se repete
+// em função muito chamada, e a busca de módulo roda uma vez por sítio.
+// A helper só é acionada DEPOIS de um marcador casar — o custo no
+// caminho quente é zero.
+var raspilotCallerCache = {};
+
+function raspilotCallerIsAppCode(ctx) {
+    try {
+        var ret = ctx ? ctx.returnAddress : null;
+        if (ret === null || ret === undefined) { return false; }
+        var key = ret.toString();
+        if (Object.prototype.hasOwnProperty.call(raspilotCallerCache, key)) {
+            return raspilotCallerCache[key];
+        }
+        var mod = null;
+        try {
+            if (typeof Process !== 'undefined' &&
+                    typeof Process.findModuleByAddress === 'function') {
+                mod = Process.findModuleByAddress(ret);
+            }
+        } catch (e) { /* região anônima (agente/JIT) */ }
+        var path = mod === null ? '' : ('' + (mod.path || mod.name));
+        var owned =
+            path.indexOf('/data/app/') === 0 ||
+            path.indexOf('/data/data/') === 0;
+        raspilotCallerCache[key] = owned;
+        return owned;
+    } catch (e) {
+        return false;
+    }
+}
+
 function raspilotFindExport(moduleName, exportName) {
     try {
         if (typeof Process !== 'undefined' && typeof Process.getModuleByName === 'function') {

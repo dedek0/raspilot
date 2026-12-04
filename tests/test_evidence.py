@@ -35,12 +35,18 @@ class TestEvidenceTiering:
         )
 
     def test_generic_term_without_detection_verb_is_context(self):
-        """"root cause" em um log de app não é detecção de root."""
+        """"root cause" em um log de app não é detecção de root.
+
+        O padrão de baixa confiança não casa o ruído de plataforma
+        ("root = ...", "root view", "root cause"): nem evidência nem
+        contexto — a linha é simplesmente ignorada.
+        """
         analysis = analyze_logcat(
             [_line(PKG, "Root cause: java.lang.NullPointerException")], PKG, PID
         )
         assert analysis["has_rasp_evidence"] is False
-        assert analysis["context_signals"], "o termo deve ficar como contexto"
+        assert analysis["security_signals"] == []
+        assert analysis["context_signals"] == []
 
     def test_generic_term_with_detection_verb_is_a_detection(self):
         """"xposed detected" é reação do app."""
@@ -136,16 +142,40 @@ class TestDeathClassification:
         assert failure["kind"] in ("instrumentation_crash", "unknown_death")
 
     def test_crash_after_healthy_baseline_is_a_rasp_reaction(self):
-        """App estável sozinho que morre instrumentado bloqueou a auditoria."""
-        analysis = analyze_logcat(
-            [_line("libc", "Fatal signal 11 (SIGSEGV), code 1 in tid 4242")],
-            PKG, PID,
+        """App estável sozinho que morre instrumentado bloqueou a auditoria.
+
+        A atribuição exige backtrace apontando código do próprio app
+        (``crash_origin == "app"``): sem backtrace a origem é "unknown"
+        e não há como distinguir reação do app de crash da própria
+        instrumentação.
+        """
+        crash_with_app_frames = (
+            "10-16 10:00:00.000 999 999 F DEBUG   : pid: {pid}, tid: 4243, "
+            "name: worker  >>> com.app <<<".format(pid=PID),
+            "10-16 10:00:00.000 999 999 F DEBUG   :       #00 pc 0000000000012345  "
+            "/data/app/~~abc==/com.app-xyz/lib/arm64/libguard.so (guard_check+32)",
+            _line("libc", "Fatal signal 11 (SIGSEGV), code 1 in tid 4242"),
         )
+        analysis = analyze_logcat(list(crash_with_app_frames), PKG, PID)
+        assert analysis["crash_origin"] == "app"
         failure = classify_failure(
             analysis, {"available": True, "alive_at_end": True}
         )
         assert failure["kind"] == "rasp_reaction"
         assert failure["is_rasp"] is True
+
+    def test_crash_without_backtrace_stays_inconclusive(self):
+        """Backtrace não capturado não vira "app bloqueou a auditoria"."""
+        analysis = analyze_logcat(
+            [_line("libc", "Fatal signal 11 (SIGSEGV), code 1 in tid 4242")],
+            PKG, PID,
+        )
+        assert analysis["crash_origin"] == "unknown"
+        failure = classify_failure(
+            analysis, {"available": True, "alive_at_end": True}
+        )
+        assert failure["kind"] == "instrumentation_crash"
+        assert failure["is_rasp"] is False
 
     def test_crash_after_dead_baseline_stays_inconclusive(self):
         """App que já morre no baseline não é reação à instrumentação."""

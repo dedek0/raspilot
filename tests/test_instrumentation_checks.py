@@ -424,7 +424,7 @@ def test_run_all_emulador_modulo_sem_evidencia_vira_skip(clean_dm):
         }
     ), mock.patch.object(
         AntiEmulatorCheck, "classify_device",
-        return_value={"is_emulator": False, "emulator_type": None, "checks": {}, "confidence": "high"},
+        return_value={"is_emulator": True, "emulator_type": "qemu_avd", "checks": {}, "confidence": "high"},
     ):
         result = check.run_all("com.example.app", window=1)
     assert result["protection_detected"] is True
@@ -455,7 +455,7 @@ def test_run_all_emulador_so_canal_secundario_vira_skip(clean_dm):
         }
     ), mock.patch.object(
         AntiEmulatorCheck, "classify_device",
-        return_value={"is_emulator": False, "emulator_type": None,
+        return_value={"is_emulator": True, "emulator_type": "qemu_avd",
                       "checks": {}, "confidence": "high"},
     ):
         result = check.run_all("com.example.app", window=1)

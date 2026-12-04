@@ -796,9 +796,12 @@ class XposedManager:
         runtime = self.apply_runtime_config(config)
         steps.append({"step": "config", "ok": runtime["ok"], "detail": runtime["detail"]})
         if not runtime["ok"]:
-            # Sem override em execução, o comportamento do módulo é o
-            # compilado no APK. Este é o único caminho que exige um APK
-            # específico da fase; o build normal é compartilhado.
+            logger.warning(
+                "setprop de runtime (%s) não aplicou a configuração "
+                "(%s); recompilando o módulo com a config embutida "
+                "(fallback mais lento, exige reinstalação)",
+                config.label or config.as_property(), runtime["detail"],
+            )
             fallback = self.build(config, baked=True)
             steps.append({"step": "config_fallback", "ok": fallback["ok"],
                           "detail": fallback["detail"]})
@@ -809,6 +812,11 @@ class XposedManager:
                 if not reinstall["ok"]:
                     return {"ok": False, "steps": steps,
                             "error": reinstall["detail"]}
+                logger.info(
+                    "Fallback de config concluído para a fase '%s' via "
+                    "reinstalação do módulo baked",
+                    config.label or config.as_property(),
+                )
 
         return {"ok": True, "steps": steps, "error": None}
 

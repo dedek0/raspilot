@@ -15,6 +15,87 @@ from logcat_analyzer import (
 )
 
 
+class TestToolAndOperatorLogAttribution:
+    """Log da própria ferramenta e do framework do operador não é evidência do app.
+
+    A distinção é pela TAG da linha: o módulo do RASPilot e o framework
+    de hooking logam com a tag própria, enquanto o app reage com a tag
+    dele — mesmo que o corpo mencione "xposed".
+    """
+
+    EVT_READY = (
+        "10-16 10:00:00.000 1234 1234 I RASPilotModule: EVT|ready|module|"
+        "handleLoadPackage|pkg=com.app hook=off root=bypass tamper=off "
+        "emu=off proxy=off label=root-bypass"
+    )
+    OPERATOR_BRIDGE_STACK = (
+        "10-16 10:00:00.000 1234 1235 E VectorLegacyBridge: "
+        "at Ir.iT.FXmqEgoz.MF.URXa.XposedBridge$LegacyApiSupport.handleBefore"
+        "(r8-map-id-4e8fef884aca59aee337e225c9e17b9fd6ff1da7e14ff4119d1b2d3bae432287:25)"
+    )
+
+    def test_module_ready_line_is_never_high_confidence(self):
+        """A linha de ready do módulo cita o alvo e contém "tamper" (verbo
+        de detecção): sem a marcação tool:*, ela subia para confiança
+        alta e inflamava o veredito com log da própria auditoria."""
+        res = analyze_logcat([self.EVT_READY], package="com.app", pid=1234)
+        high = {s["category"] for s in res["security_signals"]
+                if s["confidence"] == "high"}
+        assert high == set()
+        assert res["high_categories"] == {}
+        tool = [s for s in res["security_signals"]
+                if s["category"].startswith("tool:")]
+        assert tool, "a linha deve aparecer como contexto tool:*"
+        assert all(s["confidence"] == "low" for s in tool)
+        assert res["has_rasp_evidence"] is False
+
+    def test_operator_bridge_stack_is_downgraded(self):
+        """Stack do framework do operador casa o padrão alto de hooking
+        ("XposedBridge") direto: sem downgrade, virava reação do app."""
+        res = analyze_logcat(
+            [self.OPERATOR_BRIDGE_STACK], package="com.app", pid=1234
+        )
+        hooking = [
+            s for s in res["security_signals"]
+            if "hooking" in s["category"]
+        ]
+        assert hooking, "a linha deve aparecer como contexto"
+        assert all(
+            s["category"].startswith("operator:") and s["confidence"] == "low"
+            for s in hooking
+        )
+        assert res["high_categories"] == {}
+        assert res["has_rasp_evidence"] is False
+
+    def test_app_reaction_mentioning_xposed_stays_high(self):
+        """A reação do app ("detected xposed framework") continua sendo
+        evidência alta — a tag é do app, não do operador."""
+        line = (
+            "10-16 10:00:00.000 1234 1234 I com.app : detected xposed framework"
+        )
+        res = analyze_logcat([line], package="com.app", pid=1234)
+        assert res["has_rasp_evidence"] is True
+        assert res["high_categories"].get("hooking")
+
+    def test_platform_root_noise_is_not_a_root_signal(self):
+        """Ruído de plataforma ("root =" do SoLoader, "root view" do
+        React Native) não gera nem evidência nem contexto de root."""
+        lines = [
+            "10-16 10:00:00.000 1234 1234 I SoLoader: Preparing SO source: "
+            "DirectorySoSource[root = /vendor/lib64 flags = 2]",
+            "10-16 10:00:01.000 1234 1234 I ReactNative: [GESTURE HANDLER] "
+            "Initialize gesture handler for root view "
+            "com.facebook.react.runtime.ReactSurfaceView{bf98363 V.E......}",
+        ]
+        res = analyze_logcat(lines, package="com.app", pid=1234)
+        root_signals = [
+            s for s in res["security_signals"] + res["context_signals"]
+            if "root" in s["category"]
+        ]
+        assert root_signals == []
+        assert res["has_rasp_evidence"] is False
+
+
 class TestAnalyzeLogcat:
     """Classificação de morte, segurança e TLS no logcat."""
 

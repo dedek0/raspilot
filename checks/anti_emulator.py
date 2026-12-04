@@ -1300,6 +1300,14 @@ class AntiEmulatorCheck:
                 "app encerrou no baseline sem instrumentação; a observação "
                 "anti-emulador é inconclusiva"
             )
+        elif app_alive is False and death_classification == "operator_framework_death" and not strong:
+            observation_status = "inconclusive"
+            error = (
+                "app encerrou durante o probe com o framework de hooking do "
+                "módulo (Xposed/Vector) presente no logcat; a morte é "
+                "provavelmente anti-hook/anti-root reagindo ao framework, "
+                "não à checagem anti-emulador"
+            )
         elif app_alive is False and death_classification == "unclassified_death" and not strong:
             observation_status = "inconclusive"
             error = (
@@ -1739,7 +1747,11 @@ class AntiEmulatorCheck:
             # do próprio app.
             if logcat.get("crash_origin") == "instrumentation":
                 return "instrumentation_crash"
+            if logcat.get("operator_framework_detected"):
+                return "operator_framework_death"
             return "unclassified_death"
+        if logcat.get("operator_framework_detected"):
+            return "operator_framework_death"
         return "unclassified_death"
 
     # ------------------------------------------------------------------
@@ -1903,6 +1915,14 @@ class AntiEmulatorCheck:
             error = (
                 "app encerrou no baseline sem instrumentação; a observação "
                 "anti-emulador é inconclusiva"
+            )
+        elif alive is False and death_classification == "operator_framework_death" and not strong:
+            observation_status = "inconclusive"
+            error = (
+                "app encerrou durante o probe do módulo com o framework de "
+                "hooking (Xposed/Vector) presente no logcat; a morte é "
+                "provavelmente anti-hook/anti-root reagindo ao framework, "
+                "não à checagem anti-emulador"
             )
         elif alive is False and death_classification == "unclassified_death" and not strong:
             observation_status = "inconclusive"
@@ -2231,13 +2251,31 @@ class AntiEmulatorCheck:
             static = self.detect_static(package_name, apk_path=apk_path)
 
         # Fase dinâmica: usa a detecção pré-calculada quando fornecida;
-        # caso contrário, cria um spawn próprio (uso standalone).
+        # caso contrário, cria um spawn próprio (uso standalone). Em
+        # device físico não há emulador real para o app enxergar — o
+        # probe/bypass custaria rebuilds e spawns sem nenhum sinal
+        # possível, então só roda quando o dispositivo de auditoria é
+        # de fato emulado. A análise estática continua sempre.
         session = None
         pid: Optional[int] = None
         app_detection: dict = {}
         probe_method = "frida"
+        device_is_emulator = bool(device.get("is_emulator"))
         if precomputed_detection is not None:
             app_detection = precomputed_detection
+        elif not device_is_emulator:
+            app_detection = {
+                "detected": False,
+                "detection_methods_found": [],
+                "strong_signals": [],
+                "weak_signals": [],
+                "app_alive_at_end": None,
+                "observation_status": "not_applicable",
+                "details": (
+                    "dispositivo de auditoria não é um emulador; sonda "
+                    "dinâmica anti-emulador não executada"
+                ),
+            }
         elif self.module_available():
             probe_method = "module"
             app_detection = self.attempt_module_probe(package_name, window=window)
@@ -2293,6 +2331,11 @@ class AntiEmulatorCheck:
             bypass_skipped_reason = "modo detect: bypass não executado"
         elif self.no_java and probe_method == "frida":
             bypass_skipped_reason = "--no-java: hooks Java necessários ao bypass"
+        elif not device_is_emulator and precomputed_bypass is None:
+            bypass_skipped_reason = (
+                "dispositivo de auditoria não é um emulador; bypass "
+                "anti-emulador não executado"
+            )
         elif protection_detected:
             if precomputed_bypass is not None:
                 bypass_details = precomputed_bypass

@@ -224,10 +224,13 @@ def _frida_detection(
     observation_status = "ok"
     error: Optional[str] = None
 
-    if app_alive and agent_crash:
-        # O agente do Frida quebrou dentro do processo: é falha da
+    if app_alive and agent_crash and not found:
+        # O agente do Frida quebrou dentro do processo sem nenhum sinal
+        # de detecção próprio capturado antes: é falha da
         # instrumentação, não reação do app. A observação é
-        # inconclusiva — nunca "o app detectou o Frida".
+        # inconclusiva — nunca "o app detectou o Frida". Quando há
+        # sinais (``found``), a queda do agente é consequência da
+        # detecção e não invalida a evidência já coletada.
         observation_status = "error"
         error = (
             "o agente de instrumentação terminou dentro do processo alvo; "
@@ -250,8 +253,11 @@ def _frida_detection(
         logcat_death = logcat.get("death") or {}
         logcat_rasp = bool(frida_signals)
         kill_traced = any(item.startswith("app_kill") for item in found)
-        if _agent_terminated(logcat):
-            # Falha da instrumentação: não é "proteção resistiu".
+        if _agent_terminated(logcat) and not (logcat_rasp or kill_traced):
+            # Falha da instrumentação, sem sinal de detecção próprio:
+            # não é "proteção resistiu". Quando há ``logcat_rasp`` ou
+            # ``kill_traced``, a queda do agente é consequência da
+            # detecção já capturada, não motivo para descartá-la.
             death_classification = "agent_terminated"
             observation_status = "inconclusive"
             error = (
@@ -277,12 +283,19 @@ def _frida_detection(
                 "carregamento (instrumentação)"
             )
         elif logcat.get("available") and logcat_death.get("kind") in ("crash", "anr"):
-            if baseline_healthy and logcat.get("crash_origin") != "instrumentation":
-                # O app sobreviveu sem instrumentação e morreu com ela:
-                # a instrumentação foi o gatilho. O app bloqueou a
-                # auditoria — que é o que uma proteção eficaz faz.
+            if baseline_healthy and logcat.get("crash_origin") == "app":
+                # O app sobreviveu sem instrumentação e morreu com ela,
+                # e o backtrace aponta código do próprio app: a
+                # instrumentação foi o gatilho e o app bloqueou a
+                # auditoria — o que uma proteção eficaz faz. Exige
+                # atribuição POSITIVA: origem "unknown" (backtrace não
+                # capturado) não distingue reação do app de crash
+                # causado pela própria instrumentação.
                 death_classification = "rasp_reaction"
             else:
+                # Sem baseline que prove que o app é estável sozinho —
+                # ou sem backtrace que atribua a queda ao app — a
+                # causa da morte não pode ser atribuída.
                 death_classification = "instrumentation_crash"
                 observation_status = "crashed"
                 error = (
@@ -404,8 +417,10 @@ def _hooking_detection(
         logcat_rasp = bool(hook_log_signals)
         hook_specific = bool(strong) or logcat_rasp
         kill_traced = any(item.startswith("app_kill") for item in strong)
-        if _agent_terminated(logcat):
-            # Falha da instrumentação: não é proteção anti-hook.
+        if _agent_terminated(logcat) and not hook_specific:
+            # Falha da instrumentação, sem sinal anti-hook próprio: não
+            # é proteção anti-hook. Com ``hook_specific``, a queda do
+            # agente é consequência da detecção já capturada.
             death_classification = "agent_terminated"
             observation_status = "inconclusive"
             error = (
@@ -431,12 +446,19 @@ def _hooking_detection(
                 "carregamento (instrumentação)"
             )
         elif logcat.get("available") and logcat_death.get("kind") in ("crash", "anr"):
-            if baseline_healthy and logcat.get("crash_origin") != "instrumentation":
-                # O app sobreviveu sem instrumentação e morreu com ela:
-                # a instrumentação foi o gatilho. O app bloqueou a
-                # auditoria — que é o que uma proteção eficaz faz.
+            if baseline_healthy and logcat.get("crash_origin") == "app":
+                # O app sobreviveu sem instrumentação e morreu com ela,
+                # e o backtrace aponta código do próprio app: a
+                # instrumentação foi o gatilho e o app bloqueou a
+                # auditoria — o que uma proteção eficaz faz. Exige
+                # atribuição POSITIVA: origem "unknown" (backtrace não
+                # capturado) não distingue reação do app de crash
+                # causado pela própria instrumentação.
                 death_classification = "rasp_reaction"
             else:
+                # Sem baseline que prove que o app é estável sozinho —
+                # ou sem backtrace que atribua a queda ao app — a
+                # causa da morte não pode ser atribuída.
                 death_classification = "instrumentation_crash"
                 observation_status = "crashed"
                 error = (

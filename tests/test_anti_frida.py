@@ -310,7 +310,38 @@ class TestAppDetection:
         with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
             res = check.check_frida_detection_in_app(session)
         assert res["vulnerable"] is False
+        assert res["detected"] is True
         assert any("Runtime.exec" in m for m in res["detection_methods_found"])
+
+    def test_captured_signals_count_as_protection_even_when_crashed(self):
+        """Sinais capturados sustentam proteção mesmo com janela em crash.
+
+        A observação terminou em ``crashed`` (vulnerable=None), mas o app
+        executou checagens reais antes de cair: ``detection_methods_found``
+        não pode ser descartado do veredito — o relatório dizia
+        "Detectado" e o bypass era pulado com "sem proteção identificada".
+        """
+        dm = mock.MagicMock()
+        check = AntiFridaCheck(dm, mode="bypass")
+        app_detection = {
+            "detected": False,
+            "detection_methods_found": ["native_strcmp: needle=frida-server"],
+            "vulnerable": None,
+            "observation_status": "crashed",
+            "app_alive_at_end": False,
+            "baseline": {"available": True, "alive_at_end": True},
+        }
+        check.attempt_bypass = mock.MagicMock(
+            return_value={"success": True, "method": "stealth"}
+        )
+        res = check.run_all(
+            session=mock.MagicMock(), pid=1234, package_name="com.app",
+            app_detection=app_detection, static_profile=None,
+        )
+        assert res["protection_detected"] is True
+        check.attempt_bypass.assert_called_once()
+        assert res["bypass_successful"] is True
+        assert res["bypass_skipped_reason"] is None
 
     def test_detection_script_exists(self):
         """O script de observação contém os hooks essenciais."""
@@ -328,6 +359,10 @@ class TestAppDetection:
         assert "raspilotFindExport" in DETECTION_SCRIPT
         assert "raspilotPerformJava" in DETECTION_SCRIPT
         assert "Module.findExportByName" not in DETECTION_SCRIPT
+        # Atribuição de chamador nos hooks nativos: sem ela, o runtime
+        # do próprio agente (strings internas como '/frida/runtime/
+        # core.js') era reportado como detecção do app.
+        assert "raspilotCallerIsAppCode" in DETECTION_SCRIPT
 
     def test_hook_install_errors_not_counted(self):
         """Erros de instalação do próprio script não viram detecção."""
@@ -532,7 +567,37 @@ class TestObservationReliability:
         assert any(s.startswith("logcat_frida") for s in res["detection_methods_found"])
 
     def test_crash_after_healthy_baseline_is_a_blocked_audit(self):
-        """App que sobrevive sem instrumentação e morre com ela bloqueou a auditoria."""
+        """App que sobrevive sem instrumentação e morre com ela bloqueou a auditoria.
+
+        A atribuição exige backtrace apontando código do próprio app:
+        sem backtrace (crash_origin "unknown") a morte não pode ser
+        creditada ao app — é inconclusiva, não "bloqueou".
+        """
+        dm = mock.MagicMock()
+        dm.is_app_alive.return_value = False
+        dm.capture_death_cause.return_value = {
+            "evidence": [], "signal": "SIGSEGV", "summary": "sinal fatal SIGSEGV",
+        }
+        dm.logcat_since.return_value = [
+            "10-16 10:00:00.000 999 999 F DEBUG   : pid: 1234, tid: 1235, "
+            "name: worker  >>> com.app <<<",
+            "10-16 10:00:00.000 999 999 F DEBUG   :       #00 pc 0000000000012345  "
+            "/data/app/~~abc==/com.app-xyz/lib/arm64/libguard.so (guard_check+32)",
+            "10-16 10:00:00.000 1234 1234 F libc: Fatal signal 11 (SIGSEGV), pid 1234",
+        ]
+        dm.baseline = {"available": True, "alive_at_end": True}
+        check = AntiFridaCheck(dm)
+        with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_frida_detection_in_app(
+                FakeSession(messages=[]), window=2, pid=1234,
+                package_name="com.app", logcat_mark=0,
+            )
+        assert res["vulnerable"] is False
+        assert res["death_classification"] == "rasp_reaction"
+        assert any(s.startswith("app_terminated") for s in res["detection_methods_found"])
+
+    def test_crash_without_backtrace_is_inconclusive_even_with_baseline(self):
+        """Crash sem backtrace capturado não vira "app bloqueou a auditoria"."""
         dm = mock.MagicMock()
         dm.is_app_alive.return_value = False
         dm.capture_death_cause.return_value = {
@@ -548,9 +613,9 @@ class TestObservationReliability:
                 FakeSession(messages=[]), window=2, pid=1234,
                 package_name="com.app", logcat_mark=0,
             )
-        assert res["vulnerable"] is False
-        assert res["death_classification"] == "rasp_reaction"
-        assert any(s.startswith("app_terminated") for s in res["detection_methods_found"])
+        assert res["observation_status"] == "crashed"
+        assert res["death_classification"] == "instrumentation_crash"
+        assert res["detected"] is False
 
     def test_crash_without_baseline_is_inconclusive(self):
         """Sem baseline não há como atribuir a causa da morte."""

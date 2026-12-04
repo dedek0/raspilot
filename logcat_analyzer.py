@@ -126,7 +126,12 @@ TLS_ERROR_CONTEXT_PATTERN = re.compile(
 LOW_CONFIDENCE_PATTERNS = {
     "root": re.compile(
         r"\b(magisk|supersu|superuser|apatch|kernelsu|rootbeer|"
-        r"root(?:ed|ing)?|/system/(?:x?bin)/su|su binary)\b",
+        # "root" solto casa ruído de plataforma: o debug dump do SoLoader
+        # ("DirectorySoSource[root = ...]"), o "root view" do React Native
+        # e o "root cause" de mensagens de erro. O lookahead exclui esses
+        # contextos sem perder "rooted device"/"root detection".
+        r"root(?:ed|ing)?(?!\s*(?:=|view\b|cause\b|of\b))|"
+        r"/system/(?:x?bin)/su|su binary)\b",
         re.I,
     ),
     "frida": re.compile(r"\b(frida|gadget)\b", re.I),
@@ -177,6 +182,13 @@ OPERATOR_FRAMEWORK_TAGS = (
     "vector", "lsposed", "edxposed", "xposed", "epic", "yahfa", "sandhook",
     "riru", "zygisk", "corepatch", "lspatch",
 )
+
+# Tags do próprio RASPilot: o log do módulo descreve a ferramenta, nunca
+# a proteção do app auditado. Sem isso, a linha de ready do módulo — que
+# sempre cita o pacote alvo e carrega tokens como "root"/"hook"/"tamper"
+# — subia para confiança alta e inflamava o veredito com log da própria
+# auditoria.
+TOOL_LOG_TAGS = ("raspilotmodule",)
 
 # Categorias de evidência de segurança. A lista é intencionalmente
 # conservadora: termos genéricos só contam quando a linha também cita o
@@ -241,13 +253,36 @@ DETECTION_VERB_PATTERN = re.compile(
 )
 
 
+def _line_tag(line: str) -> str:
+    """Extrai a tag de log da linha (em minúsculas).
+
+    A tag identifica o AUTOR da linha. Operador e ferramenta precisam
+    dela para não tratar a reação de um app como contaminação do
+    ambiente — e vice-versa.
+
+    Args:
+        line: Linha de logcat (normalizada por :func:`_clip`).
+
+    Returns:
+        A tag em minúsculas, ou string vazia quando o formato não
+        permite extrair (linhas do buffer de events, por exemplo).
+    """
+    match = _LOGCAT_TAG_PATTERN.match(line or "")
+    if match is None:
+        return ""
+    return match.group(1).lower()
+
+
 def _is_operator_framework_line(line: str) -> bool:
     """Indica se a linha pertence à tag de um framework de hooking.
 
     Ferramentas de hooking instaladas no device escrevem no logcat com a
     própria tag. Quando o alvo está no escopo delas, o log resultante
-    descreve a ferramenta de instrumentação do operador, não a proteção do
-    app auditado.
+    descreve a ferramenta de instrumentação do operador, não a proteção
+    do app auditado. A distinção é pela TAG: um app que reage
+    ("detected xposed framework" na tag dele) continua sendo reação —
+    casar token no corpo classificava a reação do app como ruído do
+    operador.
 
     Args:
         line: Linha do logcat.
@@ -255,9 +290,40 @@ def _is_operator_framework_line(line: str) -> bool:
     Returns:
         True se a linha pertence a um framework de hooking do operador.
     """
+    tag = _line_tag(line)
+    if tag:
+        return any(
+            tag.startswith(known) for known in OPERATOR_FRAMEWORK_TAGS
+        )
+    # Formato sem tag reconhecível (events/brief): mantém a busca por
+    # token no corpo, como antes.
     low = (line or "").lower()
-    for tag in OPERATOR_FRAMEWORK_TAGS:
-        if re.search(rf"\b{re.escape(tag)}\b", low):
+    for known in OPERATOR_FRAMEWORK_TAGS:
+        if re.search(rf"\b{re.escape(known)}\b", low):
+            return True
+    return False
+
+
+def _is_tool_log_line(line: str) -> bool:
+    """Indica se a linha é log do próprio RASPilot (módulo/ferramenta).
+
+    O módulo de instrumentação escreve no logcat do processo alvo com a
+    tag própria. Essas linhas descrevem o que a ferramenta fez — nunca
+    uma reação do app — e não podem sustentar evidência de segurança
+    em nenhuma confiança.
+
+    Args:
+        line: Linha do logcat.
+
+    Returns:
+        True se a linha pertence ao log da própria ferramenta.
+    """
+    tag = _line_tag(line)
+    if tag:
+        return any(tag.startswith(known) for known in TOOL_LOG_TAGS)
+    low = (line or "").lower()
+    for known in TOOL_LOG_TAGS:
+        if re.search(rf"\b{re.escape(known)}\b", low):
             return True
     return False
 
@@ -345,6 +411,15 @@ def _clip(line: str) -> str:
 # ``MM-DD HH:MM:SS.mmm PID TID LEVEL TAG: mensagem``.
 _LOGCAT_HEADER_PATTERN = re.compile(
     r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+(\d+)\s+\d+\s+[VDIWEF]"
+)
+
+# Tag da linha (formato threadtime): o identificador entre o nível e os
+# dois-pontos. É a tag que distingue o autor do log — o framework do
+# operador e o módulo do RASPilot logam com a PRÓPRIA tag, enquanto o
+# app reage com a tag dele (mesmo que o corpo mencione "xposed").
+_LOGCAT_TAG_PATTERN = re.compile(
+    r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+\d+\s+[VDIWEF]\s+"
+    r"([^\s:]{1,23})\s*:"
 )
 
 # Formato "brief" do buffer de events: ``I/am_proc_died( 1234): ...``.
@@ -536,6 +611,7 @@ def analyze_logcat(
     categories: Dict[str, int] = {}
     high_categories: Dict[str, int] = {}
     target_lines: List[str] = []
+    operator_framework_lines: List[str] = []
 
     for raw in lines:
         line = _clip(raw)
@@ -562,6 +638,9 @@ def analyze_logcat(
             continue
 
         is_operator_framework = _is_operator_framework_line(line)
+        is_tool_log = _is_tool_log_line(line)
+        if is_operator_framework:
+            operator_framework_lines.append(line)
 
         for category, pattern in SECURITY_PATTERNS.items():
             if not pattern.search(line):
@@ -578,10 +657,20 @@ def analyze_logcat(
                 continue
             # Termo genérico acompanhado de verbo de detecção sobe para
             # confiança alta: "xposed detected" é reação do app, "xposed"
-            # sozinho é apenas um nome em um log.
-            if confidence == "low" and base not in (
-                "security_sdk", "integrity", "emulator", "debug",
-            ) and DETECTION_VERB_PATTERN.search(line):
+            # sozinho é apenas um nome em um log. O upgrade nunca se
+            # aplica ao log da própria ferramenta nem ao framework do
+            # operador: "root=bypass ... tamper=off" na linha de ready do
+            # módulo continha o verbo "tamper" e promovia o log da
+            # auditoria a evidência contra o app.
+            if (
+                confidence == "low"
+                and base not in (
+                    "security_sdk", "integrity", "emulator", "debug",
+                )
+                and not is_operator_framework
+                and not is_tool_log
+                and DETECTION_VERB_PATTERN.search(line)
+            ):
                 confidence = "high"
             # Termos genéricos exigem o package na mesma linha (o pid
             # sozinho pode casar com timestamps/endereços). Termos muito
@@ -624,10 +713,20 @@ def analyze_logcat(
             ):
                 base = "frida_agent_crash"
                 confidence = "low"
+            # Log da própria ferramenta (módulo RASPilot) descreve a
+            # auditoria, não o app: fica como contexto "tool:*", em
+            # confiança baixa, sem nunca sustentar veredito.
+            if is_tool_log:
+                base = f"tool:{base}"
+                confidence = "low"
             # Log de framework de hooking do operador não é evidência de
-            # proteção do app auditado: é contaminação do ambiente.
-            if is_operator_framework and confidence == "low":
+            # proteção do app auditado: é contaminação do ambiente. Vale
+            # para qualquer confiança — uma linha "XposedBridge" de stack
+            # do framework casa o padrão alto de hooking e, sem o
+            # downgrade, virava reação do app.
+            elif is_operator_framework:
                 base = f"operator:{base}"
+                confidence = "low"
             entry = {"category": base, "confidence": confidence, "line": line}
             if entry not in security:
                 security.append(entry)
@@ -720,6 +819,8 @@ def analyze_logcat(
         "agent_terminated": agent_terminated,
         "instrumentation_kill": instrumentation_kill,
         "crash_origin": crash_origin,
+        "operator_framework_detected": bool(operator_framework_lines),
+        "operator_framework_lines": operator_framework_lines[-MAX_EVIDENCE_LINES:],
         "summary": detail,
         "suggestions": suggestions,
     }
@@ -945,12 +1046,21 @@ def classify_failure(
         # A ressalva é quando o backtrace aponta a instrumentação como
         # autora da queda (o agente do Frida, ou o glue JNI do ART que
         # ele aciona): aí a morte é da ferramenta, não do app, e o
-        # veredito fica inconclusivo.
+        # veredito fica inconclusivo. Origem "unknown" — backtrace não
+        # capturado — tem o mesmo problema: sem atribuição positiva não
+        # há como distinguir reação do app de crash causado pela
+        # própria instrumentação, e o honesto também é inconclusivo.
         origin = str(analysis.get("crash_origin") or "unknown")
-        if baseline_healthy and origin != "instrumentation":
+        if baseline_healthy and origin == "app":
             kind = "rasp_reaction"
         else:
             kind = "instrumentation_crash"
+    elif death.get("detected") and analysis.get("operator_framework_detected"):
+        # Morte sem categoria RASP própria, mas com o framework de
+        # hooking do módulo (Xposed/Vector/LSPosed) presente no logcat:
+        # provável anti-hook/anti-root detectando o próprio framework
+        # de instrumentação, não o vetor sob teste.
+        kind = "operator_framework_death"
     elif death.get("detected"):
         kind = "unknown_death"
     else:
@@ -960,7 +1070,8 @@ def classify_failure(
         "kind": kind,
         "is_rasp": kind in ("rasp_reaction", "rasp_agent_terminated"),
         "is_instrumentation": kind in (
-            "start_timeout", "baseline_death", "instrumentation_crash"
+            "start_timeout", "baseline_death", "instrumentation_crash",
+            "operator_framework_death",
         ),
         "summary": str(analysis.get("summary", "")),
     }
