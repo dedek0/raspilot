@@ -38,6 +38,7 @@ class TestJavaBridge:
         prepared = script_loader.prepare_script("send(1);")
         assert "function raspilotFindExport" in prepared
         assert "function raspilotPerformJava" in prepared
+        assert "function raspilotCallerIsAppCode" in prepared
         assert "performNow" in prepared
         assert "findGlobalExportByName" in prepared
 

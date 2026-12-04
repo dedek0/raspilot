@@ -483,6 +483,12 @@ function noteSensitiveDirFd(fd, label) {
 }
 
 // Native: strstr/strcmp em libc buscando 'frida' (técnica clássica).
+//
+// A atribuição do chamador é obrigatória: o motor do próprio agente
+// compara strings internas ('/frida/runtime/core.js') dezenas de
+// milhares de vezes por segundo, e sem filtrar a origem o runtime da
+// ferramenta virava "app detectou Frida". Só conta a chamada que
+// partiu de código do próprio app (ver raspilotCallerIsAppCode).
 if (!RASPILOT_JAVA_ONLY) {
 ['strstr', 'strcmp'].forEach(function (name) {
     try {
@@ -496,13 +502,15 @@ if (!RASPILOT_JAVA_ONLY) {
                     if (name === 'strstr') {
                         // (haystack, needle): o termo procurado é o
                         // segundo argumento.
-                        if (looksLikeFrida(b)) {
+                        if (looksLikeFrida(b) && raspilotCallerIsAppCode(this)) {
                             reportDetection('native_' + name, 'needle=' + b);
                         }
                     } else if (looksLikeFrida(a) || looksLikeFrida(b)) {
                         // O lado que contém o termo é o needle real.
-                        var hit = looksLikeFrida(a) ? a : b;
-                        reportDetection('native_' + name, 'needle=' + hit);
+                        if (raspilotCallerIsAppCode(this)) {
+                            var hit = looksLikeFrida(a) ? a : b;
+                            reportDetection('native_' + name, 'needle=' + hit);
+                        }
                     }
                 } catch (e) { /* best-effort */ }
             }
@@ -805,8 +813,13 @@ try {
                     if (n > 0 && n <= 64) {
                         if (bytesContainFrida(args[0].readByteArray(n)) ||
                                 bytesContainFrida(args[1].readByteArray(n))) {
-                            reportDetection('native_memcmp',
-                                'buffer contém nome de artefato de instrumentação');
+                            // Buffers com marcador podem ser do próprio
+                            // motor do agente (strings internas): só
+                            // contam quando a chamada partiu do app.
+                            if (raspilotCallerIsAppCode(this)) {
+                                reportDetection('native_memcmp',
+                                    'buffer contém nome de artefato de instrumentação');
+                            }
                         }
                     }
                 } catch (e) { /* best-effort */ }
@@ -1714,14 +1727,19 @@ class AntiFridaCheck:
             elif logcat_rasp:
                 death_classification = "rasp_reaction"
             elif logcat.get("available") and logcat_death.get("kind") in ("crash", "anr"):
-                if baseline_healthy and logcat.get("crash_origin") != "instrumentation":
-                    # O app sobreviveu sem instrumentação e morreu com ela:
-                    # a instrumentação foi o gatilho. O app bloqueou a
-                    # auditoria — que é o que uma proteção eficaz faz.
+                if baseline_healthy and logcat.get("crash_origin") == "app":
+                    # O app sobreviveu sem instrumentação e morreu com ela,
+                    # e o backtrace aponta código do próprio app: a
+                    # instrumentação foi o gatilho e o app bloqueou a
+                    # auditoria — o que uma proteção eficaz faz. Exige
+                    # atribuição POSITIVA: origem "unknown" (backtrace não
+                    # capturado) não distingue reação do app de crash
+                    # causado pela própria instrumentação.
                     death_classification = "rasp_reaction"
                 else:
-                    # Sem baseline que prove que o app é estável sozinho,
-                    # a causa da morte não pode ser atribuída.
+                    # Sem baseline que prove que o app é estável sozinho —
+                    # ou sem backtrace que atribua a queda ao app — a
+                    # causa da morte não pode ser atribuída.
                     death_classification = "instrumentation_crash"
                     observation_status = "crashed"
                     error = (
@@ -1760,6 +1778,7 @@ class AntiFridaCheck:
             else (not found)
         )
         result = {
+            "detected": bool(found),
             "detection_methods_found": found,
             "vulnerable": vulnerable,
             "app_alive_at_end": app_alive,
@@ -2196,8 +2215,15 @@ class AntiFridaCheck:
             and static_view.get("present")
             and static_confidence == "high"
         )
-        detected_by_app = bool(app_detection.get("detected")) or (
-            app_detection.get("vulnerable") is False
+        # ``detected`` só existia no fluxo combinado; o fluxo standalone
+        # expõe os sinais capturados em ``detection_methods_found``. Sem
+        # o fallback, uma observação que termina em crash descartava
+        # sinais reais já capturados e o veredito dizia "sem proteção"
+        # com "Detectado" no relatório — o bypass nem era tentado.
+        detected_by_app = (
+            bool(app_detection.get("detected"))
+            or bool(app_detection.get("detection_methods_found"))
+            or (app_detection.get("vulnerable") is False)
         )
         protection_detected = static_present or detected_by_app
         protection_sources = []

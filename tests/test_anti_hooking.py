@@ -565,6 +565,9 @@ class TestAppDetection:
             "raspilotFindExport", "raspilotPerformJava",
         ):
             assert marker in HOOK_DETECTION_SCRIPT, f"hook ausente: {marker}"
+        # Atribuição de chamador: sem ela, o próprio runtime do agente
+        # (comparações internas de string) virava checagem do app.
+        assert "raspilotCallerIsAppCode" in HOOK_DETECTION_SCRIPT
         assert "Module.findExportByName" not in HOOK_DETECTION_SCRIPT
 
     def test_detection_script_covers_new_probes(self):
@@ -1201,7 +1204,37 @@ class TestLogcatCorrelation:
         assert any(s.startswith("logcat_hooking") for s in res["strong_signals"])
 
     def test_crash_after_healthy_baseline_is_a_blocked_audit(self):
-        """App que sobrevive sem instrumentação e morre com ela bloqueou a auditoria."""
+        """App que sobrevive sem instrumentação e morre com ela bloqueou a auditoria.
+
+        A atribuição exige backtrace apontando código do próprio app:
+        sem backtrace (crash_origin "unknown") a morte não pode ser
+        creditada ao app.
+        """
+        dm = mock.MagicMock()
+        dm.is_app_alive.return_value = False
+        dm.capture_death_cause.return_value = {
+            "evidence": [], "signal": "SIGSEGV", "summary": "SIGSEGV",
+        }
+        dm.logcat_since.return_value = [
+            "10-16 10:00:00.000 999 999 F DEBUG   : pid: 42, tid: 43, "
+            "name: worker  >>> com.app <<<",
+            "10-16 10:00:00.000 999 999 F DEBUG   :       #00 pc 0000000000012345  "
+            "/data/app/~~abc==/com.app-xyz/lib/arm64/libguard.so (guard_check+32)",
+            "10-16 10:00:00.000 42 42 F libc: Fatal signal 11 (SIGSEGV), pid 42",
+        ]
+        dm.baseline = {"available": True, "alive_at_end": True}
+        check = AntiHookingCheck(dm)
+        with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = check.check_hook_detection_in_app(
+                FakeSession(), window=2, pid=42, package_name="com.app",
+                logcat_mark=0,
+            )
+        assert res["observation_status"] == "ok"
+        assert res["death_classification"] == "rasp_reaction"
+        assert res["detected"] is True
+
+    def test_crash_without_backtrace_is_inconclusive_even_with_baseline(self):
+        """Crash sem backtrace capturado não vira "app bloqueou a auditoria"."""
         dm = mock.MagicMock()
         dm.is_app_alive.return_value = False
         dm.capture_death_cause.return_value = {
@@ -1217,9 +1250,8 @@ class TestLogcatCorrelation:
                 FakeSession(), window=2, pid=42, package_name="com.app",
                 logcat_mark=0,
             )
-        assert res["observation_status"] == "ok"
-        assert res["death_classification"] == "rasp_reaction"
-        assert res["detected"] is True
+        assert res["observation_status"] == "crashed"
+        assert res["death_classification"] == "instrumentation_crash"
 
     def test_crash_without_baseline_is_inconclusive(self):
         """Sem baseline não há como atribuir a causa da morte."""

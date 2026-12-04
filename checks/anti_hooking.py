@@ -622,6 +622,10 @@ function shortText(value) {
     return text.length > 120 ? text.substring(0, 119) + '…' : text;
 }
 
+// A atribuição do chamador evita o falso positivo clássico: o motor do
+// próprio agente compara strings internas dezenas de milhares de vezes
+// por segundo, e sem filtrar a origem o runtime da ferramenta virava
+// "app executou checagem anti-hook" (ver raspilotCallerIsAppCode).
 ['strstr', 'strcmp', 'strcasestr'].forEach(function (name) {
     try {
         var addr = raspilotFindExport('libc.so', name);
@@ -635,14 +639,16 @@ function shortText(value) {
                         // (haystack, needle): o termo procurado é o
                         // segundo argumento. Reportar o haystack como
                         // "needle" tornava a evidência enganosa.
-                        if (matchesHookFramework(b)) {
+                        if (matchesHookFramework(b) && raspilotCallerIsAppCode(this)) {
                             report('native_' + name, 'needle=' + shortText(b));
                         }
                     } else if (matchesHookFramework(a) || matchesHookFramework(b)) {
-                        // strcmp compara dois lados; o lado que casa é o
-                        // termo procurado pelo app.
-                        var hit = matchesHookFramework(a) ? a : b;
-                        report('native_' + name, 'needle=' + shortText(hit));
+                        if (raspilotCallerIsAppCode(this)) {
+                            // strcmp compara dois lados; o lado que casa é o
+                            // termo procurado pelo app.
+                            var hit = matchesHookFramework(a) ? a : b;
+                            report('native_' + name, 'needle=' + shortText(hit));
+                        }
                     }
                 } catch (e) { /* best-effort */ }
             }
@@ -666,7 +672,12 @@ try {
                     if (n > 0 && n <= 64) {
                         if (bytesContainHook(args[0].readByteArray(n)) ||
                                 bytesContainHook(args[1].readByteArray(n))) {
-                            report('native_memcmp', 'buffer contém string de framework');
+                            // Buffers com string de framework podem ser
+                            // do próprio motor do agente: só conta a
+                            // comparação que partiu de código do app.
+                            if (raspilotCallerIsAppCode(this)) {
+                                report('native_memcmp', 'buffer contém string de framework');
+                            }
                         }
                     }
                 } catch (e) { /* best-effort */ }
@@ -1861,14 +1872,19 @@ class AntiHookingCheck:
             elif logcat_rasp:
                 death_classification = "rasp_reaction"
             elif logcat.get("available") and logcat_death.get("kind") in ("crash", "anr"):
-                if baseline_healthy and logcat.get("crash_origin") != "instrumentation":
-                    # O app sobreviveu sem instrumentação e morreu com ela:
-                    # a instrumentação foi o gatilho. O app bloqueou a
-                    # auditoria — que é o que uma proteção eficaz faz.
+                if baseline_healthy and logcat.get("crash_origin") == "app":
+                    # O app sobreviveu sem instrumentação e morreu com ela,
+                    # e o backtrace aponta código do próprio app: a
+                    # instrumentação foi o gatilho e o app bloqueou a
+                    # auditoria — o que uma proteção eficaz faz. Exige
+                    # atribuição POSITIVA: origem "unknown" (backtrace não
+                    # capturado) não distingue reação do app de crash
+                    # causado pela própria instrumentação.
                     death_classification = "rasp_reaction"
                 else:
-                    # Sem baseline que prove que o app é estável sozinho,
-                    # a causa da morte não pode ser atribuída.
+                    # Sem baseline que prove que o app é estável sozinho —
+                    # ou sem backtrace que atribua a queda ao app — a
+                    # causa da morte não pode ser atribuída.
                     death_classification = "instrumentation_crash"
                     observation_status = "crashed"
                     error = (

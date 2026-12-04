@@ -283,12 +283,19 @@ def _frida_detection(
                 "carregamento (instrumentação)"
             )
         elif logcat.get("available") and logcat_death.get("kind") in ("crash", "anr"):
-            if baseline_healthy and logcat.get("crash_origin") != "instrumentation":
-                # O app sobreviveu sem instrumentação e morreu com ela:
-                # a instrumentação foi o gatilho. O app bloqueou a
-                # auditoria — que é o que uma proteção eficaz faz.
+            if baseline_healthy and logcat.get("crash_origin") == "app":
+                # O app sobreviveu sem instrumentação e morreu com ela,
+                # e o backtrace aponta código do próprio app: a
+                # instrumentação foi o gatilho e o app bloqueou a
+                # auditoria — o que uma proteção eficaz faz. Exige
+                # atribuição POSITIVA: origem "unknown" (backtrace não
+                # capturado) não distingue reação do app de crash
+                # causado pela própria instrumentação.
                 death_classification = "rasp_reaction"
             else:
+                # Sem baseline que prove que o app é estável sozinho —
+                # ou sem backtrace que atribua a queda ao app — a
+                # causa da morte não pode ser atribuída.
                 death_classification = "instrumentation_crash"
                 observation_status = "crashed"
                 error = (
@@ -439,12 +446,19 @@ def _hooking_detection(
                 "carregamento (instrumentação)"
             )
         elif logcat.get("available") and logcat_death.get("kind") in ("crash", "anr"):
-            if baseline_healthy and logcat.get("crash_origin") != "instrumentation":
-                # O app sobreviveu sem instrumentação e morreu com ela:
-                # a instrumentação foi o gatilho. O app bloqueou a
-                # auditoria — que é o que uma proteção eficaz faz.
+            if baseline_healthy and logcat.get("crash_origin") == "app":
+                # O app sobreviveu sem instrumentação e morreu com ela,
+                # e o backtrace aponta código do próprio app: a
+                # instrumentação foi o gatilho e o app bloqueou a
+                # auditoria — o que uma proteção eficaz faz. Exige
+                # atribuição POSITIVA: origem "unknown" (backtrace não
+                # capturado) não distingue reação do app de crash
+                # causado pela própria instrumentação.
                 death_classification = "rasp_reaction"
             else:
+                # Sem baseline que prove que o app é estável sozinho —
+                # ou sem backtrace que atribua a queda ao app — a
+                # causa da morte não pode ser atribuída.
                 death_classification = "instrumentation_crash"
                 observation_status = "crashed"
                 error = (
