@@ -246,6 +246,32 @@ def test_hookshield_tem_sondas_ativas_e_cobertura():
         assert marker in source, f"sonda/hook ausente: {marker}"
 
 
+def test_proxyshield_hooka_seletor_concreto():
+    """O hook de select(URI) mira a classe concreta do seletor default.
+
+    ``java.net.ProxySelector.select`` é ABSTRATO no boot classpath: o
+    hook na classe base sempre falhava com IllegalArgumentException e o
+    canal de proxy ficava morto (nenhuma observação, nenhum spoof). O
+    alvo agora é a classe concreta resgatada em runtime — na instalação
+    via getDefault(), ou depois via getDefault()/setDefault() do app.
+    """
+    from instrumentation.manager import MODULE_SRC_DIR
+
+    source = open(
+        f"{MODULE_SRC_DIR}/src/com/raspilot/module/ProxyShield.java",
+        encoding="utf-8",
+    ).read()
+    for marker in (
+        "hookSelectorSelect",
+        "hookDefaultSelectorSelect",
+        "ProxySelector.getDefault()",
+        '"setDefault", ProxySelector.class',
+        "SELECT_HOOKED",
+        "hook em ",
+    ):
+        assert marker in source, f"hook do seletor concreto ausente: {marker}"
+
+
 # ----------------------------------------------------------------------
 # Evidência
 # ----------------------------------------------------------------------

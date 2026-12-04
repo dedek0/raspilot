@@ -33,6 +33,9 @@ public final class ProxyShield {
     /** Transporte VPN em NetworkCapabilities. */
     private static final int TRANSPORT_VPN = 4;
 
+    /** Classes de seletor cujo select(URI) já foi hookado. */
+    private static final List<Class<?>> SELECT_HOOKED = new ArrayList<>();
+
     private ProxyShield() {
     }
 
@@ -130,10 +133,98 @@ public final class ProxyShield {
     private static void hookProxySelector(final boolean observe,
                                           final boolean probe,
                                           final boolean bypass) {
+        // java.net.ProxySelector.select(URI) é ABSTRATO no boot
+        // classpath: o Xposed não substitui a declaração abstrata, e o
+        // hook na classe base falhava com IllegalArgumentException em
+        // toda execução — o canal morria sem spoofar nem observar nada.
+        // O alvo correto é a classe CONCRETA do seletor instalado como
+        // default: resgatada em runtime na instalação e, se ainda não
+        // houver, nas consultas getDefault()/setDefault() do app.
+        hookDefaultSelectorSelect(observe, probe, bypass);
         try {
             XposedHelpers.findAndHookMethod(
                     "java.net.ProxySelector", XposedBridge.BOOTCLASSLOADER,
-                    "select", URI.class,
+                    "getDefault",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            // getDefault apenas devolve o seletor; nao
+                            // revela proxy por si so. Fica como canal
+                            // fraco para nao contar como exposicao.
+                            Evidence.emit("observe", "proxy:network",
+                                    "ProxySelector.getDefault", "consulta");
+                        }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            // Seletor concretizado depois da instalação:
+                            // hooka select(URI) da classe real devolvida.
+                            hookSelectorSelect(
+                                    param.getResult(), observe, probe, bypass);
+                        }
+                    });
+        } catch (Throwable error) {
+            Evidence.error("ProxySelector.getDefault", error);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "java.net.ProxySelector", XposedBridge.BOOTCLASSLOADER,
+                    "setDefault", ProxySelector.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            Object raw = param.args == null ? null : param.args[0];
+                            hookSelectorSelect(raw, observe, probe, bypass);
+                        }
+                    });
+        } catch (Throwable error) {
+            Evidence.error("ProxySelector.setDefault", error);
+        }
+    }
+
+    /** Hook em select(URI) da classe concreta do seletor default atual. */
+    private static void hookDefaultSelectorSelect(final boolean observe,
+                                                   final boolean probe,
+                                                   final boolean bypass) {
+        Object current = null;
+        try {
+            current = ProxySelector.getDefault();
+        } catch (Throwable error) {
+            Evidence.error("ProxySelector.getDefault (instalação)", error);
+        }
+        hookSelectorSelect(current, observe, probe, bypass);
+    }
+
+    /**
+     * Hook em select(URI) da classe concreta do seletor dado.
+     *
+     * O app consulta o seletor devolvido por getDefault(); é a classe
+     * CONCRETA dele que precisa ser hookada — a declaração abstrata da
+     * base não tem implementação para substituir. Cada classe é hookada
+     * uma única vez.
+     *
+     * @param selector Instância cuja classe concreta será hookada. Pode
+     *                 ser {@code null}: nesse caso nada é instalado
+     *                 ainda, e a instalação fica por conta das consultas
+     *                 getDefault()/setDefault() do app.
+     */
+    private static void hookSelectorSelect(Object selector,
+                                           final boolean observe,
+                                           final boolean probe,
+                                           final boolean bypass) {
+        if (selector == null) {
+            return;
+        }
+        Class<?> selectorClass = selector.getClass();
+        synchronized (SELECT_HOOKED) {
+            if (SELECT_HOOKED.contains(selectorClass)) {
+                return;
+            }
+            SELECT_HOOKED.add(selectorClass);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(
+                    selectorClass, "select", URI.class,
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
@@ -156,25 +247,11 @@ public final class ProxyShield {
                             }
                         }
                     });
+            Evidence.emit("observe", "module", "ProxySelector.select",
+                    "hook em " + selectorClass.getName());
         } catch (Throwable error) {
-            Evidence.error("ProxySelector.select", error);
-        }
-        try {
-            XposedHelpers.findAndHookMethod(
-                    "java.net.ProxySelector", XposedBridge.BOOTCLASSLOADER,
-                    "getDefault",
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            // getDefault apenas devolve o seletor; nao
-                            // revela proxy por si so. Fica como canal
-                            // fraco para nao contar como exposicao.
-                            Evidence.emit("observe", "proxy:network",
-                                    "ProxySelector.getDefault", "consulta");
-                        }
-                    });
-        } catch (Throwable error) {
-            Evidence.error("ProxySelector.getDefault", error);
+            Evidence.error("ProxySelector.select ("
+                    + selectorClass.getName() + ")", error);
         }
     }
 
