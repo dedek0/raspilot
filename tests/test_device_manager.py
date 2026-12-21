@@ -1067,3 +1067,17 @@ class TestDriveUi:
 
         assert result["method"] == "monkey"
         assert any("monkey -p com.exemplo.app" in command for command in calls)
+
+
+def test_implicit_device_selection_logs_warning(caplog):
+    import logging
+
+    dm = DeviceManager()
+    with mock.patch.object(dm, "_run", return_value="ok"), \
+         mock.patch.object(
+             dm, "_list_devices",
+             return_value=[("SER1", "device"), ("SER2", "device")],
+         ), caplog.at_level(logging.WARNING, logger="raspilot.device"):
+        assert dm.connect_adb() is True
+    assert dm.device_id == "SER1"
+    assert any("device_id" in record.message for record in caplog.records)

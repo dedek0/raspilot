@@ -559,8 +559,30 @@ class RaspilotService:
                     )
                 _RUNNING_SERVICES[session_id] = self
         try:
-            self._mark_running(self.config.stage)
+            if (
+                self.state is not None
+                and self.store is not None
+                and session_id
+            ):
+                # Serializa a verificação de status + marcação running entre
+                # processos (CLI e servidor MCP): o segundo processo recusa
+                # antes de sobrescrever progress/run_id do primeiro.
+                with self.store._session_lock(session_id):  # noqa: SLF001
+                    fresh = self.store.load(session_id, reconcile=True)
+                    if fresh.status == "running":
+                        raise SessionBusy(
+                            f"a sessão {session_id} já está em execução "
+                            f"(pid {fresh.progress.get('pid')})"
+                        )
+                    self._mark_running(self.config.stage)
+            else:
+                self._mark_running(self.config.stage)
             future = _EXECUTOR.submit(self._run_worker)
+        except SessionBusy:
+            if session_id:
+                with _RUNNING_LOCK:
+                    _RUNNING_SERVICES.pop(session_id, None)
+            raise
         except BaseException:
             if session_id:
                 with _RUNNING_LOCK:
@@ -1809,13 +1831,17 @@ class RaspilotService:
                 target = state.stage if state.stage in STAGE_ORDER else "static"
         state.advance(target)
         results = dict(state.results or {})
-        all_errors = bool(results) and all(
-            isinstance(payload, dict) and payload.get("error")
+        error_count = sum(
+            1
             for payload in results.values()
+            if isinstance(payload, dict) and payload.get("error")
         )
-        state.status = (
-            "succeeded" if results and not all_errors else "failed"
-        )
+        if not results or error_count == len(results):
+            state.status = "failed"
+        elif error_count:
+            state.status = "succeeded_with_errors"
+        else:
+            state.status = "succeeded"
         completed = sum(
             1
             for payload in results.values()

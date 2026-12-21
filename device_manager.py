@@ -479,7 +479,19 @@ class DeviceManager:
                 continue
 
             # Escolhe o dispositivo: o explicitado ou o primeiro disponível.
+            implicit = not self.device_id
             target_serial = self.device_id or serials[0][0]
+            if implicit:
+                extra = (
+                    f" (há {len(serials)} dispositivos; use --device-id "
+                    "para escolher explicitamente)"
+                    if len(serials) > 1 else ""
+                )
+                logger.warning(
+                    "Nenhum device_id explícito; usando o primeiro "
+                    "dispositivo disponível: %s%s",
+                    target_serial, extra,
+                )
             state = dict(serials).get(target_serial, "absent")
 
             if state == "device":

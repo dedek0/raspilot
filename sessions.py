@@ -84,6 +84,7 @@ SESSION_STATUSES = (
     "pending",
     "running",
     "succeeded",
+    "succeeded_with_errors",
     "failed",
     "cancelled",
     "interrupted",
@@ -108,6 +109,7 @@ ERROR_CODES = (
     "cancelled",
     "timeout",
     "interrupted",
+    "partial",
 )
 
 # Ordem das etapas analíticas. Relatório não é etapa: é uma ação sobre
@@ -974,6 +976,8 @@ class SessionStore:
         gravados. Inclui caminhos de relatório, recursos e códigos de
         erro/skip/cancelamento.
         """
+        from reporter import Reporter
+
         checks: Dict[str, dict] = {}
         for name, result in (state.results or {}).items():
             payload = result if isinstance(result, dict) else {}
@@ -982,7 +986,11 @@ class SessionStore:
             elif payload.get("error"):
                 outcome = "error"
             else:
-                outcome = "ok"
+                try:
+                    status, _summary = Reporter._status_for(name, payload)
+                    outcome = _OUTCOME_BY_STATUS.get(str(status), "error")
+                except Exception:
+                    outcome = "error"
             checks[name] = {
                 "outcome": outcome,
                 "skip_reason": payload.get("skip_reason"),
@@ -1018,6 +1026,8 @@ class SessionStore:
             error_code = "interrupted"
         elif state.status == "succeeded":
             error_code = None
+        elif state.status == "succeeded_with_errors":
+            error_code = "partial"
         elif errors:
             error_code = errors[-1]["code"]
         elif state.status == "failed":

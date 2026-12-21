@@ -1669,3 +1669,67 @@ def test_interrupted_signal_marks_interrupted(tmp_path, monkeypatch):
     assert saved.status == "interrupted"
     payload = store.status_payload(saved)
     assert payload["error_code"] == "interrupted"
+
+
+def test_degraded_run_is_succeeded_with_errors_and_partial_code(
+    tmp_path, monkeypatch
+):
+    def checks(svc):
+        svc.reporter.collect("anti_root", {"is_rooted": False, "protection_detected": True, "bypass_successful": True})
+        svc.reporter.collect("anti_frida", {"error": "falhou"})
+
+    monkeypatch.setattr(RaspilotService, "_run_checks", checks)
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="basic"), store=store, device=FakeDevice()
+    )
+    svc.run_dynamic()
+    saved = store.load(svc.state.session_id)
+    assert saved.status == "succeeded_with_errors"
+    payload = store.status_payload(saved)
+    assert payload["error_code"] == "partial"
+    assert payload["checks"]["anti_frida"]["outcome"] == "error"
+
+
+def test_status_payload_raw_outcome_has_no_fail_open_ok(tmp_path):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.results = {
+        "anti_hooking": {
+            "protection_detected": False,
+            "bypass_successful": None,
+        },
+        "ssl_pinning": {
+            "pinning_detected": False,
+            "pinning_type": "none",
+            "bypass_successful": None,
+        },
+    }
+    state.status = "succeeded"
+    store.save(state)
+    payload = store.status_payload(store.load(state.session_id))
+    assert payload["checks"]["anti_hooking"]["outcome"] == "not_applicable"
+    assert payload["checks"]["ssl_pinning"]["outcome"] == "not_applicable"
+    assert all(item["outcome"] != "ok" for item in payload["checks"].values())
+
+
+def test_run_async_refuses_session_already_running_on_disk(tmp_path, monkeypatch):
+    import os
+
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "running"
+    state.progress = {
+        "pid": os.getpid(), "run_id": "outro-run",
+        "heartbeat_at": state.updated_at,
+    }
+    store.save(state)
+    svc = RaspilotService.resume(
+        _config(tmp_path, stage="basic", session_id=state.session_id),
+        store=store,
+        device=FakeDevice(),
+    )
+    with pytest.raises(SessionBusy):
+        svc.run_async()
+    saved = store.load(state.session_id)
+    assert saved.progress["run_id"] == "outro-run"

@@ -528,3 +528,41 @@ def test_mcp_timeout_requests_cooperative_cancel(tmp_path):
         assert calls["cancel"] == 1
     finally:
         release.set()
+
+
+def test_aguardar_clamps_poll_interval(tmp_path, monkeypatch):
+    import sessions as sessions_mod
+
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "succeeded"
+    store.save(state)
+    captured = {}
+
+    def fake_wait(store_arg, session_id, timeout, poll):
+        captured["poll"] = poll
+        return store_arg.load(session_id)
+
+    monkeypatch.setattr(sessions_mod, "wait_for_status", fake_wait)
+    tools = RaspilotTools(store=store, device_id="SER1")
+    tools.aguardar(state.session_id, timeout=0.1, poll=0.00001)
+    assert captured["poll"] >= 0.05
+    tools.aguardar(state.session_id, timeout=0.1, poll=9999)
+    assert captured["poll"] <= 5.0
+
+
+def test_generate_report_tool_regenerates_without_device(tmp_path, monkeypatch):
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "succeeded"
+    state.results = {"anti_root": {
+        "is_rooted": False, "protection_detected": True,
+        "bypass_successful": True,
+    }}
+    state.device = {"serial": "SER1"}
+    store.save(state)
+    tools = RaspilotTools(store=store, device_id="SER1")
+    payload = tools.gerar_relatorio(state.session_id, write_html=False)
+    assert payload["generated"] is True
+    assert Path(payload["reports"]["report_json"]).is_file()
+    assert payload["reports"].get("report_html") is None
