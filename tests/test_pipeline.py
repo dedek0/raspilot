@@ -100,6 +100,10 @@ class FakeSession:
                     "message": "OkHttp CertificatePinner.check bypass (api.x.com)",
                 }},
                 {"type": "send", "payload": {"type": "ssl-bypass-host", "host": "api.x.com"}},
+                {"type": "send", "payload": {
+                    "type": "ssl-bypass-pin", "host": "api.x.com",
+                    "kind": "okhttp-certificate-pinner",
+                }},
             ])
         if "var Java = bridge;" in source:
             # A camada Java e instalada de forma adiada: o script

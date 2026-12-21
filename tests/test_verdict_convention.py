@@ -199,3 +199,17 @@ def test_reporter_no_protection_vectors_are_na_with_reason():
         summary = rep.generate_json()["summary"][name]
         assert summary["status"] == "N/A", name
         assert summary["skip_reason"], name
+
+
+def test_fake_shell_dm_flags_unknown_and_prefers_specific_match():
+    from tests.conftest import FakeShellDM
+
+    dm = FakeShellDM({
+        "pm list packages 2>/dev/null": "generic",
+        "pm list packages 2>/dev/null | grep -i magisk": "magisk",
+    })
+    res = dm.run_shell("pm list packages 2>/dev/null | grep -i magisk")
+    assert res["stdout"] == "magisk"
+    dm.run_shell("comando-nao-mapeado")
+    assert dm.unknown_commands == ["comando-nao-mapeado"]
+    assert dm.unmatched_commands is dm.unknown_commands

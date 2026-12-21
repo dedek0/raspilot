@@ -726,6 +726,13 @@ class AntiTamperingCheck:
                 or probe.get("skipped_reason")
                 or "repack inconclusivo"
             )
+        elif not protection_detected and probe is None and not static_present:
+            status_hint = "N/A"
+            bypass_skipped_reason = (
+                bypass_skipped_reason
+                or "sem proteção anti-tampering identificada"
+            )
+            verdict_reason = bypass_skipped_reason
         elif bypass_successful is True:
             status_hint = "FALHOU"
             verdict_reason = "app sobreviveu à alteração de assinatura em memória"

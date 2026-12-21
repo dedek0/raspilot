@@ -7,6 +7,7 @@ sem um dispositivo real.
 
 from __future__ import annotations
 
+import logging
 from typing import Dict, Union
 
 import pytest
@@ -44,6 +45,9 @@ class FakeShellDM:
     def __init__(self, mapping: Dict[str, ShellResponse], abi: str = "arm64-v8a"):
         self.mapping = mapping
         self._abi = abi
+        self.unknown_commands = []
+        self.unmatched_commands = self.unknown_commands
+        self._logger = logging.getLogger("tests.fake_dm")
 
     def _detect_abi(self) -> str:
         """Retorna a ABI configurada."""
@@ -59,11 +63,18 @@ class FakeShellDM:
         Returns:
             Dict estruturado ``{'ok', 'rc', 'stdout', 'stderr'}``.
         """
-        for key, value in self.mapping.items():
-            if key in command:
-                if isinstance(value, dict):
-                    return value
-                return {"ok": True, "rc": 0, "stdout": value, "stderr": ""}
+        # Casa a chave mais específica (mais longa), não a ordem de
+        # inserção: um comando como "pm list packages ... | grep magisk"
+        # não pode ser capturado pelo prefixo genérico "pm list packages".
+        matches = [key for key in self.mapping if key in command]
+        if matches:
+            key = max(matches, key=len)
+            value = self.mapping[key]
+            if isinstance(value, dict):
+                return value
+            return {"ok": True, "rc": 0, "stdout": value, "stderr": ""}
+        self.unknown_commands.append(command)
+        self._logger.debug("Comando shell sem mock: %s", command)
         return {"ok": True, "rc": 0, "stdout": "", "stderr": ""}
 
     def run_shell_root(self, command: str, timeout: int = 20) -> dict:
