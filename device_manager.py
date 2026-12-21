@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from typing import Deque, Dict, List, Optional, Tuple
 
 from logcat_analyzer import analyze_logcat, analyze_since
+from validation import validate_package_name
 
 try:
     import frida
@@ -487,7 +488,7 @@ class DeviceManager:
                 return True
             if state == "unauthorized":
                 raise DeviceConnectionError(
-                    f"Dispositivo {target_serial} está AUNAUTHORIZED. "
+                    f"Dispositivo {target_serial} está UNAUTHORIZED. "
                     "Aceite a depuração USB no aparelho e tente novamente."
                 )
             last_state = state
@@ -641,6 +642,7 @@ class DeviceManager:
         Returns:
             Dict no formato de :meth:`run_shell`.
         """
+        package_name = validate_package_name(package_name)
         count = max(1, min(int(events), 500))
         command = (
             f"monkey -p {package_name} "
@@ -666,6 +668,7 @@ class DeviceManager:
         Returns:
             Dict com ``ok``, ``method``, ``tapped`` e ``nodes``.
         """
+        package_name = validate_package_name(package_name)
         limit = max(1, min(int(taps), 8))
         dump_path = "/sdcard/raspilot_ui.xml"
         try:
@@ -862,6 +865,7 @@ class DeviceManager:
             Dict com ``available``, ``pid``, ``alive_at_end``,
             ``died_after``, ``death_cause`` e ``logcat``.
         """
+        package_name = validate_package_name(package_name)
         mark = self.logcat_mark()
         result: dict = {
             "available": False,
@@ -1492,6 +1496,7 @@ class DeviceManager:
         Raises:
             FridaSetupError: se o spawn falhar.
         """
+        package_name = validate_package_name(package_name)
         f = self._require_frida()
         # Health check barato (servidor morto por um RASP na fase anterior
         # impediria o spawn). O TTL evita `frida-ps` em toda fase.
@@ -1637,6 +1642,7 @@ class DeviceManager:
         Returns:
             PID ou ``None`` se o processo não estiver rodando.
         """
+        package_name = validate_package_name(package_name)
         try:
             f = self._require_frida()
             device = self._frida_device()

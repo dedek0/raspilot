@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from checks.static.engine import AscUnavailableError, require_asc
 from service import KNOWN_CHECKS, RaspilotService, RunCancelled, RunConfig
+from validation import validate_package_name
 from sessions import (
     ERROR_CODES,
     SessionBusy,
@@ -307,6 +308,10 @@ class RaspilotTools:
         """
         if not package_name or not str(package_name).strip():
             raise ToolError("package_name é obrigatório", code="invalid_argument")
+        try:
+            package_name = validate_package_name(package_name)
+        except ValueError as exc:
+            raise ToolError(str(exc), code="invalid_argument") from exc
         try:
             require_asc()
         except AscUnavailableError as exc:

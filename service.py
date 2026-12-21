@@ -49,6 +49,7 @@ from device_manager import TOOL_VERSION, DeviceManager
 from instrumentation import XposedManager
 from reporter import Reporter
 from script_loader import safe_detach, set_js_runtime
+from validation import validate_package_name
 from sessions import (
     LEGACY_STAGE_ERROR,
     LEGACY_STAGES,
@@ -159,6 +160,9 @@ class RunConfig:
     # Sessão (fase 3).
     state_dir: Optional[str] = None
     session_id: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        self.package = validate_package_name(self.package)
 
     @classmethod
     def from_args(cls, args: Any) -> "RunConfig":

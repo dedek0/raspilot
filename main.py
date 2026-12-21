@@ -39,6 +39,7 @@ from reporter import Reporter
 from script_loader import set_js_runtime
 from checks.static.engine import AscUnavailableError, require_asc
 from service import KNOWN_CHECKS, ProgressSink, RaspilotService, RunConfig
+from validation import validate_package_name
 from sessions import SessionError, SessionState, SessionStore
 
 # Console rich global — único ponto de saída visual do CLI.
@@ -457,6 +458,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         )
     if args.stage == "report" and not args.session:
         parser.error("--stage report exige --session ID")
+    if args.package is not None:
+        try:
+            args.package = validate_package_name(args.package)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     unknown = [c for c in args.skip if c not in KNOWN_CHECKS]
     if unknown:
