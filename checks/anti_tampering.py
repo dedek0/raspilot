@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
 
 from checks.static import vector_view
+from device_manager import frida_port_replacements
 from checks.static.queries import TAMPER_SIGNATURES
 from checks.stealth import load_stealth, unload_stealth
 from logcat_analyzer import analyze_logcat, analyze_since, classify_failure
@@ -49,6 +50,10 @@ TAMPER_SCRIPT = os.path.join(
 # Técnicas que a sonda em memória realmente exercita: APIs que devolvem
 # assinatura. Técnicas fora desta lista (hash de conteúdo, CRC, Play
 # Integrity, digest nativo) não podem sustentar "bypass venceu".
+TAMPER_HOOK_INSTALLED_PREFIX = "hook-installed:"
+TAMPER_SIGNATURE_READ_PREFIX = "signature-read:"
+TAMPER_APPLIED_PREFIX = "tamper-applied:"
+
 _SIGNATURE_TECHNIQUE_TOKENS = (
     "get_signatures", "get_signing_certificates", "checksignatures",
     "signinginfo", "packageinfo;->signatures", "packageinfo.signatures",
@@ -267,18 +272,18 @@ class AntiTamperingCheck:
             for item in probes
         ]
         hook_installed = any(
-            str(item.get("method") or "").startswith("hook-installed:")
+            str(item.get("method") or "").startswith(TAMPER_HOOK_INSTALLED_PREFIX)
             or str(item.get("method") or "") == "probe-installed"
-            or "hook-installed:" in str(item.get("detail") or "")
+            or TAMPER_HOOK_INSTALLED_PREFIX in str(item.get("detail") or "")
             for item in probes
         )
         events = list(run.get("observed", [])) + list(run.get("neutralized", []))
         signature_read = any(
-            str(item.get("method") or "").startswith("signature-read:")
+            str(item.get("method") or "").startswith(TAMPER_SIGNATURE_READ_PREFIX)
             for item in events
         )
         tamper_applied = any(
-            str(item.get("method") or "").startswith("tamper-applied:")
+            str(item.get("method") or "").startswith(TAMPER_APPLIED_PREFIX)
             for item in events
         )
         error = phase.get("error") or run.get("error")
@@ -315,9 +320,8 @@ class AntiTamperingCheck:
         }
 
     def _script_replacements(self, tamper_mode: str = "sham") -> Dict[str, str]:
-        port = getattr(self.dm, "frida_port", None)
         return {
-            "__RASPILOT_FRIDA_PORT__": str(port if isinstance(port, int) else 27999),
+            **frida_port_replacements(self.dm),
             "__RASPILOT_PACKAGE_NAME__": (
                 getattr(self.dm, "last_spawn_package", None) or ""
             ),
@@ -432,15 +436,15 @@ class AntiTamperingCheck:
 
         hook_installed = False
         for item in messages:
-            match = re.match(r"hook-installed:\s*(\d+)", str(item))
+            match = re.match(rf"{TAMPER_HOOK_INSTALLED_PREFIX}\s*(\d+)", str(item))
             if match and int(match.group(1)) > 0:
                 hook_installed = True
                 break
         signature_read = any(
-            str(item).startswith("signature-read:") for item in messages
+            str(item).startswith(TAMPER_SIGNATURE_READ_PREFIX) for item in messages
         )
         tamper_applied = any(
-            str(item).startswith("tamper-applied:") for item in messages
+            str(item).startswith(TAMPER_APPLIED_PREFIX) for item in messages
         )
         installed = bool(hook_installed and tamper_applied)
         return {

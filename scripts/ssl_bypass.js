@@ -1755,7 +1755,7 @@ function main() {
         // revarre TODOS os módulos periodicamente além dos ganchos de
         // dlopen/loadLibrary. A descoberta não para nos três primeiros
         // nomes conhecidos; cada varredura usa a lista completa.
-        [1500, 4000, 8000, 15000, 25000].forEach(function (delay) {
+        [1500, 4000, 8000, 10500].forEach(function (delay) {
             setTimeout(function () {
                 try {
                     hookNativeSsl();

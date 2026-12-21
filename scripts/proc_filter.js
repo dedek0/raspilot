@@ -965,11 +965,9 @@ function hookReadlinkFamily() {
                 onLeave: function (retval) {
                     var n = retval.toInt32();
                     if (this._block) {
-                        if (n >= 0 || n === -1) {
-                            setErrno(2);
-                            retval.replace(ptr(-1));
-                            reportEvidence('neutralizado: ' + name + '(' + this._path + ') -> ENOENT');
-                        }
+                        setErrno(2);
+                        retval.replace(ptr(-1));
+                        reportEvidence('neutralizado: ' + name + '(' + this._path + ') -> ENOENT');
                         return;
                     }
                     if (n > 0) {

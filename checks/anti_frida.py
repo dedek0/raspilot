@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional
@@ -50,9 +51,6 @@ OBSERVATION_POLL_INTERVAL = 1.0
 
 # Portas padrão do frida-server (27042 principal, 27043 session).
 FRIDA_PORTS = (27042, 27043)
-
-# Portas em hex como aparecem em /proc/net/tcp (uppercase, big-endian).
-FRIDA_PORTS_HEX = ("69A2", "69A3")
 
 # Rastreio de quem mata o processo (mesmo script do anti-hooking/SSL).
 KILL_TRACE_SCRIPT = os.path.join(
@@ -168,10 +166,7 @@ var RASPILOT_JAVA_ONLY = (typeof __RASPILOT_JAVA_ONLY__ !== 'undefined')
     ? __RASPILOT_JAVA_ONLY__
     : false;
 
-var detections = [];
-
 function reportDetection(method, detail) {
-    detections.push(method + ': ' + detail);
     send({ type: 'frida-detection', method: method, detail: detail });
 }
 
@@ -817,12 +812,9 @@ try {
 } catch (e) { reportHookError('instalação de socket falhou: ' + e); }
 
 
-// de um artefato de instrumentação. É uma técnica comum justamente
-// por não deixar string literal no binário.
-//
-// O limite de tamanho mantém o custo baixo: comparação de blocos
-// inteiros é o caso comum, e não é neles que mora o nome de um
-// artefato.
+// Native: memcmp em libc procurando nomes de artefatos de
+// instrumentação. É uma técnica comum justamente por não deixar string
+// literal no binário. O limite de tamanho mantém o custo baixo.
 try {
     var memcmpAddr = raspilotFindExport('libc.so', 'memcmp');
     if (memcmpAddr !== null) {
@@ -1041,11 +1033,6 @@ if (RASPILOT_JAVA_ONLY) {
         Java.perform(installJavaHooks);
     }
 }
-
-// Relata o snapshot final para o host quando solicitado.
-rpc.exports = {
-    getdetections: function () { return detections; }
-};
 """
 
 
@@ -1121,12 +1108,12 @@ class AntiFridaCheck:
             for line in res["stdout"].splitlines()
             if "frida" in line.lower() or "gum-js" in line.lower()
         ]
-        if not res["ok"] and res["stderr"]:
+        if not res.get("ok") and not evidence:
             return {
                 "detected": False,
                 "evidence": [],
                 "details": "ps/grep indisponível",
-                "error": res["stderr"],
+                "error": str(res.get("stderr") or "ps/grep indisponível"),
             }
         detected = bool(evidence)
         result = {
@@ -1154,9 +1141,12 @@ class AntiFridaCheck:
         hex_ports = [f"{port:04X}" for port in ports]
 
         def _has_port(line: str) -> bool:
-            # Casa ":27042" exato (evita falso positivo em portas efêmeras
-            # que contenham o número como substring).
-            return any(f":{port}" in line for port in ports)
+            # Casa ":27042" como token de porta (evita substring em
+            # portas efêmeras e linhas IPv6 malformadas).
+            return any(
+                re.search(rf":{port}(?![0-9])", line) is not None
+                for port in ports
+            )
 
         # 1) netstat (quando instalado).
         res = self.dm.run_shell("netstat -tlnp 2>/dev/null")
@@ -1182,7 +1172,7 @@ class AntiFridaCheck:
                 for line in res["stdout"].splitlines()[1:]:
                     upper = line.upper()
                     for hex_port in hex_ports:
-                        if f":{hex_port}" in upper:
+                        if re.search(rf":{hex_port}(?![0-9A-F])", upper):
                             evidence.append(f"{proc_file}: {line.strip()}")
                             break
 
@@ -1913,9 +1903,6 @@ class AntiFridaCheck:
                     # (mesmo contrato usado pelo bypass anti-hook).
                     if text not in neutralized:
                         neutralized.append(text)
-                elif ptype == "frida-detection" and text:
-                    if text not in detection_signals:
-                        detection_signals.append(text)
                 elif ptype == "app-kill":
                     if _is_actual_kill(text):
                         entry = "app_kill: " + text

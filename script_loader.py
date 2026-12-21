@@ -33,7 +33,6 @@ logger = logging.getLogger("raspilot.script_loader")
 # lugar de uma porta.
 _PLACEHOLDER_DEFAULTS: Dict[str, str] = {
     "__RASPILOT_FRIDA_PORT__": "27999",
-    "__RASPILOT_FRIDA_PORT_HEX__": "6D5F",
     "__RASPILOT_JAVA_ONLY__": "false",
     "__RASPILOT_PACKAGE_NAME__": '""',
     "__RASPILOT_STRONG_PIN__": "false",

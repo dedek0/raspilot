@@ -675,7 +675,7 @@ class Reporter:
                 status = "FALHOU"  # proteção existe, mas o bypass venceu
             elif bypass is False:
                 status = "OK"  # proteção resistiu ao bypass
-            elif protected:
+            else:
                 # A proteção existe mas o bypass não foi avaliado: isso
                 # não é "não aplicável", é uma etapa que não rodou.
                 status = "SKIP"
@@ -683,8 +683,6 @@ class Reporter:
                     result.get("bypass_skipped_reason")
                     or "bypass não avaliado"
                 )
-            else:
-                status = "N/A"
             return status, summary
 
         if check_name == "ssl_pinning":

@@ -114,3 +114,27 @@ def test_emulator_hot_hooks_caller_and_telephony_arity():
     block = source[start:source.index("// Descritores abertos", start)]
     assert "raspilotCallerIsAppCode" in block
     assert "orig.apply(this, callArgs)" in source
+
+
+def test_cleanup_dead_markers_and_contracts():
+    from checks.anti_frida import DETECTION_SCRIPT, FRIDA_WEAK_METHODS
+    from checks.anti_hooking import HOOK_DETECTION_SCRIPT
+    from checks.ssl_pinning import EVIDENCE_MARKERS
+
+    assert "getdetections" not in DETECTION_SCRIPT
+    assert "FRIDA_PORTS_HEX" not in open(
+        ROOT / "checks" / "anti_frida.py", encoding="utf-8"
+    ).read()
+    assert "ignorado" not in EVIDENCE_MARKERS
+    proc = _read("proc_filter.js")
+    assert "if (n >= 0 || n === -1)" not in proc
+    frida_bypass = _read("anti_frida_bypass.js")
+    assert "containsToken(lower, FRIDA_THREADS[i])" in frida_bypass
+    assert "divergem na mesma faixa" in DETECTION_SCRIPT
+    assert "divergem na mesma faixa" in HOOK_DETECTION_SCRIPT
+    ssl_bypass = _read("ssl_bypass.js")
+    assert "25000" not in ssl_bypass
+    assert "15000" not in ssl_bypass
+    assert "module_dir_scan" in __import__(
+        "checks.anti_hooking", fromlist=["WEAK_DETECTION_METHODS"]
+    ).WEAK_DETECTION_METHODS

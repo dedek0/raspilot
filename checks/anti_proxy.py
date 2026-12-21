@@ -589,7 +589,9 @@ class AntiProxyCheck:
                     return
                 if ptype == "app-kill":
                     msg = payload.get("message", "")
-                    if not msg or "carregado" in msg:
+                    if not msg or not (
+                        "<-" in msg or "backtrace" in msg.lower()
+                    ):
                         return
                     entry = f"app-kill: {msg}"
                     if entry not in found:

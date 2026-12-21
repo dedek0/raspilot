@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
@@ -254,6 +255,17 @@ def _contains_token(text: str, term: str, ignore: Optional[str] = None) -> bool:
         if not (before.isalnum() or after.isalnum()):
             return True
         start = idx + 1
+
+
+def _module_keyword_match(text: str, keyword: str) -> bool:
+    """Casa keyword como token, aceitando prefixo lib (ex: liblsplant.so)."""
+    lowered = str(text or "").lower()
+    if _contains_token(lowered, keyword):
+        return True
+    tokens = re.split(r"[^a-z0-9]+", lowered)
+    target = ("lib" + keyword.lower())
+    return any(token == target for token in tokens)
+
 
 # Trechos de log do anti_hooking_bypass.js que comprovam que uma checagem
 # anti-hook foi neutralizada em runtime (diferente de mero "hook instalado").
@@ -1298,7 +1310,7 @@ class AntiHookingCheck:
         if res["ok"] and res["stdout"]:
             for line in res["stdout"].splitlines():
                 name = line.strip()
-                if name and any(k in name.lower() for k in HOOK_MODULE_KEYWORDS):
+                if name and any(_module_keyword_match(name, k) for k in HOOK_MODULE_KEYWORDS):
                     matched_dirs.append(name)
 
         for name in matched_dirs:
@@ -1374,7 +1386,7 @@ class AntiHookingCheck:
         if session is not None:
             try:
                 for name in enumerate_module_names(session):
-                    if name and any(k in name.lower() for k in HOOK_MODULE_KEYWORDS):
+                    if name and any(_module_keyword_match(name, k) for k in HOOK_MODULE_KEYWORDS):
                         if name not in evidence:
                             evidence.append(name)
                 session_ok = True
@@ -1401,7 +1413,7 @@ class AntiHookingCheck:
                     tokens = line.split()
                     path = tokens[-1] if tokens else ""
                     if path.startswith("/") and any(
-                        k in path.lower() for k in HOOK_MODULE_KEYWORDS
+                        _module_keyword_match(path, k) for k in HOOK_MODULE_KEYWORDS
                     ):
                         if path not in evidence:
                             evidence.append(path)
@@ -2044,18 +2056,21 @@ class AntiHookingCheck:
             if pid is None:
                 pid = self.dm.get_app_pid(package_name)
             # Fase 2 (após o resume): hooks Java de bypass.
-            try:
-                java_script = load_script_file(
-                    session, HOOK_BYPASS_SCRIPT, on_message=on_message,
-                    replacements=self._script_replacements(java_only=True),
-                    with_java_bridge=True,
-                    name="raspilot-hook-bypass-java",
-                    load_timeout=5.0,
-                )
-            except Exception as exc:
-                java_load_error = str(exc)
-                logger.warning("Hooks Java do bypass não carregaram: %s", exc)
-            if java_load_error is None:
+            if not self.no_java:
+                try:
+                    java_script = load_script_file(
+                        session, HOOK_BYPASS_SCRIPT, on_message=on_message,
+                        replacements=self._script_replacements(java_only=True),
+                        with_java_bridge=True,
+                        name="raspilot-hook-bypass-java",
+                        load_timeout=5.0,
+                    )
+                except Exception as exc:
+                    java_load_error = str(exc)
+                    logger.warning(
+                        "Hooks Java do bypass não carregaram: %s", exc
+                    )
+            if java_load_error is None and not self.no_java:
                 # Diagnóstico de kill carregado por último.
                 try:
                     kill_script = load_script_file(

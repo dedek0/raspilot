@@ -115,11 +115,8 @@ def _replacements(
     static_profile: Optional[dict] = None,
 ) -> Dict[str, str]:
     """Placeholders comuns aos dois scripts."""
-    value = getattr(dm, "frida_port", None)
-    port = int(value) if isinstance(value, int) else 27999
     return {
-        "__RASPILOT_FRIDA_PORT__": str(port),
-        "__RASPILOT_FRIDA_PORT_HEX__": f"{port:04X}",
+        **frida_port_replacements(dm),
         "__RASPILOT_JAVA_ONLY__": "true" if java_only else "false",
         "__RASPILOT_PACKAGE_NAME__": package_name or "",
         "__RASPILOT_STRONG_PIN__": (
@@ -984,29 +981,17 @@ def run_combined_bypass(
 
     try:
         session = dm.spawn_app(package_name, resume=False)
-        if mode == "stealth":
-            stealth_loaded = load_stealth(
-                session,
-                on_message=on_message,
-                replacements=_replacements(
-                    dm, java_only=False, package_name=package_name,
-                    static_profile=static_profile,
-                ),
-                include_proc_filter=True,
-            )
-        else:
-            # A evasão anti-Frida nativa é carregada também fora do modo
-            # stealth: sem ela o alvo aborta logo após o resume e o bypass
-            # é avaliado sobre um processo já morto.
-            stealth_loaded = load_stealth(
-                session,
-                on_message=on_message,
-                replacements=_replacements(
-                    dm, java_only=False, package_name=package_name,
-                    static_profile=static_profile,
-                ),
-                include_proc_filter=True,
-            )
+        # A evasão anti-Frida nativa é sempre carregada (inclusive fora do
+        # modo stealth): sem ela o alvo aborta logo após o resume.
+        stealth_loaded = load_stealth(
+            session,
+            on_message=on_message,
+            replacements=_replacements(
+                dm, java_only=False, package_name=package_name,
+                static_profile=static_profile,
+            ),
+            include_proc_filter=True,
+        )
         native_hook = load_script_file(
             session, HOOK_BYPASS_SCRIPT, on_message=on_message,
             replacements=_replacements(
