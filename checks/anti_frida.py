@@ -1483,8 +1483,6 @@ class AntiFridaCheck:
                     logger.warning(
                         "Hooks Java de observação não carregaram: %s", exc
                     )
-                    # Sessão degradada: detach evita travar unload/detach futuros.
-                    safe_detach(session)
             if java_load_error is None and not self.no_java:
                 # O kill_trace é diagnóstico e usa Java: carregado por último.
                 try:
@@ -1648,7 +1646,7 @@ class AntiFridaCheck:
                     logger.info("Processo %s morreu após a janela de observação", pid)
             except Exception:
                 logger.debug("Falha na rechecagem de vida", exc_info=True)
-        app_alive = died_after is None
+        app_alive = (died_after is None) if pid is not None else None
         death_cause: Optional[dict] = None
         death_classification: Optional[str] = None
         observation_status = "ok"
@@ -1687,7 +1685,7 @@ class AntiFridaCheck:
                 f"foi observada: {java_load_error}"
             )
 
-        if not app_alive:
+        if app_alive is False:
             try:
                 death_cause = self.dm.capture_death_cause(
                     pid=pid, package=package_name
@@ -1770,6 +1768,12 @@ class AntiFridaCheck:
                     if entry not in found:
                         found.append(entry)
 
+        if app_alive is None and observation_status == "ok" and not found:
+            observation_status = "inconclusive"
+            error = (
+                "pid do app desconhecido; não foi possível confirmar a "
+                "liveness da observação"
+            )
         vulnerable = (
             None
             if observation_status in (
@@ -1991,7 +1995,6 @@ class AntiFridaCheck:
             error = str(exc)
             logger.warning("Bypass anti-Frida falhou", exc_info=True)
             app_alive = None
-            kill_script = None
         finally:
             if not resumed:
                 try:

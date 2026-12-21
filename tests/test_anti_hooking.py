@@ -333,7 +333,7 @@ class TestAppDetection:
         """Sem mensagens => detected=False, lists vazias."""
         check = AntiHookingCheck(mock.MagicMock())
         with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = check.check_hook_detection_in_app(FakeSession())
+            res = check.check_hook_detection_in_app(FakeSession(), pid=1)
         assert res["detected"] is False
         assert res["detection_methods_found"] == []
         assert res["app_alive_at_end"] is True

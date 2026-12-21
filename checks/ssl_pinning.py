@@ -521,7 +521,6 @@ class SSLPinningCheck:
                 except Exception as exc:
                     java_load_error = str(exc)
                     logger.warning("Hooks Java SSL não carregaram: %s", exc)
-                    safe_detach(session)
             if java_load_error is None:
                 # Diagnóstico de kill carregado por último.
                 try:

@@ -231,7 +231,7 @@ class TestDeviceVectors:
                 "detail": "/data/local/tmp"}},
         ])
         with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = check.check_frida_detection_in_app(session)
+            res = check.check_frida_detection_in_app(session, pid=1)
         assert res["vulnerable"] is False
         found = " ".join(res["detection_methods_found"])
         for method in strong_methods:
@@ -296,7 +296,7 @@ class TestAppDetection:
         check = AntiFridaCheck(mock.MagicMock())
         session = FakeSession(messages=[])
         with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = check.check_frida_detection_in_app(session)
+            res = check.check_frida_detection_in_app(session, pid=1)
         assert res["vulnerable"] is True
         assert res["detection_methods_found"] == []
 
@@ -308,7 +308,7 @@ class TestAppDetection:
             "payload": {"method": "Runtime.exec", "detail": "ls /data/local/tmp/frida-server"},
         }])
         with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = check.check_frida_detection_in_app(session)
+            res = check.check_frida_detection_in_app(session, pid=1)
         assert res["vulnerable"] is False
         assert res["detected"] is True
         assert any("Runtime.exec" in m for m in res["detection_methods_found"])
@@ -373,7 +373,7 @@ class TestAppDetection:
                         "message": "instalação de strstr falhou"},
         }])
         with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = check.check_frida_detection_in_app(session)
+            res = check.check_frida_detection_in_app(session, pid=1)
         assert res["vulnerable"] is True
         assert res["detection_methods_found"] == []
 
@@ -389,7 +389,7 @@ class TestAppDetection:
                 "type": "raspilot-script-error", "message": "hook falhou"}},
         ])
         with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = check.check_frida_detection_in_app(session)
+            res = check.check_frida_detection_in_app(session, pid=1)
         assert res["vulnerable"] is True
         assert res["detection_methods_found"] == []
 
@@ -430,7 +430,7 @@ class TestAppDetection:
             }},
         ])
         with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = check.check_frida_detection_in_app(session)
+            res = check.check_frida_detection_in_app(session, pid=1)
         assert res["vulnerable"] is True
         assert res["detection_methods_found"] == []
 
@@ -445,7 +445,7 @@ class TestAppDetection:
             },
         }])
         with mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = check.check_frida_detection_in_app(session)
+            res = check.check_frida_detection_in_app(session, pid=1)
         assert res["vulnerable"] is False
         assert any(s.startswith("app_kill") for s in res["detection_methods_found"])
 

@@ -454,6 +454,10 @@ function hookNativeStringSearch() {
         Interceptor.attach(addr, {
             onEnter: function (args) {
                 try {
+                    if (typeof raspilotCallerIsAppCode === 'function' &&
+                            !raspilotCallerIsAppCode(this)) {
+                        return;
+                    }
                     var left = '' + args[0].readCString();
                     var right = '' + args[1].readCString();
                     var hit = containsEmulatorKeyword(left.toLowerCase()) ||
@@ -949,10 +953,11 @@ function hookTelephony() {
             var orig = TM[name];
             if (!orig) { return; }
             orig.implementation = function () {
-                // A exceção original é preservada: em Android moderno o
-                // getDeviceId exige permissão e lançar é o comportamento
-                // real do device.
-                var real = orig.call(this);
+                // A exceção original é preservada e todos os argumentos
+                // são repassados (getDeviceId(int)/getImei(int) mantêm a
+                // aridade e o comportamento real do device).
+                var callArgs = Array.prototype.slice.call(arguments);
+                var real = orig.apply(this, callArgs);
                 report('secondary', 'TelephonyManager.' + name,
                     EMU_TELEPHONY[name], false);
                 return EMU_TELEPHONY[name];

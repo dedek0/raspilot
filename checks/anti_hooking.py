@@ -1567,7 +1567,6 @@ class AntiHookingCheck:
                     logger.warning(
                         "Hooks Java anti-hook não carregaram: %s", exc
                     )
-                    safe_detach(session)
             if java_load_error is None and not self.no_java:
                 # Diagnóstico de kill (usa Java) carregado por último.
                 try:
@@ -1746,8 +1745,14 @@ class AntiHookingCheck:
         death_classification: Optional[str] = None
         observation_status = "ok"
         error: Optional[str] = None
-        app_alive = died_after is None
+        app_alive = (died_after is None) if pid is not None else None
 
+        if app_alive is None and observation_status == "ok" and not strong:
+            observation_status = "inconclusive"
+            error = (
+                "pid do app desconhecido; não foi possível confirmar a "
+                "liveness da observação"
+            )
         if observation_note:
             observation_status = "inconclusive"
             error = observation_note
@@ -1764,7 +1769,7 @@ class AntiHookingCheck:
                 f"anti-hook foi observada: {java_load_error}"
             )
 
-        if not app_alive:
+        if app_alive is False:
             try:
                 death_cause = self.dm.capture_death_cause(
                     pid=pid, package=package_name
@@ -2017,7 +2022,9 @@ class AntiHookingCheck:
                     )
             self.dm.resume_app()
             resumed = True
-            pid = self.dm.last_spawn_pid or self.dm.get_app_pid(package_name)
+            pid = self.dm.last_spawn_pid
+            if pid is None:
+                pid = self.dm.get_app_pid(package_name)
             # Fase 2 (após o resume): hooks Java de bypass.
             try:
                 java_script = load_script_file(
@@ -2030,7 +2037,6 @@ class AntiHookingCheck:
             except Exception as exc:
                 java_load_error = str(exc)
                 logger.warning("Hooks Java do bypass não carregaram: %s", exc)
-                safe_detach(session)
             if java_load_error is None:
                 # Diagnóstico de kill carregado por último.
                 try:
@@ -2762,7 +2768,9 @@ class AntiHookingCheck:
             logcat_mark = get_logcat_mark(self.dm)
             try:
                 session = self.dm.spawn_app(package_name, resume=False)
-                pid = self.dm.last_spawn_pid or self.dm.get_app_pid(package_name)
+                pid = self.dm.last_spawn_pid
+                if pid is None:
+                    pid = self.dm.get_app_pid(package_name)
             except Exception as exc:
                 logger.warning("Spawn para observação anti-hook falhou", exc_info=True)
                 app_detection = {
@@ -2770,7 +2778,7 @@ class AntiHookingCheck:
                     "detection_methods_found": [],
                     "strong_signals": [],
                     "weak_signals": [],
-                    "app_alive_at_end": True,
+                    "app_alive_at_end": None,
                     "error": str(exc),
                 }
                 checks["hook_libraries"] = self.check_hook_libraries(None, pid=pid)
