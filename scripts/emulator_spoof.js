@@ -190,18 +190,19 @@ var NATIVE_KEYWORDS = [
 // é pelo NOME porque o pacote e a classe mudam entre SDKs, mas o nome da
 // ação permanece.
 var EMU_VERDICT_SPECS = [
-    'onEmulator*',
-    'isEmulator*',
-    'isRunningOnEmulator*',
-    'isProbablyAnEmulator*',
-    'detectEmulator*',
-    'checkEmulator*',
-    'emulatorDetect*',
-    'onVirtualEnv*',
-    'isVirtualEnv*',
-    'isProbablyVirtual*',
-    'isStockEmulator*'
+    '*!onEmulator*/i',
+    '*!isEmulator*/i',
+    '*!isRunningOnEmulator*/i',
+    '*!isProbablyAnEmulator*/i',
+    '*!detectEmulator*/i',
+    '*!checkEmulator*/i',
+    '*!emulatorDetect*/i',
+    '*!onVirtualEnv*/i',
+    '*!isVirtualEnv*/i',
+    '*!isProbablyVirtual*/i',
+    '*!isStockEmulator*/i'
 ];
+var hookedVerdictMethods = {};
 
 // ----------------------------------------------------------------------
 // Relato
@@ -1062,6 +1063,9 @@ function hookVerdictMethod(match) {
             target = wrapper.overload.apply(wrapper, types);
         }
         var label = match.className + '.' + match.methodName;
+        var methodKey = label + '(' + match.signature + ')';
+        if (hookedVerdictMethods[methodKey]) { return false; }
+        hookedVerdictMethods[methodKey] = true;
         target.implementation = function () {
             report('decisive', 'verdict:' + label, match.signature, false);
             return target.apply(this, arguments);

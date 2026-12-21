@@ -529,6 +529,8 @@ class TestModuleProbe:
                 "observed": [],
                 "neutralized": [
                     {"method": "signature-read:getPackageInfo",
+                     "detail": "com.example.app"},
+                    {"method": "tamper-applied:getPackageInfo",
                      "detail": "com.example.app"}
                 ],
                 "probes": [
@@ -560,8 +562,10 @@ class TestModuleProbe:
             "bypass": {
                 "app_alive_at_end": True,
                 "observed": [],
-                "neutralized": [{"method": "signature-read:getPackageInfo",
-                                 "detail": "x"}],
+                "neutralized": [
+                    {"method": "signature-read:getPackageInfo", "detail": "x"},
+                    {"method": "tamper-applied:getPackageInfo", "detail": "x"}
+                ],
                 "probes": [
                     {"method": "probe-installed", "detail": "hook-installed:2"}
                 ],
@@ -644,8 +648,10 @@ class TestModuleProbe:
             "bypass": {
                 "app_alive_at_end": True,
                 "observed": [],
-                "neutralized": [{"method": "signature-read:getPackageInfo",
-                                 "detail": "x"}],
+                "neutralized": [
+                    {"method": "signature-read:getPackageInfo", "detail": "x"},
+                    {"method": "tamper-applied:getPackageInfo", "detail": "x"}
+                ],
                 "probes": [
                     {"method": "probe-installed", "detail": "hook-installed:2"}
                 ],

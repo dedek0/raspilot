@@ -201,12 +201,18 @@ public final class TamperShield {
         if (fake == null) {
             return;
         }
+        boolean applied = false;
         try {
             info.signatures = new Signature[]{fake};
+            applied = info.signatures != null && info.signatures.length > 0;
         } catch (Throwable error) {
             Evidence.error("tamper.PackageInfo.signatures", error);
         }
         clearSigningInfo(info);
+        if (applied) {
+            Evidence.emit("neutralize", "tamper",
+                    "tamper-applied:" + api, info.packageName);
+        }
     }
 
     private static void handlePackageInfo(PackageInfo info, String api,
@@ -243,11 +249,8 @@ public final class TamperShield {
                     handlePackageInfo((PackageInfo) item, api, bypass, target);
                 }
             } else if (item instanceof ApplicationInfo && signatureFlags) {
-                // ApplicationInfo nao carrega assinaturas; a chamada pediu
-                // flags de assinatura, entao fica registrada como leitura
-                // (sem neutralizacao, pois nao ha assinatura a trocar).
-                Evidence.emit("observe", "tamper",
-                        "signature-read:" + api, pkg);
+                // ApplicationInfo nao carrega assinaturas: nada e alterado
+                // e a chamada nao conta como sonda exercitada.
             }
         }
     }
@@ -334,6 +337,9 @@ public final class TamperShield {
                                     pkg1 + " / " + pkg2);
                             if (bypass) {
                                 param.setResult(SIGNATURE_MISMATCH);
+                                Evidence.emit("neutralize", "tamper",
+                                        "tamper-applied:checkSignatures",
+                                        pkg1 + " / " + pkg2);
                             }
                         } catch (Throwable error) {
                             Evidence.error("tamper.checkSignatures", error);

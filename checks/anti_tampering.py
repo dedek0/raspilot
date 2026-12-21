@@ -272,11 +272,15 @@ class AntiTamperingCheck:
             str(item.get("method") or "").startswith("signature-read:")
             for item in events
         )
+        tamper_applied = any(
+            str(item.get("method") or "").startswith("tamper-applied:")
+            for item in events
+        )
         error = phase.get("error") or run.get("error")
         # Evidência de sonda real vale mais que o aviso genérico de
         # "módulo não carregado": o probe-installed só é emitido pelo
         # módulo quando algum hook foi instalado.
-        if hook_installed or signature_read:
+        if hook_installed or tamper_applied:
             error = None
         failure = run.get("failure")
         logcat: Dict[str, object] = {}
@@ -289,9 +293,10 @@ class AntiTamperingCheck:
             failure = classify_failure(logcat, self._baseline())
         return {
             "app_alive": run.get("app_alive_at_end"),
-            "tamper_installed": bool(hook_installed and signature_read),
+            "tamper_installed": bool(hook_installed and tamper_applied),
             "hook_installed": bool(hook_installed),
             "signature_read": bool(signature_read),
+            "tamper_applied": bool(tamper_applied),
             "sham": not tamper,
             "messages": observed + [f"neutralized: {item}" for item in neutralized]
             + probe_text,
@@ -429,12 +434,16 @@ class AntiTamperingCheck:
         signature_read = any(
             str(item).startswith("signature-read:") for item in messages
         )
-        installed = bool(hook_installed and signature_read)
+        tamper_applied = any(
+            str(item).startswith("tamper-applied:") for item in messages
+        )
+        installed = bool(hook_installed and tamper_applied)
         return {
             "app_alive": app_alive,
             "tamper_installed": installed,
             "hook_installed": hook_installed,
             "signature_read": signature_read,
+            "tamper_applied": tamper_applied,
             "sham": not tamper,
             "messages": messages,
             "failure": failure,

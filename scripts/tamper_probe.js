@@ -108,11 +108,16 @@ function fakeSignature() {
 }
 
 function replaceInfo(info, api) {
-    report('signature-read:' + api);
+    var applied = false;
     try {
-        info.signatures.value = Java.array(
+        var fake = Java.array(
             'android.content.pm.Signature', [fakeSignature()]
         );
+        info.signatures.value = fake;
+        var current = info.signatures.value;
+        if (current !== null && current !== undefined && current.length > 0) {
+            applied = true;
+        }
     } catch (e) {
         report('falha ao alterar assinaturas: ' + e);
     }
@@ -122,6 +127,13 @@ function replaceInfo(info, api) {
     try {
         info.signingInfo.value = null;
     } catch (e) { /* campo ausente antes da API 28 */ }
+    if (applied) {
+        report('tamper-applied:' + api);
+        report('signature-read:' + api);
+    } else {
+        report('falha ao confirmar alteracao de assinaturas: ' + api);
+    }
+    return applied;
 }
 
 function handleInfo(info, api, signatureFlags) {
@@ -135,8 +147,7 @@ function handleInfo(info, api, signatureFlags) {
     if (!signatureFlags && !hasSignatures(info)) {
         return false;
     }
-    replaceInfo(info, api);
-    return true;
+    return replaceInfo(info, api);
 }
 
 function handleList(list, api, signatureFlags) {
@@ -167,9 +178,8 @@ function handleApplicationList(list, api) {
         for (var i = 0; i < size; i++) {
             var item = list.get(i);
             var pkg = text(item.packageName);
-            if (isTarget(pkg)) {
-                report('signature-read:' + api);
-            }
+            // ApplicationInfo não carrega assinaturas: nada é alterado
+            // nem conta como sonda exercitada.
         }
     } catch (e) {
         report('falha ao percorrer ' + api + ': ' + e);
@@ -241,6 +251,7 @@ function hookCheckSignatures() {
                     if (!isTarget(pkg1) && !isTarget(pkg2)) {
                         return overload.apply(this, args);
                     }
+                    report('tamper-applied:checkSignatures');
                     report('signature-read:checkSignatures');
                     return SIGNATURE_MISMATCH;
                 };
