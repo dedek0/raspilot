@@ -227,24 +227,38 @@ def main() -> int:
 
         dm = DeviceManager()
         dm.connect_adb()
-        subprocess.run(
-            ["adb", "-s", dm.device_id or "", "reverse",
-             f"tcp:{args.port}", f"tcp:{args.port}"],
-            check=False, capture_output=True,
-        )
-        dm.setup_frida_server()
+        adb_prefix = ["adb"]
+        if dm.device_id:
+            adb_prefix += ["-s", dm.device_id]
+        reverse_added = False
+        try:
+            reverse = subprocess.run(
+                adb_prefix + ["reverse",
+                              f"tcp:{args.port}", f"tcp:{args.port}"],
+                check=False, capture_output=True,
+            )
+            reverse_added = reverse.returncode == 0
+            dm.setup_frida_server()
 
-        sem_bypass = _request(_fresh_session(dm, args.package), args.port,
-                               with_bypass=False)
-        print(f"sem bypass:    {sem_bypass}")
+            sem_bypass = _request(_fresh_session(dm, args.package), args.port,
+                                   with_bypass=False)
+            print(f"sem bypass:    {sem_bypass}")
 
-        com_bypass = _request(_fresh_session(dm, args.package), args.port,
-                               with_bypass=True)
-        print(f"com bypass:    {com_bypass}")
-
-        dm.remove_frida_server()
-        dm.run_shell(f"am force-stop {args.package}", timeout=10)
-        httpd.shutdown()
+            com_bypass = _request(_fresh_session(dm, args.package), args.port,
+                                   with_bypass=True)
+            print(f"com bypass:    {com_bypass}")
+        finally:
+            try:
+                dm.remove_frida_server()
+                dm.run_shell(f"am force-stop {args.package}", timeout=10)
+            finally:
+                if reverse_added:
+                    subprocess.run(
+                        adb_prefix + ["reverse", "--remove",
+                                      f"tcp:{args.port}"],
+                        check=False, capture_output=True,
+                    )
+                httpd.shutdown()
 
     ok_bypass = com_bypass.startswith("status=")
     ok_control = sem_bypass.startswith("erro=")

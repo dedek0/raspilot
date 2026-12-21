@@ -526,10 +526,18 @@
 
         try {
             var Capabilities = Java.use('android.net.NetworkCapabilities');
+            var TRANSPORT_VPN = 4;
+            try {
+                if (Capabilities.TRANSPORT_VPN !== undefined) {
+                    TRANSPORT_VPN = Capabilities.TRANSPORT_VPN.value !== undefined
+                        ? Capabilities.TRANSPORT_VPN.value
+                        : Capabilities.TRANSPORT_VPN;
+                }
+            } catch (e) { /* fallback: constante publica android 5+ */ }
             var originalTransport = Capabilities.hasTransport.overload('int');
             Capabilities.hasTransport.overload('int').implementation =
                 function (transport) {
-                    if (transport !== 4) {
+                    if (transport !== TRANSPORT_VPN) {
                         return originalTransport.call(this, transport);
                     }
                     emitOnce('query', 'vpn',

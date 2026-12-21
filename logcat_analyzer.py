@@ -383,6 +383,8 @@ def _vendor_signals(
         line = _clip(raw)
         if not line:
             continue
+        if _is_operator_framework_line(line) or _is_tool_log_line(line):
+            continue
         if not _line_matches_target(line, package, pid):
             continue
         low = line.lower()
