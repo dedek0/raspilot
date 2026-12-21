@@ -94,6 +94,8 @@ def pull_apk(dm: object, package_name: str, dest_dir: str) -> List[str]:
     Returns:
         Lista de caminhos locais dos APKs baixados (vazia se falhar).
     """
+    from validation import validate_package_name
+    package_name = validate_package_name(package_name)
     res = dm.run_shell(f"pm path {package_name}", timeout=15)
     if not res["ok"] or not res["stdout"]:
         logger.warning("pm path falhou para %s: %s", package_name, res["stderr"])

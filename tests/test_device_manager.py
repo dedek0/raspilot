@@ -99,7 +99,7 @@ class TestConnectAdb:
              mock.patch.object(
                  dm, "_list_devices", return_value=[("R58M", "unauthorized")]
              ):
-            with pytest.raises(DeviceConnectionError, match="AUNAUTHORIZED"):
+            with pytest.raises(DeviceConnectionError, match="UNAUTHORIZED"):
                 dm.connect_adb()
 
     def test_timeout_raises(self):

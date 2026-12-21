@@ -1037,8 +1037,9 @@ class RepackTester:
         key_pass: str = KEYSTORE_PASSWORD,
         store_pass: str = KEYSTORE_PASSWORD,
     ) -> None:
+        from validation import validate_package_name
         self.dm = dm
-        self.package_name = package_name
+        self.package_name = validate_package_name(package_name)
         self.apk_path = apk_path
         self.output_dir = output_dir or str(paths.repack_dir())
         self.window = max(1, int(window))
