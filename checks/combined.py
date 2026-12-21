@@ -24,6 +24,7 @@ from checks.stealth import (  # noqa: E402
     load_stealth,
     unload_stealth,
 )
+from device_manager import frida_port_replacements
 from logcat_analyzer import (
     analyze_since,
     classify_failure,

@@ -1,26 +1,28 @@
 # ✈ RASPilot
 
-> 🇺🇸 [English version](README.en.md)
+> 🇧🇷 [Versão em português](README.pt.md)
 
-**Piloto automático de auditoria RASP para Android.** O RASPilot conecta
-via ADB, executa verificações anti-root, anti-Frida, anti-hooking,
-anti-tampering, anti-emulador, anti-proxy/VPN e SSL pinning, e gera
-relatórios JSON/HTML. Também expõe tudo como servidor **MCP** para Claude
-Code, OpenCode, Codex e outros harnesses.
+**Android RASP audit autopilot.** RASPilot connects over ADB, runs
+anti-root, anti-Frida, anti-hooking, anti-tampering, anti-emulator,
+anti-proxy/VPN and SSL pinning checks, and produces JSON/HTML reports.
+It also exposes everything as an **MCP** server for Claude Code,
+OpenCode, Codex and other harnesses.
 
-- [Uso rápido](#uso-rápido) · [Checks](#checks) · [MCP](#servidor-mcp) ·
-  [Limitações](#limitações) · [Referência completa](REFERENCE.md)
+- [Quick start](#quick-start) · [Stages](#stages) · [Checks](#checks) ·
+  [MCP](#mcp-server) · [Limitations](#limitations) ·
+  [Full reference](REFERENCE.md)
 
-## Requisitos
+## Requirements
 
 - Python **3.10+**
-- `adb` no `PATH` e device autorizado (`adb devices`)
-- `frida`/`frida-tools` no host; no device, root para o `frida-server`
-- **Opcional:** Android SDK + JDK para o módulo de instrumentação
-- **Opcional:** `apktool`/`zipalign`/`apksigner` para o repack
-- **Opcional:** Droid ASC para análise estática semântica
+- `adb` in `PATH` and an authorized device (`adb devices`)
+- `frida`/`frida-tools` on the host; root on the device for `frida-server`
+- **Droid ASC** (`droidasc`), installed by `requirements.txt`; it is
+  mandatory for every stage and every check
+- **Optional:** Android SDK + JDK for the instrumentation module
+- **Optional:** `apktool`/`zipalign`/`apksigner` for repack
 
-## Instalação
+## Install
 
 ```bash
 git clone https://github.com/dedek0/raspilot
@@ -30,196 +32,188 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# análise estática semântica (opcional)
-pip install -r requirements-static.txt
-
-# servidor MCP (opcional)
+# MCP server (optional)
 pip install -r requirements-mcp.txt
 ```
 
-Confira o device:
+Droid ASC is not an optional extra: if it is missing, CLI and MCP fail
+fast with a clear message before running anything.
+
+Check the device:
 
 ```bash
 adb devices
 ```
 
-## Uso rápido
+## Quick start
+
+Run the stages in order. The first stage can run locally from an APK file
+without a device; `basic` and `full` need an authorized device and root
+for `frida-server`.
 
 ```bash
-# perfil estático do APK
+# 1. Static APK profile (Droid ASC; no device with --apk)
+python main.py --package com.example.app --stage static --apk ./app.apk
+
+#... or pull the APK from the connected device
 python main.py --package com.example.app --stage static
 
-# detecção sem bypass (imprime o ID da sessão)
-python main.py --package com.example.app --stage detect
+# 2. Static profile + detection + bypass of all checks (no repack)
+python main.py --package com.example.app --stage basic
 
-# bypass na mesma sessão
-python main.py --session <SESSION_ID> --stage bypass
-
-# pipeline completo
+# 3. Basic + destructive repack test (prompts before uninstalling)
 python main.py --package com.example.app --stage full
 
-# regenerar relatório sem device
+# Regenerate JSON/HTML from saved state, without a device
 python main.py --session <SESSION_ID> --stage report
 ```
 
-Exemplos úteis:
+Useful examples:
 
 ```bash
-# device específico / Wi-Fi ADB
-python main.py --package com.example.app --device-id emulator-5554
-python main.py --package com.example.app --wifi 192.168.0.10:5555
+# specific device
+python main.py --package com.example.app --device-id emulator-5554 --stage basic
 
-# um check ou pular checks
-python main.py --package com.example.app --only anti_proxy
-python main.py --package com.example.app --skip anti_emulator ssl_pinning
-
-# usar o módulo no device quando houver framework de hooking
-python main.py --package com.example.app \
-  --hook-method module --proxy-method module --emulator-method module
-
-# APK local, sem device, para o estático
-python main.py --stage static --apk ./app.apk
+# resume an existing session
+python main.py --session <SESSION_ID> --stage basic
 ```
 
-### Flags principais
+### Main flags
 
-| Flag | Para que serve |
+The main help shows only the essential flags. Advanced options (check
+selection, windows, methods, tooling paths and repack controls) are
+documented in [REFERENCE.md](REFERENCE.md#cli).
+
+| Flag | Purpose |
 |---|---|
-| `--package` | Package do app alvo |
-| `--device-id` / `--wifi` | Serial ADB ou endereço Wi-Fi |
-| `--stage` | `static`, `detect`, `bypass`, `full` ou `report` |
-| `--session` | Retoma uma sessão existente |
-| `--state-dir` | Diretório das sessões (default `~/.raspilot/sessions`) |
-| `--list-sessions` / `--show-session` | Lista ou mostra uma sessão |
-| `--only` / `--skip` | Executa ou pula checks específicos |
-| `--window` | Janela de observação (default 15s) |
-| `--output-dir` | Diretório dos relatórios (default `reports/`) |
-| `--json-only` | Gera só JSON, sem HTML |
-| `--apk` | APK local (evita `adb pull`) |
-| `--hook-method` / `--proxy-method` / `--emulator-method` | `auto`, `frida` ou `module` |
-| `--module-apk` | Usa um APK do módulo já compilado |
-| `--tamper-method repack` | Teste destrutivo de repack |
-| `--tamper-allow-reinstall` | Confirma que os dados do app podem ser apagados |
+| `--package` | Target package |
+| `--stage` | `static`, `basic`, `full` or `report` |
+| `--device-id` | ADB serial |
+| `--apk` | Local APK (skips `adb pull`) |
+| `--session` | Resume an existing session |
 
-A tabela completa está em [REFERENCE.md](REFERENCE.md#cli).
+## Stages
 
-## Sessões e etapas
+| Stage | What it does |
+|---|---|
+| `static` | Builds the APK profile through Droid ASC; no Frida and no app spawn. With `--apk`, no device is needed. |
+| `basic` | Builds/reuses the static profile, then runs detection and bypass for every check. Repack is **not** run; the report records `"repack not executed: use --stage full"`. |
+| `full` | Runs everything in `basic`, then offers the destructive repack test behind the confirmation gate. Without confirmation (or when denied on the CLI), repack is skipped with an explicit reason and the rest of the report is kept. |
+| `report` | Action, not an analytical stage: regenerates JSON/HTML from saved state without a device. Requires `--session`. |
 
-Cada execução cria uma sessão em `~/.raspilot/sessions/<id>/`:
+`detect` and `bypass` are internal phases, not user-facing stages. A
+session created with the old `detect`/`bypass` stages is refused on
+resume; create a new session with `static`, `basic` or `full`.
+
+Each run creates a session under `~/.raspilot/sessions/<id>/`:
 
 ```text
-session.json    estado público (sem segredos)
-meta.json       índice leve para listagem
-progress.json   status/heartbeat para polling
-report.json     relatório JSON
-summary.json    resumo por check
-report.html     relatório visual
-static.json     perfil estático
-checks/         resultado bruto de cada check
-artifacts/      artefatos do repack, quando mantidos
-secrets.json    senhas de keystore (0600, uso interno)
+session.json         public state (no secrets)
+meta.json            lightweight listing index
+progress.json        status/heartbeat for polling
+cancel.json          cross-process cancellation flag
+pending_action.json  destructive action confirmation state
+report.json          JSON report
+summary.json         per-check summary
+report.html          visual report
+static.json          static profile
+checks/              raw result per check
+artifacts/           repack artifacts, when kept
+secrets.json         keystore passwords (0600, internal)
 ```
 
-Etapas:
-
-- `static`: perfil do APK, sem Frida/spawn.
-- `detect`: observação, sem bypass.
-- `bypass`: observação + bypass; exige `detect` na mesma sessão.
-- `full`: pipeline completo.
-- `report`: regenera JSON/HTML do estado salvo, sem device.
-
-Sessões são retomáveis. O estado tem lock por sessão/device, heartbeat,
-cancelamento idempotente e status terminal (`succeeded`, `failed`,
-`cancelled`, `interrupted`). O repack usa confirmação em duas etapas com
-token de uso único vinculado ao payload.
+Sessions are resumable and use per-session/device locks. Terminal statuses
+are `succeeded`, `succeeded_with_errors` (`error_code="partial"`), `failed`,
+`cancelled` and `interrupted`; a session whose owner process disappears is
+reconciled to `interrupted`. Repack confirmation uses a single-use token
+bound to the payload, session and device.
 
 ## Checks
 
-| Check | O que faz |
+| Check | What it does |
 |---|---|
-| `static` | Perfil do APK: DEX, nativas, manifesto, recursos, bundles e owners/confiança |
-| `anti_root` | Detecta root no device e checagens de root no app; separa evidência forte de contexto |
-| `anti_frida` | Detecta Frida/agente e reação do app; bypass nativo + Java quando aplicável |
-| `anti_hooking` | Detecta frameworks/hooks e reação do app; módulo ou Frida |
-| `anti_tampering` | Sonda de assinatura em memória (módulo/Frida), com cobertura de APIs modernas |
-| `ssl_pinning` | Pinning estático/dinâmico (OkHttp, TrustManager, NSC, WebView, Flutter, nativo) |
-| `anti_proxy` | Detecção de proxy/VPN (Java/nativo/ambiente); consulta sozinha não é proteção |
-| `anti_emulator` | Detecção de emulador e máscara adaptativa; device físico mantém valores reais |
-| `repack` | Teste destrutivo: re-assina/reinstala, variantes asset/dex/resource/manifest/gadget |
+| `static` | APK profile through Droid ASC: DEX, native libs, manifest, resources, bundles, owners/confidence |
+| `anti_root` | Device root and app root checks; strong evidence separated from context |
+| `anti_frida` | Frida/agent detection and app reaction; native + Java bypass when applicable |
+| `anti_hooking` | Hooking frameworks/hooks and app reaction; module or Frida |
+| `anti_tampering` | In-memory signature probe (module/Frida) with modern API coverage |
+| `ssl_pinning` | Static/dynamic pinning (OkHttp, TrustManager, NSC, WebView, Flutter, native) |
+| `anti_proxy` | Proxy/VPN detection (Java/native/environment); a query alone is not protection |
+| `anti_emulator` | Emulator detection and adaptive mask; physical devices keep real values |
+| `repack` | Destructive test: re-sign/reinstall with asset/dex/resource/manifest/gadget variants |
 
-Os vereditos separam **detecção** e **bypass**. Evidência fraca vira
-contexto/`SKIP`; morte genérica não é atribuída a um vetor sem sinal
-específico. Limitações e cobertura aparecem no relatório.
+Reports separate **detection** and **bypass** per check. The unified
+verdict convention is a contract: installation self-reports are not
+bypass success, death only counts when attributed to RASP, queries without
+a reaction never defeat a bypass, and an app without protection is `N/A`
+with a reason. See [REFERENCE.md](REFERENCE.md#verdict-convention).
 
-## Repack (destrutivo)
+## Repack (destructive)
 
-O repack desinstala e reinstala o app; **os dados são apagados**. Use um
-device/AVD descartável.
+In `full`, repack runs after the checks only after explicit confirmation
+(CLI prompt, or a single-use MCP token). It uninstalls and reinstalls the
+app, and **app data is wiped**. Use a disposable device/AVD. Variants,
+controls, host setup and standalone repack options are documented in
+[REFERENCE.md](REFERENCE.md#repack-destructive).
 
-```bash
-python main.py --package com.example.app \
-  --tamper-method repack --tamper-allow-reinstall \
-  --tamper-variant dex --only anti_tampering
-```
-
-- Controle re-assinado sem alteração + controle rebuilt.
-- Variantes: `asset`, `dex`, `resource`, `manifest`, `gadget`.
-- `--apk` exige `aapt2` e, em apps com splits, o conjunto completo.
-- `zipalign -p` (e `-P 16` quando disponível) + verificação de alinhamento.
-- Recusa base já repackada e controle com o mesmo assinante.
-- Restore reinstala o APK original; falha de restore preserva artefatos.
-
-Prepare o host com `./tools/setup_repack.sh`.
-
-## Servidor MCP
+## MCP server
 
 ```bash
 python mcp_server.py                 # stdio
 python mcp_server.py --transport streamable-http --host 127.0.0.1 --port 8000
 ```
 
-O transporte padrão é stdio. HTTP em host não-loopback exige bearer token.
-As ferramentas operam por `session_id`; o repack exige duas chamadas
-(pedido + confirmação). Exemplos de configuração em
+stdio is the default transport. HTTP on a non-loopback host requires a
+bearer token. Tools operate on `session_id`; each `raspilot_start_assessment`
+call requires an explicit `device_id` or `RASPILOT_DEVICE` (for device-less
+static profiles, use the CLI `--stage static --apk`). `stage` is
+`static`, `basic` or `full`. Repack requires two calls (request + token),
+and `raspilot_generate_report` regenerates reports without a device.
+Config examples:
 [examples/mcp/README.md](examples/mcp/README.md).
 
-## Relatórios
+## Reports
 
-- JSON/HTML em `--output-dir` (default `reports/`).
-- Cópia estável na sessão: `report.json`, `summary.json`, `report.html`.
-- `metadata.session_id` identifica a sessão; `summary` traz status,
-  detecção e bypass por check; os detalhes incluem evidências, artefatos,
-  cobertura e logcat.
+- JSON/HTML in the report directory (default `reports/`).
+- Stable copies in the session: `report.json`, `summary.json`, `report.html`.
+- `metadata.session_id` identifies the session; `summary` carries status,
+  `detection` and `bypass` verdicts, `evidence_strength`, and skip reasons
+  per check; details include evidence, artifacts, coverage and logcat.
 
-## Solução de problemas
+## Troubleshooting
 
-| Sintoma | Solução |
+| Symptom | Fix |
 |---|---|
-| `adb não encontrado` | Instale platform-tools e coloque no `PATH` |
-| `UNAUTHORIZED` | Aceite a depuração USB no aparelho |
-| `frida-server não respondeu` | `pip install -U frida frida-tools` e rode de novo |
-| `Estático: timeout` | Aumente `--static-timeout` ou use `--static-engine builtin` |
-| `build do módulo falhou` | Instale SDK/JDK ou use `--module-apk` |
-| `apktool não encontrado` | Instale apktool 3.x e rode `./tools/setup_repack.sh` |
-| MCP não lista tools | Confirme `pip install -r requirements-mcp.txt` |
-| MCP `device_required` | Passe `device_id` ou defina `RASPILOT_DEVICE` |
+| `adb not found` | Install platform-tools and add it to `PATH` |
+| `UNAUTHORIZED` | Accept USB debugging on the device |
+| `droidasc` missing / `asc_unavailable` | `pip install -r requirements.txt`; Droid ASC is mandatory |
+| `frida-server did not respond` | `pip install -U frida frida-tools` and retry |
+| `Static: timeout` | Increase the static timeout (advanced CLI options, see REFERENCE.md) |
+| Legacy stage session refused | Create a new session with `--stage static`, `basic` or `full` |
+| `module build failed` | Install SDK/JDK or use a prebuilt module APK (see REFERENCE.md) |
+| `apktool not found` | Install apktool 3.x and run `./tools/setup_repack.sh` |
+| MCP lists no tools | Confirm `pip install -r requirements-mcp.txt` |
+| MCP `device_required` | Pass `device_id` or set `RASPILOT_DEVICE` |
 
-## Limitações
+## Limitations
 
-- O repack é destrutivo e não cobre attestation server-side/Play Integrity.
-- A análise estática mostra superfície, não comportamento.
-- A camada Java depende da bridge/Frida ou do módulo; se o app bloquear a
-  instrumentação, o check vira `ERROR`/`SKIP` com motivo.
-- Cobertura nativa é parcial; Flutter/Cronet/QUIC e pinning nativo podem
-  aparecer como lacuna no relatório.
-- O logcat é evidência de apoio, não veredito.
+- Repack is destructive and does not cover server-side attestation/Play Integrity.
+- Static analysis shows surface, not behavior.
+- The Java layer depends on the Frida bridge or the module; if the app
+  blocks instrumentation, the check becomes `ERROR`/`SKIP` with a reason.
+- Native coverage is partial; Flutter/Cronet/QUIC and native pinning may
+  appear as a coverage gap.
+- Logcat is supporting evidence, not a verdict.
 
-## Desenvolvimento
+## Development
 
 ```bash
 pip install -r requirements-dev.txt
 pytest -q
 ```
 
-A suíte cobre CLI, sessões, MCP, checks, relatórios e scripts. Testes que
-dependem de Node/engine JS são pulados quando o runtime não existe.
+The suite covers CLI, sessions, MCP, checks, reports and scripts. Tests
+that require Node/JS engine are skipped when the runtime is unavailable.
+
+Full documentation (all flags, verdict contract, MCP tools, repack
+controls): [REFERENCE.md](REFERENCE.md).

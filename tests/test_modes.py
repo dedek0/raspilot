@@ -77,11 +77,12 @@ class TestModeDetect:
 
     def test_ssl_skips_bypass(self, tmp_path):
         """Modo detect não executa o bypass SSL."""
-        apk = tmp_path / "app.apk"
-        with __import__("zipfile").ZipFile(apk, "w") as zf:
-            zf.writestr("classes.dex", b"okhttp3/CertificatePinner")
         check = SSLPinningCheck(mock.MagicMock(), mode="detect")
-        res = check.run_all("com.example.app", apk_path=str(apk))
+        with mock.patch.object(check, "detect_pinning", return_value={
+            "pinning_detected": True, "type": "okhttp",
+            "evidence": ["[okhttp] CertificatePinner"],
+        }):
+            res = check.run_all("com.example.app")
         assert res["bypass_successful"] is None
         assert "modo detect" in res["bypass_skipped_reason"]
 

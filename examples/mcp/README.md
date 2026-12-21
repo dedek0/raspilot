@@ -77,12 +77,15 @@ Prefira manter HTTP atrás de um reverse proxy com TLS.
 
 ## Ferramentas
 
-- `raspilot_start_assessment`
+- `raspilot_start_assessment` (`stage`: `static`, `basic` ou `full`;
+  `mode?`: `detect`, `bypass` ou `stealth`; `only?`/`skip?` validados
+  contra `KNOWN_CHECKS`; `device_id` explícito ou `RASPILOT_DEVICE`)
 - `raspilot_status`
 - `raspilot_wait`
 - `raspilot_cancel`
 - `raspilot_list_sessions`
 - `raspilot_get_report`
+- `raspilot_generate_report`
 - `raspilot_get_summary`
 - `raspilot_list_resources`
 - `raspilot_run_check`
@@ -92,7 +95,8 @@ Prefira manter HTTP atrás de um reverse proxy com TLS.
 - `raspilot_check_anti_emulator`
 - `raspilot_check_anti_hooking`
 - `raspilot_check_proxy_vpn`
-- `raspilot_bypass_ssl_pinning`
+- `raspilot_bypass_ssl_pinning` (exige a fase de detecção concluída:
+  sessão em `basic`/`full`)
 - `raspilot_test_repack` (destrutivo, duas etapas)
 
 Recursos: `raspilot://sessions`,
@@ -100,5 +104,8 @@ Recursos: `raspilot://sessions`,
 `report.html`, `static.json` e `checks/{check}.json`.
 
 O fluxo começa com `raspilot_start_assessment` e usa `session_id` em
-todas as chamadas. O repack exige duas chamadas: uma para obter o token
-e outra com `confirmation`.
+todas as chamadas. O `stage="full"` inclui o repack atrás da confirmação:
+sem token ele registra o motivo e não desinstala o app; o repack destrutivo
+exige duas chamadas (`raspilot_test_repack` para obter o token e outra com
+`confirmation`). `raspilot_generate_report` regenera os relatórios sem
+device.
