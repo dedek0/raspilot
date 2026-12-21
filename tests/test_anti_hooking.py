@@ -1036,6 +1036,7 @@ class TestRunAll:
         assert res["bypass_successful"] is None
         assert res["hook_frameworks_present"] is False
         assert "error" not in res
+        assert res["bypass_skipped_reason"]
         dm.spawn_app.assert_called_once()  # só a observação
 
     def test_static_protection_with_bypass_success(self, tmp_path):

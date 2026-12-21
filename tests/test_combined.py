@@ -157,7 +157,8 @@ def test_combined_bypass_reuses_one_spawn():
             "message": "neutralizado: Class.forName -> null",
         }},
         {"type": "send", "payload": {
-            "type": "ssl-bypass-host", "host": "api.example",
+            "type": "ssl-bypass-pin", "host": "api.example",
+            "kind": "okhttp-certificate-pinner",
         }},
         {"type": "send", "payload": {
             "type": "ssl-bypass",
@@ -178,6 +179,34 @@ def test_combined_bypass_reuses_one_spawn():
     assert hooking["success"] is True
     assert ssl["success"] is True
     assert ssl["intercepted_hosts"] == ["api.example"]
+    assert ssl["pin_bypassed"] == ["api.example"]
+    assert ssl["evidence_strength"] == "pin"
+
+
+def test_combined_bypass_generic_host_is_not_pin_evidence():
+    """ssl-bypass-host genérico não sustenta 'pinning contornado'."""
+    messages = [
+        {"type": "send", "payload": {
+            "type": "ssl-bypass-host", "host": "api.example",
+        }},
+        {"type": "send", "payload": {
+            "type": "ssl-bypass",
+            "message": "TrustManager checkServerTrusted bypass (api.example)",
+        }},
+    ]
+    dm = mock.MagicMock()
+    dm.spawn_app.return_value = _Session(messages)
+    dm.last_spawn_pid = 42
+    dm.is_app_alive.return_value = True
+    dm.logcat_since.return_value = []
+    dm.baseline = None
+    with mock.patch("checks.combined.OBSERVATION_POLL_INTERVAL", 0.0):
+        _hooking, ssl = run_combined_bypass(
+            dm, "com.example.app", 1, mode="bypass"
+        )
+    assert ssl["success"] is not True
+    assert ssl["evidence_strength"] == "tls_only"
+    assert ssl["pin_bypassed"] == []
 
 
 def test_combined_bypass_loads_java_layers_in_one_script():

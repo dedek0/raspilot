@@ -458,6 +458,7 @@ class TestRunAll:
         )
         assert res["protection_detected"] is False
         assert res["bypass_successful"] is None
+        assert res["bypass_skipped_reason"]
         assert res["device_is_emulator"] is False
 
     def test_protection_resisted_bypass(self, clean_dm, tmp_path):

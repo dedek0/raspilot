@@ -2046,24 +2046,33 @@ class AntiFridaCheck:
             for log in bypass_logs
             for marker in ("hookado", "substituído", "instalado")
         )
-        evidence = (
-            bool(neutralized)
-            or bool(detection_signals)
-            or installed_hook
-        )
+        # Self-report de instalação ("hookado"/"instalado") nunca conta
+        # como vitória: exige neutralização real ou detecção observada.
+        evidence = bool(neutralized) or bool(detection_signals)
         if error:
             success = None
             reason = f"bypass anti-Frida: {error}"
-        elif app_alive is False:
-            success = False
-            reason = (
-                "app encerrou durante o bypass: a proteção resistiu à evasão"
-            )
         elif instrumentation_issue:
             success = None
             reason = (
-                "a instrumentação caiu durante o bypass; resultado inconclusivo"
+                "a instrumentação caiu durante o bypass; resultado "
+                "inconclusivo"
             )
+        elif app_alive is False:
+            failure_kind = str((failure or {}).get("kind") or "unknown")
+            attributed = bool((failure or {}).get("is_rasp") or logcat_rasp)
+            if attributed and not instrumentation_issue:
+                success = False
+                reason = (
+                    "app encerrou durante o bypass: a proteção resistiu à "
+                    "evasão"
+                )
+            else:
+                success = None
+                reason = (
+                    "app encerrou durante o bypass sem reação RASP "
+                    f"atribuível ({failure_kind}); resultado inconclusivo"
+                )
         elif logcat_rasp:
             success = False
             reason = "logcat registrou reação de RASP específica de Frida"

@@ -994,7 +994,9 @@ def has_high_confidence(
 
 
 def classify_failure(
-    analysis: Dict[str, object], baseline: Optional[dict] = None
+    analysis: Dict[str, object],
+    baseline: Optional[dict] = None,
+    allowed_categories: Optional[Sequence[str]] = None,
 ) -> Dict[str, object]:
     """Classifica uma falha de observação/script usando logcat + baseline.
 
@@ -1012,9 +1014,16 @@ def classify_failure(
         ``rasp_reaction``, ``instrumentation_crash``, ``unknown``),
         ``is_rasp``, ``is_instrumentation`` e ``summary``.
     """
-    rasp = has_high_confidence(analysis) or bool(
-        analysis.get("vendor_signals")
+    matched_category = has_high_confidence(
+        analysis, allowed_categories=allowed_categories
     )
+    # Vendor signals continuam válidos para o vetor quando o chamador não
+    # restringiu categorias; com filtro, só a categoria do vetor sustenta
+    # a atribuição (evita creditar morte anti-root ao pinning de SSL).
+    rasp = matched_category or (
+        allowed_categories is None and bool(analysis.get("vendor_signals"))
+    )
+    category_ok = matched_category if allowed_categories is not None else True
     death = analysis.get("death") or {}
     baseline_available = bool(baseline and baseline.get("available"))
     baseline_died = bool(
@@ -1033,10 +1042,12 @@ def classify_failure(
     elif rasp:
         kind = "rasp_reaction"
     elif death.get("detected") and death.get("kind") == "kill":
-        # SIGKILL externo/auto-kill sem start timeout e com baseline vivo
-        # é tratado como reação do alvo (os force-stops da ferramenta são
-        # filtrados antes).
-        kind = "rasp_reaction"
+        # SIGKILL externo/auto-kill só é reação do alvo com baseline
+        # saudável e categoria compatível; sem isso é morte não atribuída.
+        if baseline_healthy and category_ok:
+            kind = "rasp_reaction"
+        else:
+            kind = "unknown_death"
     elif death.get("detected") and death.get("kind") in ("crash", "anr"):
         # O app sobreviveu sem instrumentação e morreu com ela: a
         # instrumentação foi o gatilho da morte. Para a auditoria isso
@@ -1051,7 +1062,7 @@ def classify_failure(
         # há como distinguir reação do app de crash causado pela
         # própria instrumentação, e o honesto também é inconclusivo.
         origin = str(analysis.get("crash_origin") or "unknown")
-        if baseline_healthy and origin == "app":
+        if baseline_healthy and origin == "app" and category_ok:
             kind = "rasp_reaction"
         else:
             kind = "instrumentation_crash"
