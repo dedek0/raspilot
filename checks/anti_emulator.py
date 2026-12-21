@@ -1154,7 +1154,6 @@ class AntiEmulatorCheck:
                         f"{pre_resume_error}; {exc}" if pre_resume_error else str(exc)
                     )
                     logger.warning("Hooks Java anti-emulador não carregaram: %s", exc)
-                    safe_detach(session)
             if java_load_error is None and not self.no_java:
                 try:
                     kill_script = load_script_file(
@@ -1213,7 +1212,11 @@ class AntiEmulatorCheck:
                     died_after = max(1, int(window))
                     logger.info("Processo %s morreu após a janela do probe", pid)
 
-        logcat = analyze_since(self.dm, logcat_mark, package_name, pid)
+        try:
+            logcat = analyze_since(self.dm, logcat_mark, package_name, pid)
+        except Exception:
+            logger.debug("Falha ao analisar logcat anti-emulador", exc_info=True)
+            logcat = {}
         baseline = self._baseline()
 
         # Reação do app no logcat: o app dizendo que detectou emulador.
@@ -1373,6 +1376,7 @@ class AntiEmulatorCheck:
         java_load_error: Optional[str] = None
         stealth_loaded: List[tuple] = []
         died_after: Optional[int] = None
+        resumed = False
         pid: Optional[int] = None
         signals: List[str] = []
         logcat_mark = get_logcat_mark(self.dm)
@@ -1465,7 +1469,10 @@ class AntiEmulatorCheck:
                         "Carga Java pré-resume do bypass falhou", exc_info=True
                     )
             self.dm.resume_app()
-            pid = self.dm.last_spawn_pid or self.dm.get_app_pid(package_name)
+            resumed = True
+            pid = self.dm.last_spawn_pid
+            if pid is None:
+                pid = self.dm.get_app_pid(package_name)
             if java_script is None and not self.no_java:
                 try:
                     java_script = load_script_file(
@@ -1478,7 +1485,6 @@ class AntiEmulatorCheck:
                         f"{pre_resume_error}; {exc}" if pre_resume_error else str(exc)
                     )
                     logger.warning("Hooks Java do bypass anti-emulador não carregaram: %s", exc)
-                    safe_detach(session)
             if java_load_error is None and not self.no_java:
                 try:
                     kill_script = load_script_file(
@@ -1501,6 +1507,14 @@ class AntiEmulatorCheck:
             logger.warning("Bypass anti-emulador falhou", exc_info=True)
             logs.append(f"[script-error] {exc}")
         finally:
+            if not resumed:
+                try:
+                    self.dm.resume_app()
+                except Exception:
+                    logger.debug(
+                        "Falha ao retomar app após bypass anti-emulador",
+                        exc_info=True,
+                    )
             safe_unload(script)
             safe_unload(java_script)
             safe_unload(kill_script)
@@ -1508,7 +1522,11 @@ class AntiEmulatorCheck:
             if session is not None:
                 safe_detach(session)
 
-        logcat = analyze_since(self.dm, logcat_mark, package_name, pid)
+        try:
+            logcat = analyze_since(self.dm, logcat_mark, package_name, pid)
+        except Exception:
+            logger.debug("Falha ao analisar logcat anti-emulador", exc_info=True)
+            logcat = {}
         baseline = self._baseline()
         alive: Optional[bool] = None
         if pid is not None:
@@ -2222,7 +2240,19 @@ class AntiEmulatorCheck:
             ``device_environment``, ``checks``, ``static_detection``,
             ``app_detection``, ``bypass_details`` e ``timestamp``.
         """
-        device = self.classify_device()
+        try:
+            device = self.classify_device()
+        except Exception as exc:
+            logger.warning("Classificação do dispositivo falhou", exc_info=True)
+            device = {
+                "is_emulator": False,
+                "emulator_type": None,
+                "confidence": "low",
+                "evaluated_vectors": [],
+                "checks": {},
+                "details": "falha ao classificar o dispositivo de auditoria",
+                "error": str(exc),
+            }
         self._device_context_cache = device
         static_view = vector_view(static_profile, "emulator")
         if static_view is not None:
@@ -2264,7 +2294,9 @@ class AntiEmulatorCheck:
             logcat_mark = get_logcat_mark(self.dm)
             try:
                 session = self.dm.spawn_app(package_name, resume=False)
-                pid = self.dm.last_spawn_pid or self.dm.get_app_pid(package_name)
+                pid = self.dm.last_spawn_pid
+                if pid is None:
+                    pid = self.dm.get_app_pid(package_name)
             except Exception as exc:
                 logger.warning("Spawn para o probe anti-emulador falhou", exc_info=True)
                 app_detection = {

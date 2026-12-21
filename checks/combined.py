@@ -1056,7 +1056,9 @@ def run_combined_bypass(
                 )
         dm.resume_app()
         resumed = True
-        pid = dm.last_spawn_pid or dm.get_app_pid(package_name)
+        pid = dm.last_spawn_pid
+        if pid is None:
+            pid = dm.get_app_pid(package_name)
 
         if not no_java:
             # Ver nota na observação: sem o app em foco, a ponte espera

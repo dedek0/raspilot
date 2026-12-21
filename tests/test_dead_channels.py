@@ -106,3 +106,11 @@ def test_python_tamper_requires_tamper_applied_event(tmp_path, monkeypatch):
     monkeypatch.setattr(check, "_phase", lambda *a, **k: next(phases))
     result = check.probe_in_memory("com.example.app", window=1)
     assert result["bypass_successful"] is True
+
+
+def test_emulator_hot_hooks_caller_and_telephony_arity():
+    source = _read("emulator_spoof.js")
+    start = source.index("function hookNativeStringSearch")
+    block = source[start:source.index("// Descritores abertos", start)]
+    assert "raspilotCallerIsAppCode" in block
+    assert "orig.apply(this, callArgs)" in source
