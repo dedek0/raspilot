@@ -29,6 +29,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from checks.static.engine import AscUnavailableError, require_asc
 from service import KNOWN_CHECKS, RaspilotService, RunCancelled, RunConfig
 from sessions import (
     ERROR_CODES,
@@ -57,6 +58,7 @@ TOOL_ERROR_CODES = (
     "device_required",
     "timeout",
     "internal_error",
+    "asc_unavailable",
 )
 
 
@@ -305,6 +307,10 @@ class RaspilotTools:
         """
         if not package_name or not str(package_name).strip():
             raise ToolError("package_name é obrigatório", code="invalid_argument")
+        try:
+            require_asc()
+        except AscUnavailableError as exc:
+            raise ToolError(str(exc), code="asc_unavailable") from exc
         if stage not in VALID_STAGES:
             raise ToolError(
                 f"stage inválido: {stage!r}",

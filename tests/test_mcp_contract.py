@@ -25,6 +25,21 @@ from service import RaspilotService, RunConfig
 from sessions import SessionConfirmationError, SessionStore
 
 
+@pytest.fixture(autouse=True)
+def _default_static_profile(monkeypatch):
+    """Perfil ASC mínimo para testes de serviço sem device real."""
+    profile = {
+        "available": True,
+        "engine": "asc",
+        "apk": {"sha256": "same"},
+        "summary": {"vectors": {}},
+    }
+    monkeypatch.setattr(
+        service_mod, "build_static_profile", lambda *a, **k: profile
+    )
+    return profile
+
+
 class FakeDevice:
     """DeviceManager mínimo: sem adb/Frida, com resultados determinísticos."""
 
@@ -313,7 +328,6 @@ def test_repack_em_duas_etapas_e_token_de_uso_unico(tmp_path):
         stage="detect",
         output_dir=str(tmp_path / "out"),
         state_dir=str(tmp_path / "sessions"),
-        static_engine="off",
     )
     svc = RaspilotService.create(config, store=store, device=FakeDevice())
     svc.state.device = {"serial": "SER1"}
@@ -369,7 +383,6 @@ def test_repack_executa_apos_confirmacao(tmp_path, monkeypatch):
         stage="detect",
         output_dir=str(tmp_path / "out"),
         state_dir=str(tmp_path / "sessions"),
-        static_engine="off",
     )
     svc = RaspilotService.create(config, store=store, device=FakeDevice())
     svc.state.device = {"serial": "SER1"}
@@ -424,7 +437,6 @@ def test_resume_applies_secret_sidecar_without_exposing_it(tmp_path):
         stage="detect",
         output_dir=str(tmp_path / "out"),
         state_dir=str(tmp_path / "sessions"),
-        static_engine="off",
         tamper_key_pass="chave-sidecar",
         tamper_store_pass="store-sidecar",
     )
@@ -435,7 +447,6 @@ def test_resume_applies_secret_sidecar_without_exposing_it(tmp_path):
         package="com.example.app",
         state_dir=str(tmp_path / "sessions"),
         session_id=sid,
-        static_engine="off",
     )
     resumed = RaspilotService.resume(resumed_config, store=store)
     assert resumed.config.tamper_key_pass == "chave-sidecar"
@@ -445,3 +456,18 @@ def test_resume_applies_secret_sidecar_without_exposing_it(tmp_path):
     )
     assert "chave-sidecar" not in raw
     assert "store-sidecar" not in raw
+
+
+def test_iniciar_avaliacao_falha_sem_droid_asc(tmp_path, monkeypatch):
+    """MCP também falha rápido sem Droid ASC, com código estável."""
+    from checks.static import engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "asc_available", lambda: False)
+    tools = RaspilotTools(
+        store=SessionStore(str(tmp_path / "sessions")), device_id="SER1"
+    )
+    with pytest.raises(ToolError) as excinfo:
+        tools.iniciar_avaliacao("com.example.app", stage="full")
+    assert excinfo.value.code == "asc_unavailable"
+    assert "droidasc" in str(excinfo.value)
+    assert "requirements.txt" in str(excinfo.value)

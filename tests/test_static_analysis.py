@@ -205,40 +205,36 @@ class TestAscCache:
 class TestProfileBuilding:
     """Construção do perfil com ASC e com fallback."""
 
-    def test_builtin_profile_detects_signatures(self, tmp_path, monkeypatch):
+    def test_builtin_engine_is_refused(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RASPILOT_STATIC_CACHE", "0")
         apk = _make_apk(
             tmp_path / "app.apk",
-            {
-                "classes.dex": (
-                    b"frida okhttp3/CertificatePinner magisk "
-                    b"de.robv.android.xposed.XposedBridge"
-                ),
-            },
+            {"classes.dex": b"frida magisk XposedBridge"},
         )
         profile = build_static_profile(
             None, "com.example.app", apk_path=apk, engine="builtin"
         )
-        assert profile["available"] is True
-        assert profile["engine"] == "builtin"
-        assert profile["vectors"]["frida"]["present"] is True
-        assert profile["vectors"]["root"]["present"] is True
-        assert profile["vectors"]["hooking"]["present"] is True
-        assert profile["vectors"]["pinning"]["present"] is True
-        assert profile["manifest"]["available"] is False
-        assert any("ASC indisponível" in item for item in profile["limitations"])
+        assert profile["available"] is False
+        assert profile["engine"] == "asc"
+        assert "removido" in (profile["summary"].get("error") or "")
+        assert "requirements.txt" in (profile["summary"].get("error") or "")
 
-    def test_frida_signature_does_not_become_hooking(self, tmp_path, monkeypatch):
-        """A assinatura do Frida pertence ao vetor frida, não ao anti-hook."""
+    def test_missing_asc_is_blocking_not_fallback(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RASPILOT_STATIC_CACHE", "0")
+        monkeypatch.setattr(
+            "checks.static.profile.asc_available", lambda: False
+        )
         apk = _make_apk(
-            tmp_path / "app.apk", {"classes.dex": b"gum-js-loop libfrida"}
+            tmp_path / "app.apk",
+            {"classes.dex": b"frida CertificatePinner VpnService"},
         )
         profile = build_static_profile(
-            None, "com.example.app", apk_path=apk, engine="builtin"
+            None, "com.example.app", apk_path=apk, engine="asc"
         )
-        assert profile["vectors"]["frida"]["present"] is True
-        assert profile["vectors"]["hooking"]["present"] is False
+        assert profile["available"] is False
+        assert profile["vectors"] == {}
+        assert "droidasc" in (profile["summary"].get("error") or "")
+        assert "requirements.txt" in (profile["summary"].get("error") or "")
 
     def test_asc_profile_uses_manifest_classes_and_refs(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RASPILOT_STATIC_CACHE", "0")
@@ -410,57 +406,65 @@ class TestProfileBuilding:
 
     def test_message_digest_is_medium_confidence(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RASPILOT_STATIC_CACHE", "0")
-        apk = _make_apk(
-            tmp_path / "app.apk",
-            {"classes.dex": b"java/security/MessageDigest"},
-        )
+        apk = _make_apk(tmp_path / "app.apk", {"classes.dex": b"dex"})
+        FakeAsc = _asc_stub(hits={
+            "java.security.MessageDigest": [{
+                "dex": "classes.dex",
+                "class": "Lcom/example/app/Hash;",
+                "method": "check",
+                "matched": "(java.security.MessageDigest)",
+                "raw": "x",
+            }],
+        })
+        monkeypatch.setattr("checks.static.profile.AscEngine", FakeAsc)
+        monkeypatch.setattr("checks.static.profile.asc_available", lambda: True)
         profile = build_static_profile(
-            None, "com.example.app", apk_path=apk, engine="builtin"
+            None, "com.example.app", apk_path=apk, engine="asc"
         )
         view = vector_view(profile, "tamper")
         assert view["present"] is True
         assert view["confidence"] == "medium"
-        assert view["effective"] is True
 
     def test_network_security_config_alone_is_not_pinning(
         self, tmp_path, monkeypatch
     ):
         monkeypatch.setenv("RASPILOT_STATIC_CACHE", "0")
-        apk = _make_apk(
-            tmp_path / "app.apk",
-            {"classes.dex": b"networkSecurityConfig"},
-        )
+        apk = _make_apk(tmp_path / "app.apk", {"classes.dex": b"dex"})
+        FakeAsc = _asc_stub(hits={
+            "networkSecurityConfig": [{
+                "dex": "classes.dex",
+                "class": "Lcom/example/app/Net;",
+                "method": "config",
+                "matched": "(networkSecurityConfig)",
+                "raw": "x",
+            }],
+        })
+        monkeypatch.setattr("checks.static.profile.AscEngine", FakeAsc)
+        monkeypatch.setattr("checks.static.profile.asc_available", lambda: True)
         profile = build_static_profile(
-            None, "com.example.app", apk_path=apk, engine="builtin"
+            None, "com.example.app", apk_path=apk, engine="asc"
         )
         view = vector_view(profile, "pinning")
         assert view["present"] is True
         assert view["confidence"] == "low"
         assert view["effective"] is False
 
-    def test_pin_set_is_effective_pinning(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("RASPILOT_STATIC_CACHE", "0")
-        apk = _make_apk(
-            tmp_path / "app.apk",
-            {"classes.dex": b"networkSecurityConfig <pin-set>"},
-        )
-        profile = build_static_profile(
-            None, "com.example.app", apk_path=apk, engine="builtin"
-        )
-        view = vector_view(profile, "pinning")
-        assert view["present"] is True
-        assert view["confidence"] == "high"
-        assert view["effective"] is True
-
     def test_corrupt_apk_is_error_not_no_tampering(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RASPILOT_STATIC_CACHE", "0")
         apk = tmp_path / "broken.apk"
         apk.write_bytes(b"not a zip")
+        FakeAsc = _asc_stub()
+        monkeypatch.setattr(FakeAsc, "get_manifest", lambda *a, **k: {
+            "ok": False, "stdout": "", "stderr": "bad zip", "rc": 1,
+            "cmd": [], "cached": False,
+        })
+        monkeypatch.setattr("checks.static.profile.AscEngine", FakeAsc)
+        monkeypatch.setattr("checks.static.profile.asc_available", lambda: True)
         profile = build_static_profile(
-            None, "com.example.app", apk_path=str(apk), engine="builtin"
+            None, "com.example.app", apk_path=str(apk), engine="asc"
         )
+        # O ASC falha ao abrir o APK; não há fallback silencioso.
         assert profile["available"] is False
-        assert "scan_apk" in (profile["summary"].get("error") or "")
 
     def test_profile_memo_has_a_size_limit(self):
         saved = static_profile_module._PROFILE_MEMO.copy()
@@ -479,9 +483,10 @@ class TestProfileBuilding:
 
     def test_unavailable_without_apk(self, monkeypatch):
         monkeypatch.setenv("RASPILOT_STATIC_CACHE", "0")
+        monkeypatch.setattr("checks.static.profile.asc_available", lambda: True)
         dm = mock.MagicMock()
         dm.run_shell.return_value = {"ok": True, "rc": 0, "stdout": "", "stderr": ""}
-        profile = build_static_profile(dm, "com.example.app", engine="builtin")
+        profile = build_static_profile(dm, "com.example.app", engine="asc")
         assert profile["available"] is False
         assert "APK" in (profile["summary"].get("error") or "")
 

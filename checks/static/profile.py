@@ -26,17 +26,18 @@ from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import paths
-from checks.apk_utils import pull_apk, scan_apk
-from checks.static.engine import AscEngine, asc_available
+from checks.apk_utils import pull_apk
+from checks.static.engine import (
+    ASC_UNAVAILABLE_MESSAGE,
+    AscEngine,
+    asc_available,
+)
 from checks.taxonomy import is_app_evidence, marker_owner, owner_counts
 from checks.static.queries import (
     ASC_QUERIES,
     BYPASS_HOOKS,
-    FRIDA_SIGNATURES,
     NATIVE_HINTS,
     PROFILE_VERSION,
-    ROOT_SIGNATURES,
-    TAMPER_SIGNATURES,
     VECTOR_LABELS,
     VECTORS,
 )
@@ -214,208 +215,6 @@ def _dedupe(findings: List[dict]) -> List[dict]:
         seen[key] = len(out)
         out.append(item)
     return out
-
-
-def _builtin_signatures(
-    requested: Optional[Iterable[str]] = None,
-) -> List[tuple]:
-    """Combina as assinaturas de bytes de todos os checks em uma lista.
-
-    A varredura é feita uma única vez por APK; cada assinatura leva o
-    nome do vetor a que pertence. Quando ``requested`` é informado,
-    apenas os vetores pedidos entram na varredura.
-
-    Args:
-        requested: Vetores solicitados; ``None`` significa todos.
-
-    Returns:
-        Lista ``(vetor, [(needle, descrição), ...])``.
-    """
-    wanted = set(requested) if requested is not None else set(VECTORS)
-    signatures: List[tuple] = []
-    if "frida" in wanted:
-        signatures.append(("frida", FRIDA_SIGNATURES))
-    if "root" in wanted:
-        signatures.append(("root", ROOT_SIGNATURES))
-    if "tamper" in wanted:
-        signatures.append(("tamper", TAMPER_SIGNATURES))
-    try:
-        from checks.anti_hooking import STATIC_SIGNATURES as hook_signatures
-        from checks.anti_emulator import STATIC_SIGNATURES as emulator_signatures
-        from checks.anti_proxy import STATIC_SIGNATURES as proxy_signatures
-        from checks.ssl_pinning import STATIC_SIGNATURES as ssl_signatures
-    except Exception:  # pragma: no cover - proteção contra import circular
-        logger.debug("Não foi possível importar todas as assinaturas", exc_info=True)
-        return signatures
-
-    for signature_type, needles in hook_signatures:
-        # O grupo "frida" do anti-hooking descreve um artefato de
-        # instrumentação, não uma checagem anti-hook. Ele é coberto pelo
-        # vetor frida; misturar os dois contamina o veredito.
-        if signature_type == "frida" or "hooking" not in wanted:
-            continue
-        signatures.append(
-            (
-                "hooking",
-                [
-                    (needle, f"{signature_type}: {description}")
-                    for needle, description in needles
-                ],
-            )
-        )
-    if "emulator" in wanted:
-        for signature_type, needles in emulator_signatures:
-            signatures.append(
-                (
-                    "emulator",
-                    [
-                        (needle, f"{signature_type}: {description}")
-                        for needle, description in needles
-                    ],
-                )
-            )
-    if "pinning" in wanted:
-        for signature_type, needles in ssl_signatures:
-            signatures.append(
-                (
-                    "pinning",
-                    [
-                        (needle, f"{signature_type}: {description}")
-                        for needle, description in needles
-                    ],
-                )
-            )
-    if "proxy" in wanted:
-        for signature_type, needles in proxy_signatures:
-            signatures.append(
-                (
-                    "proxy",
-                    [
-                        (needle, f"{signature_type}: {description}")
-                        for needle, description in needles
-                    ],
-                )
-            )
-    # O bloco <pin-set> é o sinal forte de pinning no network security
-    # config; o atributo networkSecurityConfig sozinho só indica que o
-    # app usa a configuração (pode não ter pin).
-    if "pinning" in wanted:
-        signatures.append(
-            (
-                "pinning",
-                [
-                    (b"pin-set", "elemento <pin-set> em network security config"),
-                    (b"certificate-pinning", "certificate-pinning em configuração de rede"),
-                ],
-            )
-        )
-    return signatures
-
-
-def _builtin_confidence(vector: str, description: str) -> str:
-    """Atribui confiança a uma assinatura de bytes.
-
-    A mesma string pode significar coisas diferentes: `Flutter` prova que
-    o app usa Flutter, não que ele faz pinning; `Runtime.exec` é usado por
-    qualquer app. A confiança alta fica reservada a artefatos específicos
-    do vetor.
-    """
-    text = (description or "").lower()
-    if vector == "frida":
-        if any(token in text for token in ("re.frida.server", "gum-js-loop", "libfrida", "linjector", "frida-gadget")):
-            return "high"
-        return "low"
-    if vector == "hooking":
-        if any(token in text for token in ("xposed", "lsposed", "lsplant", "sandhook", "yahfa", "dobby", "bytehook", "shadowhook", "substrate", "edxposed")):
-            return "high"
-        if "frida" in text:
-            return "low"
-        return "low"
-    if vector == "root":
-        if any(token in text for token in ("rootbeer", "magisk", "superuser", "system/xbin/su", "system/bin/su", "test-keys", "isdevicerooted", "isrooted", "safetynet", "play integrity", "busybox")):
-            return "high"
-        return "low"
-    if vector == "emulator":
-        if any(token in text for token in ("dexguard", "emulatordetected", "isrunningonemulator", "emulatorfound", "ro.kernel.qemu", "goldfish", "ranchu", "sdk_gphone", "vbox86", "qemu_pipe")):
-            return "high"
-        return "low"
-    if vector == "tamper":
-        if any(token in text for token in (
-            "get_signatures", "get_signing_certificates", "checksignatures",
-            "signinginfo", "packageinfo;->signatures", "packageinfo.signatures",
-            "signing certificates", "play integrity", "safetynet",
-            "integritytoken",
-        )):
-            return "high"
-        if any(token in text for token in (
-            "messagedigest", "getpackagecodepath", "getpackageresourcepath",
-            "crc32", "checksum", "digest",
-        )):
-            return "medium"
-        return "low"
-    if vector == "pinning":
-        if any(token in text for token in (
-            "trustkit", "pinningtrustmanager", "ssl_ctx_set_custom_verify",
-            "publickeypinner", "pin-set", "certificate-pinning",
-        )):
-            return "high"
-        # NetworkSecurityTrustManager/RootTrustManager são classes do
-        # próprio Android NSC: provam que o app usa a configuração, não
-        # que existe um pin. Flutter/Conscrypt/okhttp idem.
-        if any(token in text for token in (
-            "networksecuritytrustmanager", "roottrustmanager",
-        )):
-            return "low"
-        return "low"
-    if vector == "proxy":
-        if any(token in text for token in (
-            "http.proxyhost", "https.proxyhost", "socksproxyhost",
-            "gethttpproxy", "getdefaultproxy", "proxyinfo",
-            "transport_vpn", "vpnservice", "http_proxy", "https_proxy",
-            "proxydetector", "vpndetector", "proxycheck", "vpncheck",
-            "antiproxy",
-        )):
-            return "high"
-        if any(token in text for token in (
-            "proxyselector", "networkinterface", "getnetworkinterfaces",
-            "connectivitymanager", "getlinkproperties",
-        )):
-            return "medium"
-        return "low"
-    return "medium"
-
-
-def _scan_builtin(
-    apks: List[str],
-    errors: Optional[List[str]] = None,
-    requested: Optional[Iterable[str]] = None,
-) -> List[dict]:
-    """Varre os APKs por assinaturas de bytes (sempre disponível)."""
-    signatures = _builtin_signatures(requested)
-    findings: List[dict] = []
-    for apk in apks:
-        try:
-            found = scan_apk(apk, signatures)
-        except (zipfile.BadZipFile, OSError) as exc:
-            logger.warning("APK inválido para varredura estática: %s", exc)
-            if errors is not None:
-                errors.append(f"scan_apk {os.path.basename(apk)}: {exc}")
-            continue
-        for vector, descriptions in found.items():
-            for description in descriptions:
-                findings.append(
-                    _finding(
-                        vector=vector,
-                        source="apk_bytes",
-                        kind="signature",
-                        value=description,
-                        evidence=f"[APK] {description}",
-                        confidence=_builtin_confidence(vector, description),
-                        label=description,
-                        owner="apk",
-                    )
-                )
-    return findings
 
 
 def _parse_manifest(xml_text: str) -> dict:
@@ -855,10 +654,6 @@ def _coverage(vectors: Dict[str, dict], engine: str) -> Dict[str, dict]:
                     "possível checagem nativa/fora da camada Java "
                     f"(indício: {hint})"
                 )
-        if engine != "asc":
-            gaps.append(
-                "ASC indisponível: sem manifesto decodificado, classes ou xrefs"
-            )
         coverage[vector] = {
             "bypass_hooks": list(BYPASS_HOOKS.get(vector, [])),
             "possible_gaps": gaps,
@@ -918,52 +713,50 @@ def build_static_profile(
     dm: object,
     package_name: str,
     apk_path: Optional[str] = None,
-    engine: str = "auto",
+    engine: str = "asc",
     timeout: float = 60.0,
     cache: bool = True,
     vectors: Optional[Iterable[str]] = None,
 ) -> dict:
-    """Constrói o perfil estático de um app.
+    """Constrói o perfil estático de um app usando exclusivamente Droid ASC.
 
     Args:
         dm: ``DeviceManager`` (ou fake compatível) para ``adb pull``.
         package_name: Package name do app.
         apk_path: APK local opcional (pula o pull).
-        engine: ``auto`` (ASC se disponível), ``asc`` (exige ASC),
-            ``builtin`` (só varredura de bytes) ou ``off``.
+        engine: Mantido por compatibilidade; apenas ``asc``/``auto`` são
+            aceitos. Droid ASC é obrigatório.
         timeout: Timeout por comando do ASC.
         cache: Habilita cache em memória/disco.
         vectors: Vetores a incluir; padrão todos.
 
     Returns:
-        Perfil serializável. Nunca lança por falha do ASC: erros viram
-        ``available=False`` ou entram em ``errors``.
+        Perfil serializável. Sem ASC retorna perfil indisponível com
+        erro bloqueante; nunca há fallback para varredura de bytes.
     """
     requested = [vector for vector in (vectors or VECTORS) if vector in VECTORS]
     if not requested:
         requested = list(VECTORS)
     cache = bool(cache) and os.environ.get("RASPILOT_STATIC_CACHE", "1") != "0"
 
-    mode = (engine or "auto").strip().lower()
-    if mode == "off":
-        return _unavailable("off", "análise estática desativada", package_name)
-
-    asc_ok = asc_available()
-    if mode == "asc" and not asc_ok:
+    mode = (engine or "asc").strip().lower()
+    if mode not in ("auto", "asc"):
         return _unavailable(
             "asc",
-            "droidasc não instalado ou Python < 3.10",
+            f"motor estático {mode!r} removido; Droid ASC é obrigatório "
+            f"({ASC_UNAVAILABLE_MESSAGE})",
             package_name,
         )
-    effective_engine = "asc" if (mode in ("auto", "asc") and asc_ok) else "builtin"
-    version = AscEngine().version if asc_ok else None
+    if not asc_available():
+        return _unavailable("asc", ASC_UNAVAILABLE_MESSAGE, package_name)
+    version = AscEngine().version
 
     with tempfile.TemporaryDirectory(prefix="raspilot_static_") as tmp:
         apks = [apk_path] if apk_path else pull_apk(dm, package_name, tmp)
         apks = [apk for apk in apks if apk and os.path.isfile(apk)]
         if not apks:
             return _unavailable(
-                effective_engine,
+                "asc",
                 f"Não foi possível obter o APK de {package_name}",
                 package_name,
             )
@@ -972,11 +765,11 @@ def build_static_profile(
             digest, single_digests = _apk_digest_and_singles(apks)
         except OSError as exc:
             return _unavailable(
-                effective_engine,
+                "asc",
                 f"APK ilegível para análise: {exc}",
                 package_name,
             )
-        memo_key = (digest, effective_engine, version, tuple(sorted(requested)))
+        memo_key = (digest, "asc", version, tuple(sorted(requested)))
         if cache:
             cached_memo = _memo_get(memo_key)
             if cached_memo is not None:
@@ -984,7 +777,9 @@ def build_static_profile(
                 cached["cached"] = True
                 return cached
 
-        cache_path = _profile_cache_path(digest, effective_engine, version, requested)
+        cache_path = _profile_cache_path(
+            digest, "asc", version, requested
+        )
         if cache:
             try:
                 with open(cache_path, "r", encoding="utf-8") as handle:
@@ -997,7 +792,11 @@ def build_static_profile(
                 pass
 
         errors: List[str] = []
-        findings = _scan_builtin(apks, errors, requested)
+        asc_engine = AscEngine(timeout=timeout, cache=cache)
+        try:
+            asc_engine._digests.update(single_digests)  # noqa: SLF001
+        except (AttributeError, TypeError):
+            logger.debug("AscEngine sem cache de digest reaproveitável")
         asc_data = {
             "manifest": {"available": False},
             "classes_count": 0,
@@ -1005,43 +804,26 @@ def build_static_profile(
             "rasp_sdks": [],
             "findings": [],
         }
-        if effective_engine == "asc":
-            asc_engine = AscEngine(timeout=timeout, cache=cache)
-            # Reaproveita os digests já calculados pela leitura única do
-            # APK; sem isso o AscEngine relê cada arquivo para o cache.
-            try:
-                asc_engine._digests.update(single_digests)  # noqa: SLF001
-            except (AttributeError, TypeError):
-                logger.debug("AscEngine sem cache de digest reaproveitável")
-            try:
-                asc_data = _asc_profile(
-                    asc_engine, apks, errors,
-                    package_name=package_name, vectors=requested,
-                )
-            except Exception as exc:  # o ASC não pode derrubar o pipeline
-                logger.warning("Perfil ASC falhou", exc_info=True)
-                errors.append(f"ASC: {exc}")
+        try:
+            asc_data = _asc_profile(
+                asc_engine, apks, errors,
+                package_name=package_name, vectors=requested,
+            )
+        except Exception as exc:
+            logger.warning("Perfil ASC falhou", exc_info=True)
+            errors.append(f"ASC: {exc}")
         asc_usable = bool(
             (asc_data.get("manifest") or {}).get("available")
             or asc_data.get("classes_count")
             or asc_data.get("findings")
         )
-        if effective_engine == "asc" and not asc_usable:
-            effective_engine = "builtin"
-            errors.append("ASC não retornou dados; usando a varredura de bytes")
-        findings.extend(asc_data.get("findings") or [])
-        findings = _dedupe(findings)
-        if effective_engine == "builtin" and not findings and any(
-            item.startswith("scan_apk ") for item in errors
-        ):
-            return _unavailable(
-                effective_engine,
-                "; ".join(errors),
-                package_name,
-            )
+        if not asc_usable:
+            reason = "; ".join(errors) or "Droid ASC não retornou dados"
+            return _unavailable("asc", reason, package_name)
+        findings = _dedupe(list(asc_data.get("findings") or []))
 
         vectors_summary = _summarize(findings, requested)
-        coverage = _coverage(vectors_summary, effective_engine)
+        coverage = _coverage(vectors_summary, "asc")
         present = [vector for vector in requested if vectors_summary[vector]["present"]]
         limitations = [
             "a análise estática vê o APK instalado; código nativo, DEX "
@@ -1050,16 +832,11 @@ def build_static_profile(
             "presença de uma checagem no APK não prova que ela foi "
             "executada na janela de observação",
         ]
-        if effective_engine != "asc":
-            limitations.append(
-                "ASC indisponível: sem manifesto decodificado, lista de "
-                "classes ou referências de método"
-            )
 
         profile = {
             "available": True,
             "profile_version": PROFILE_VERSION,
-            "engine": effective_engine,
+            "engine": "asc",
             "version": version,
             "package": package_name,
             "apk": {
@@ -1078,7 +855,7 @@ def build_static_profile(
             "classes_count": asc_data.get("classes_count") or 0,
             "summary": {
                 "available": True,
-                "engine": effective_engine,
+                "engine": "asc",
                 "vectors_present": present,
                 "vectors": {
                     vector: {
