@@ -10,6 +10,9 @@ Marca: RASPilot — Piloto Automático de Auditoria RASP para Android.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import contextlib
 import logging
 import os
 import re
@@ -1149,6 +1152,66 @@ class DeviceManager:
         }.get(abi, "arm64")
         return f"frida-server-{version}-android-{arch}"
 
+    @staticmethod
+    def _sha256_file(path: str) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _expected_frida_sha256(self, version: str, bin_name: str) -> str:
+        """Obtém o sha256 publicado pela release do Frida no GitHub.
+
+        Usa o campo ``digest`` da API de releases (ou
+        ``RASPILOT_FRIDA_SHA256`` para pinning local). Ausência de
+        checksum é erro bloqueante: o binário executa como root no device.
+        """
+        override = str(os.environ.get("RASPILOT_FRIDA_SHA256") or "").strip()
+        if override:
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", override):
+                raise FridaSetupError(
+                    "RASPILOT_FRIDA_SHA256 inválido: esperado sha256 de 64 hex"
+                )
+            return override.lower()
+        api_url = (
+            "https://api.github.com/repos/frida/frida/releases/tags/"
+            f"{version}"
+        )
+        try:
+            import urllib.error
+            import urllib.request
+
+            req = urllib.request.Request(
+                api_url,
+                headers={
+                    "User-Agent": TOOL_NAME,
+                    "Accept": "application/vnd.github+json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise FridaSetupError(
+                "Não foi possível obter o checksum SHA-256 do frida-server "
+                f"({version}): {exc}. A verificação de integridade é "
+                "obrigatória; defina RASPILOT_FRIDA_SHA256 se necessário."
+            ) from exc
+        target = bin_name + ".xz"
+        for asset in payload.get("assets") or []:
+            if str(asset.get("name") or "") != target:
+                continue
+            raw = str(asset.get("digest") or "")
+            if raw.startswith("sha256:"):
+                raw = raw.split(":", 1)[1]
+            if re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+                return raw.lower()
+        raise FridaSetupError(
+            f"Checksum SHA-256 não publicado para {target}; "
+            "verificação de integridade obrigatória falhou. "
+            "Defina RASPILOT_FRIDA_SHA256 para fixar o hash."
+        )
+
     def _ensure_frida_binary(self, dest_dir: str) -> str:
         """Garante que o binário frida-server compatível exista localmente.
 
@@ -1169,11 +1232,25 @@ class DeviceManager:
         os.makedirs(cache_dir, exist_ok=True)
         cached = os.path.join(cache_dir, bin_name)
         if os.path.isfile(cached) and os.path.getsize(cached) > 0:
+            digest_file = cached + ".sha256"
+            if os.path.isfile(digest_file):
+                expected_cached = (
+                    open(digest_file, encoding="utf-8").read().strip().lower()
+                )
+                actual_cached = self._sha256_file(cached)
+                if expected_cached and actual_cached != expected_cached:
+                    with contextlib.suppress(OSError):
+                        os.unlink(cached)
+                    raise FridaSetupError(
+                        "SHA-256 do frida-server em cache não confere; "
+                        "removeu o binário suspeito, tente novamente"
+                    )
             logger.debug("Binário em cache: %s", cached)
             return cached
 
         version = self._local_frida_version()
         abi = self._detect_abi()
+        expected_sha256 = self._expected_frida_sha256(version, bin_name)
         url = (
             "https://github.com/frida/frida/releases/download/"
             f"{version}/{bin_name}.xz"
@@ -1194,6 +1271,16 @@ class DeviceManager:
                 f"Falha ao baixar frida-server de {url}: {exc}"
             ) from exc
 
+        actual_sha256 = self._sha256_file(xz_path)
+        if actual_sha256 != expected_sha256:
+            with contextlib.suppress(OSError):
+                os.unlink(xz_path)
+            raise FridaSetupError(
+                "SHA-256 do frida-server baixado não confere: "
+                f"esperado {expected_sha256}, obtido {actual_sha256}; "
+                "download abortado"
+            )
+
         # Extrai xz via lzma (stdlib) — sem depender de binário `xz` do sistema.
         try:
             import lzma
@@ -1204,6 +1291,8 @@ class DeviceManager:
             raise FridaSetupError(f"Falha ao extrair {xz_path}: {exc}") from exc
 
         os.chmod(cached, 0o755)
+        with open(cached + ".sha256", "w", encoding="utf-8") as digest_fh:
+            digest_fh.write(self._sha256_file(cached) + "\n")
         logger.info("Binário frida-server preparado: %s", cached)
         return cached
 

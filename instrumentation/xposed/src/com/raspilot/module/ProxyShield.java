@@ -30,8 +30,22 @@ public final class ProxyShield {
     private static final int PROBE_PORT = 8888;
     private static final String PROBE_VALUE = PROBE_HOST + ":" + PROBE_PORT;
 
-    /** Transporte VPN em NetworkCapabilities. */
-    private static final int TRANSPORT_VPN = 4;
+    /**
+     * Transporte VPN em NetworkCapabilities. Prefere a constante pública
+     * do Android (estável desde a API 21); o literal 4 permanece apenas
+     * como fallback documentado caso o campo não exista em algum alvo.
+     */
+    private static final int TRANSPORT_VPN = resolveTransportVpn();
+
+    private static int resolveTransportVpn() {
+        try {
+            java.lang.reflect.Field field =
+                    android.net.NetworkCapabilities.class.getField("TRANSPORT_VPN");
+            return field.getInt(null);
+        } catch (Throwable ignored) {
+            return 4;
+        }
+    }
 
     /** Classes de seletor cujo select(URI) já foi hookado. */
     private static final List<Class<?>> SELECT_HOOKED = new ArrayList<>();
