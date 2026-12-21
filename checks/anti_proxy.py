@@ -25,14 +25,11 @@ import json
 import logging
 import os
 import re
-import tempfile
 import threading
 import time
-import zipfile
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-from checks.apk_utils import pull_apk, scan_apk
 from checks.static import merge_signature_detection, vector_view
 from checks.stealth import load_stealth, unload_stealth
 from device_manager import frida_port_replacements
@@ -185,76 +182,20 @@ class AntiProxyCheck:
     # ------------------------------------------------------------------
     # Estático
     # ------------------------------------------------------------------
-    def _pull_apk(self, package_name: str, dest_dir: str) -> List[str]:
-        return pull_apk(self.dm, package_name, dest_dir)
-
-    def _scan_apk(self, apk_path: str) -> Dict[str, List[str]]:
-        return scan_apk(apk_path, STATIC_SIGNATURES)
-
     def detect_static(
         self, package_name: str, apk_path: Optional[str] = None
     ) -> dict:
-        """Detecta referências a APIs/strings de proxy/VPN no APK."""
-        with tempfile.TemporaryDirectory(prefix="raspilot_apk_") as tmp:
-            if apk_path:
-                apks = [apk_path]
-            else:
-                apks = self._pull_apk(package_name, tmp)
-                if not apks:
-                    return {
-                        "static_detected": False,
-                        "types": [],
-                        "primary": None,
-                        "evidence": [],
-                        "confidence": "none",
-                        "error": f"Não foi possível obter o APK de {package_name}",
-                    }
-            all_found: Dict[str, List[str]] = {}
-            for apk in apks:
-                try:
-                    found = self._scan_apk(apk)
-                except zipfile.BadZipFile as exc:
-                    logger.warning("APK inválido: %s", exc)
-                    continue
-                for sig_type, evidences in found.items():
-                    all_found.setdefault(sig_type, []).extend(evidences)
-
-        if not all_found:
-            return {
-                "static_detected": False,
-                "types": [],
-                "primary": None,
-                "evidence": [],
-                "confidence": "none",
-                "details": "Nenhuma assinatura de proxy/VPN no APK",
-            }
-
-        chosen = sorted(
-            all_found.keys(),
-            key=lambda item: (
-                STATIC_PRIORITY.index(item)
-                if item in STATIC_PRIORITY else 99
-            ),
-        )[0]
-        evidence = [
-            f"[{item}] {detail}"
-            for item, details in all_found.items()
-            for detail in details
-        ]
-        confidence = (
-            "high" if "proxy_strings" in all_found
-            else "medium" if "proxy_api" in all_found or "vpn_api" in all_found
-            else "low"
-        )
+        """Sem perfil ASC não há veredito estático (sem varredura crua)."""
         return {
-            "static_detected": True,
-            "types": sorted(all_found.keys()),
-            "primary": chosen,
-            "evidence": evidence,
-            "confidence": confidence,
+            "static_detected": False,
+            "available": False,
+            "types": [],
+            "primary": None,
+            "evidence": [],
+            "confidence": "none",
             "details": (
-                f"assinaturas de proxy/VPN no APK "
-                f"({', '.join(sorted(all_found.keys()))})"
+                "perfil estático ASC obrigatório; varredura crua de bytes "
+                "removida"
             ),
         }
 

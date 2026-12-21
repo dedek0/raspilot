@@ -30,13 +30,10 @@ from __future__ import annotations
 
 import logging
 import os
-import tempfile
 import time
-import zipfile
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
-from checks.apk_utils import pull_apk, scan_apk
 from checks.static import app_owned_targets, merge_signature_detection, vector_view
 from checks.stealth import PROC_FILTER_SCRIPT, load_stealth, unload_stealth
 from device_manager import frida_port_replacements
@@ -1218,21 +1215,6 @@ class AntiHookingCheck:
         # Fake/legado sem suporte: cai no shell comum.
         return self.dm.run_shell(command, timeout=timeout)
 
-    def _pull_apk(self, package_name: str, dest_dir: str) -> List[str]:
-        """Baixa o(s) APK(s) do app para o host.
-
-        Delega a :func:`checks.apk_utils.pull_apk` (compartilhado com o
-        SSL Pinning) — mantido como método para permitir mock nos testes.
-
-        Args:
-            package_name: Package name do app alvo.
-            dest_dir: Diretório local de destino.
-
-        Returns:
-            Lista de caminhos locais dos APKs baixados (vazia se falhar).
-        """
-        return pull_apk(self.dm, package_name, dest_dir)
-
     # ------------------------------------------------------------------
     # Vetores de dispositivo
     # ------------------------------------------------------------------
@@ -1431,69 +1413,19 @@ class AntiHookingCheck:
     def detect_static(
         self, package_name: str, apk_path: Optional[str] = None
     ) -> dict:
-        """Detecta assinaturas anti-hook no APK do app.
-
-        Procura as classes/strings que SDKs anti-RASP usam para checar
-        frameworks de hooking (Xposed, LSPosed, EdXposed, Substrate,
-        hooks inline e Frida).
-
-        Args:
-            package_name: Package name do app alvo.
-            apk_path: Caminho opcional de um APK local (pula o ``adb pull``).
-
-        Returns:
-            Dict com ``static_detected`` (bool), ``types`` (lista),
-            ``primary`` (tipo principal ou ``None``), ``evidence`` e,
-            em falha de pull, ``error``.
-        """
-        with tempfile.TemporaryDirectory(prefix="raspilot_hook_") as tmp:
-            if apk_path:
-                apks = [apk_path]
-            else:
-                apks = self._pull_apk(package_name, tmp)
-                if not apks:
-                    return {
-                        "static_detected": False,
-                        "types": [],
-                        "primary": None,
-                        "evidence": [],
-                        "error": f"Não foi possível obter o APK de {package_name}",
-                    }
-
-            all_found: Dict[str, List[str]] = {}
-            for apk in apks:
-                try:
-                    found = scan_apk(apk, STATIC_SIGNATURES)
-                except zipfile.BadZipFile as exc:
-                    logger.warning("APK inválido: %s", exc)
-                    continue
-                for sig_type, evidences in found.items():
-                    all_found.setdefault(sig_type, []).extend(evidences)
-
-        if not all_found:
-            return {
-                "static_detected": False,
-                "types": [],
-                "primary": None,
-                "evidence": [],
-                "details": "Nenhuma assinatura de framework anti-hook no APK",
-            }
-
-        chosen = sorted(
-            all_found.keys(),
-            key=lambda t: STATIC_PRIORITY.index(t) if t in STATIC_PRIORITY else 99,
-        )[0]
-        evidence = [f"[{t}] {e}" for t, items in all_found.items() for e in items]
-
-        result = {
-            "static_detected": True,
-            "types": sorted(all_found.keys()),
-            "primary": chosen,
-            "evidence": evidence,
-            "details": f"Assinaturas anti-hook no APK (principal: {chosen})",
+        """Sem perfil ASC não há veredito estático (sem varredura crua)."""
+        return {
+            "static_detected": False,
+            "available": False,
+            "types": [],
+            "primary": None,
+            "evidence": [],
+            "confidence": "none",
+            "details": (
+                "perfil estático ASC obrigatório; varredura crua de bytes "
+                "removida"
+            ),
         }
-        logger.info("Assinaturas anti-hook detectadas: type=%s", chosen)
-        return result
 
     # ------------------------------------------------------------------
     # Observação de detecção pelo app

@@ -200,9 +200,10 @@ ASC_QUERIES: List[dict] = [
         "vector": "tamper",
         "kind": "type",
         "value": "java.security.MessageDigest",
-        "label": "hash de integridade",
-        # Hash de conteúdo é indício, não prova de checagem de assinatura.
-        "confidence": "medium",
+        "label": "hash de conteúdo (contexto, não é assinatura)",
+        # Hash de conteúdo é usado por cache/zip/atualização: contexto,
+        # nunca prova de checagem de assinatura.
+        "confidence": "low",
     },
     {
         "vector": "tamper",
@@ -265,6 +266,7 @@ ASC_QUERIES: List[dict] = [
         "value": "getHttpProxy",
         "class_name": "android.net.LinkProperties",
         "label": "leitura de proxy em LinkProperties",
+        "confidence": "low",
     },
     {
         "vector": "proxy",
@@ -272,12 +274,14 @@ ASC_QUERIES: List[dict] = [
         "value": "getDefaultProxy",
         "class_name": "android.net.Proxy",
         "label": "leitura do proxy padrão",
+        "confidence": "low",
     },
     {
         "vector": "proxy",
         "kind": "type",
         "value": "android.net.VpnService",
         "label": "referência a VpnService",
+        "confidence": "low",
     },
     {
         "vector": "proxy",
@@ -292,24 +296,28 @@ ASC_QUERIES: List[dict] = [
         "kind": "string",
         "value": "http.proxyHost",
         "label": "propriedade http.proxyHost",
+        "confidence": "low",
     },
     {
         "vector": "proxy",
         "kind": "string",
         "value": "https.proxyHost",
         "label": "propriedade https.proxyHost",
+        "confidence": "low",
     },
     {
         "vector": "proxy",
         "kind": "string",
         "value": "socksProxyHost",
         "label": "propriedade socksProxyHost",
+        "confidence": "low",
     },
     {
         "vector": "proxy",
         "kind": "string",
         "value": "http_proxy",
         "label": "chave http_proxy",
+        "confidence": "low",
     },
     {
         "vector": "proxy",
@@ -317,6 +325,7 @@ ASC_QUERIES: List[dict] = [
         "value": "VPNService",
         "display": "VPNService",
         "label": "string VPNService",
+        "confidence": "low",
     },
 ]
 

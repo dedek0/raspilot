@@ -21,12 +21,10 @@ import glob
 import logging
 import os
 import re
-import tempfile
 import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
 
-from checks.apk_utils import pull_apk, scan_apk
 from checks.static import vector_view
 from checks.static.queries import TAMPER_SIGNATURES
 from checks.stealth import load_stealth, unload_stealth
@@ -204,62 +202,19 @@ class AntiTamperingCheck:
                 ),
             }
 
-        with tempfile.TemporaryDirectory(prefix="raspilot_tamper_") as tmp:
-            if apk_path and os.path.isdir(apk_path):
-                apks = sorted(glob.glob(os.path.join(apk_path, "*.apk")))
-            elif apk_path:
-                apks = [apk_path]
-            else:
-                apks = pull_apk(self.dm, package_name, tmp)
-            if not apks:
-                return {
-                    "tamper_detected": False,
-                    "static_detected": False,
-                    "static_present": False,
-                    "types": [],
-                    "evidence": [],
-                    "confidence": "none",
-                    "probe_capability": "unknown",
-                    "error": f"Não foi possível obter o APK de {package_name}",
-                    "details": "APK indisponível",
-                }
-            found: Dict[str, List[str]] = {}
-            scan_errors: List[str] = []
-            for apk in apks:
-                try:
-                    partial = scan_apk(apk, [("tamper", TAMPER_SIGNATURES)])
-                except Exception as exc:
-                    logger.warning("Falha ao escanear APK para tampering", exc_info=True)
-                    scan_errors.append(f"{os.path.basename(apk)}: {exc}")
-                    continue
-                for key, values in partial.items():
-                    found.setdefault(key, []).extend(values)
-        evidence = found.get("tamper") or []
-        confidence = _confidence(evidence)
-        effective = bool(evidence) and confidence in ("medium", "high")
-        result = {
-            "tamper_detected": effective,
-            "static_detected": effective,
-            "static_present": bool(evidence),
-            "types": ["signature"] if evidence else [],
-            "evidence": evidence,
-            "confidence": confidence,
-            "probe_capability": _probe_capability(evidence, effective),
+        return {
+            "tamper_detected": False,
+            "static_detected": False,
+            "static_present": False,
+            "types": [],
+            "evidence": [],
+            "confidence": "none",
+            "probe_capability": "unknown",
             "details": (
-                "referências de integridade/tampering no APK"
-                if effective
-                else (
-                    "apenas indícios fracos de integridade no APK"
-                    if evidence
-                    else "nenhuma referência de integridade no APK"
-                )
+                "perfil estático ASC obrigatório; varredura crua de bytes "
+                "removida"
             ),
         }
-        if scan_errors:
-            # Um APK corrompido/ilegível não pode virar "nada encontrado":
-            # o erro fica explícito para o relatório.
-            result["error"] = "falha ao ler APK: " + "; ".join(scan_errors)
-        return result
 
     # ------------------------------------------------------------------
     # Dinâmico

@@ -54,9 +54,8 @@ _CONTEXT_TOKENS: Dict[str, Tuple[str, ...]] = {
     "tamper": (
         "get_signatures", "get_signing_certificates", "checksignatures",
         "signinginfo", "packageinfo;->signatures", "packageinfo.signatures",
-        "signing certificates", "messagedigest", "crc32", "checksum",
-        "integrity", "integritytoken", "safetynet", "play integrity",
-        "tamper", "digest",
+        "signing certificates", "integrity", "integritytoken",
+        "safetynet", "play integrity",
     ),
     "pinning": (
         "pin", "trustkit", "pinningtrustmanager", "networksecuritytrustmanager",
@@ -306,6 +305,13 @@ def _class_findings(classes: List[str], package_name: str = "") -> List[dict]:
             if marker.lower() in lowered:
                 owner = marker_owner(name, package_name)
                 confidence = "low" if marker.lower() == "frida" else "medium"
+                if vector == "proxy" and marker.lower() in (
+                    "vpnservice", "proxydetector", "proxycheck",
+                    "antiproxy", "vpndetector", "vpncheck",
+                ):
+                    # Apoio a proxy/VPN é funcionalidade de rede, não
+                    # proteção; esses marcadores ficam como contexto.
+                    confidence = "low"
                 confidence = _owner_confidence(confidence, owner)
                 if vector == "pinning" and owner in ("library", "third_party_sdk"):
                     label = f"{label} (classe de biblioteca)"

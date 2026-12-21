@@ -83,81 +83,42 @@ def _static_pinning_profile(
     }
 
 
-class TestDetectPinning:
-    """Detecção estática de pinning no APK."""
+def _strong_pinning_profile() -> dict:
+    return _static_pinning_profile(
+        [
+            _pinning_finding(
+                "okhttp3.CertificatePinner",
+                "[APK] okhttp3/CertificatePinner",
+                confidence="high",
+            )
+        ],
+        confidence="high",
+        app_evidence=True,
+    )
 
-    def test_okhttp_detected(self, tmp_path):
-        """CertificatePinner no dex => type=okhttp."""
+
+class TestDetectPinning:
+    """Detecção estática de pinning no APK (ASC obrigatório)."""
+
+    def test_raw_scan_removed_without_profile(self, tmp_path):
+        """Sem perfil ASC não há veredito estático por varredura crua."""
         apk = _make_apk(str(tmp_path / "ok.apk"), {
             "classes.dex": b"dex\n035\x00okhttp3/CertificatePinner\x00",
         })
-        res = SSLPinningCheck(mock.MagicMock()).detect_pinning("pkg", apk_path=apk)
-        assert res["pinning_detected"] is True
-        assert res["type"] == "okhttp"
-
-    def test_network_security_config_detected(self, tmp_path):
-        """networkSecurityConfig no Manifest binário => type=nsc."""
-        apk = _make_apk(str(tmp_path / "nsc.apk"), {
-            "AndroidManifest.xml": (
-                b"\x03\x00" + "networkSecurityConfig".encode("utf-16le")
-            ),
-        })
-        res = SSLPinningCheck(mock.MagicMock()).detect_pinning("pkg", apk_path=apk)
-        assert res["pinning_detected"] is True
-        assert res["type"] == "network_security_config"
-
-    def test_flutter_detected(self, tmp_path):
-        """libflutter.so => type=flutter."""
-        apk = _make_apk(str(tmp_path / "fl.apk"), {
-            "lib/arm64-v8a/libflutter.so": b"\x7fELFFLUTTER",
-            "assets/flutter_assets/AssetManifest.bin": b"x",
-        })
-        res = SSLPinningCheck(mock.MagicMock()).detect_pinning("pkg", apk_path=apk)
-        assert res["pinning_detected"] is True
-        assert res["type"] == "flutter"
-
-    def test_trustkit_detected(self, tmp_path):
-        """TrustKit => type=trustkit."""
-        apk = _make_apk(str(tmp_path / "tk.apk"), {
-            "classes.dex": b"com.datatheorem.android.trustkit\x00",
-        })
-        res = SSLPinningCheck(mock.MagicMock()).detect_pinning("pkg", apk_path=apk)
-        assert res["type"] == "trustkit"
-
-    def test_native_conscrypt_detected(self, tmp_path):
-        """Conscrypt nativo => type=native."""
-        apk = _make_apk(str(tmp_path / "nc.apk"), {
-            "classes.dex": b"org.conscrypt.Platform\x00",
-        })
-        res = SSLPinningCheck(mock.MagicMock()).detect_pinning("pkg", apk_path=apk)
-        assert res["type"] == "native"
-
-    def test_no_pinning(self, tmp_path):
-        """APK limpo => pinning_detected=False, type=none."""
-        apk = _make_apk(str(tmp_path / "clean.apk"), {
-            "classes.dex": b"dex\n035\x00com.example.plain\x00",
-        })
-        res = SSLPinningCheck(mock.MagicMock()).detect_pinning("pkg", apk_path=apk)
+        res = SSLPinningCheck(mock.MagicMock()).detect_pinning(
+            "pkg", apk_path=apk
+        )
         assert res["pinning_detected"] is False
-        assert res["type"] == "none"
+        assert res["available"] is False
+        assert "ASC" in res["details"]
+        assert not res.get("error")
 
-    def test_priority_okhttp_over_nsc(self, tmp_path):
-        """Com okhttp + nsc, o principal é okhttp."""
-        apk = _make_apk(str(tmp_path / "both.apk"), {
-            "classes.dex": b"okhttp3/CertificatePinner\x00",
-            "AndroidManifest.xml": "networkSecurityConfig".encode("utf-16le"),
-        })
-        res = SSLPinningCheck(mock.MagicMock()).detect_pinning("pkg", apk_path=apk)
-        assert res["type"] == "okhttp"
-        assert "network_security_config" in res["all_types"]
-
-    def test_pull_failure_returns_error(self):
-        """Sem APK e sem pm path: erro estruturado, sem exceção."""
+    def test_pull_failure_returns_unavailable(self):
         dm = mock.MagicMock()
         dm.run_shell.return_value = {"ok": False, "rc": 1, "stdout": "", "stderr": "err"}
         res = SSLPinningCheck(dm).detect_pinning("com.missing")
         assert res["pinning_detected"] is False
-        assert "error" in res
+        assert res["available"] is False
 
 
 class TestAttemptBypass:
@@ -368,7 +329,7 @@ class TestRunAll:
         dm.last_spawn_pid = 42
         dm.is_app_alive.return_value = True
         with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = SSLPinningCheck(dm).run_all("com.app", apk_path=apk)
+            res = SSLPinningCheck(dm).run_all("com.app", static_profile=_strong_pinning_profile())
         assert res["pinning_detected"] is True
         assert res["pinning_type"] == "okhttp"
         assert res["bypass_successful"] is True
@@ -395,7 +356,7 @@ class TestRunAll:
         ]
         dm.baseline = {"available": True, "alive_at_end": True}
         with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = SSLPinningCheck(dm).run_all("com.app", apk_path=apk)
+            res = SSLPinningCheck(dm).run_all("com.app", static_profile=_strong_pinning_profile())
         assert res["pinning_detected"] is True
         assert res["bypass_successful"] is False
         assert res["bypass_details"]["blocked"] is True
@@ -421,7 +382,7 @@ class TestRunAll:
         ]
         dm.baseline = {"available": True, "alive_at_end": True}
         with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = SSLPinningCheck(dm).run_all("com.app", apk_path=apk)
+            res = SSLPinningCheck(dm).run_all("com.app", static_profile=_strong_pinning_profile())
         assert res["bypass_details"]["blocked"] is False
         assert res["bypass_successful"] is None
 
@@ -429,16 +390,13 @@ class TestRunAll:
 class TestReliability:
     """Propagação de erro e rigor da evidência de bypass."""
 
-    def test_detection_error_is_propagated(self):
-        """Falha ao obter o APK vira ERROR, não N/A."""
+    def test_without_profile_is_na_not_error(self):
+        """Sem perfil ASC o estático fica indisponível, sem ERROR."""
         dm = mock.MagicMock()
-        dm.run_shell.return_value = {
-            "ok": False, "rc": 1, "stdout": "", "stderr": "pull falhou"
-        }
         res = SSLPinningCheck(dm).run_all("com.missing")
+        assert res["pinning_detected"] is False
         assert res["bypass_successful"] is None
-        assert "error" in res
-        dm.spawn_app.assert_not_called()
+        assert "error" not in res
 
     def test_config_only_logs_are_not_success(self):
         """Log de configuração nativa sem host não comprova bypass."""
@@ -643,7 +601,7 @@ class TestEvidenceSplit:
         dm.last_spawn_pid = 42
         dm.is_app_alive.return_value = True
         with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = SSLPinningCheck(dm).run_all("com.example.app", apk_path=apk)
+            res = SSLPinningCheck(dm).run_all("com.example.app", static_profile=_strong_pinning_profile())
         assert res["tls_observed"] is True
         assert res["bypass_successful"] is None
         assert res["bypass_details"]["success"] is False
@@ -754,7 +712,7 @@ class TestEnvironmentAndLiveness:
         dm.baseline = {"available": True, "alive_at_end": True}
         with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
             res = SSLPinningCheck(dm).run_all(
-                "com.example.app", apk_path=apk
+                "com.example.app", static_profile=_strong_pinning_profile()
             )
         assert res["bypass_successful"] is None
         assert res["bypass_details"]["blocked"] is False
@@ -912,7 +870,7 @@ console.log('ok');
         dm.is_app_alive.return_value = True
         with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
             res = SSLPinningCheck(dm).run_all(
-                "com.example.app", apk_path=apk
+                "com.example.app", static_profile=_strong_pinning_profile()
             )
         gaps = " ".join(res["coverage_gaps"]).lower()
         assert "flutter" in gaps

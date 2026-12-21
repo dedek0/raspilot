@@ -58,6 +58,33 @@
         return null;
     }
 
+    function hasRealValue(value) {
+        return value !== null && value !== undefined && String(value) !== '';
+    }
+
+    function hasRealProxyList(list) {
+        try {
+            if (!list) { return false; }
+            var size = (typeof list.size === 'function') ? list.size()
+                : (list.length || 0);
+            if (size <= 0) { return false; }
+            for (var i = 0; i < size; i++) {
+                var item = (typeof list.get === 'function')
+                    ? list.get(i) : list[i];
+                if (!item) { continue; }
+                try {
+                    var kind = String(item.type());
+                    if (kind.indexOf('DIRECT') === -1) { return true; }
+                } catch (e) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (error) {
+            return false;
+        }
+    }
+
     function emitOnce(kind, channel, method, detail) {
         var key = kind + '|' + channel + '|' + method + '|' + detail;
         if (seen[key]) {
@@ -285,7 +312,11 @@
                                 'System.getProperty', key + '=' + value);
                             return value;
                         }
-                    } else if (MODE === 'bypass') {
+                        return originalGetProperty.call(this, key);
+                    }
+                    if (MODE === 'bypass') {
+                        var original = originalGetProperty.call(this, key);
+                        if (!hasRealValue(original)) { return original; }
                         emitOnce('mask', 'proxy',
                             'System.getProperty', key);
                         return null;
@@ -325,6 +356,8 @@
                         return fake;
                     }
                     if (MODE === 'bypass') {
+                        var envValue = originalGetenv.call(this, key);
+                        if (!hasRealValue(envValue)) { return envValue; }
                         emitOnce('mask', 'proxy', 'System.getenv', key);
                         return null;
                     }
@@ -338,25 +371,72 @@
             var ProxySelector = Java.use('java.net.ProxySelector');
             var Collections = Java.use('java.util.Collections');
             var Proxy = Java.use('java.net.Proxy');
-            var originalSelect = ProxySelector.select.overload('java.net.URI');
-            ProxySelector.select.overload('java.net.URI').implementation =
-                function (uri) {
-                    emitOnce('query', 'proxy', 'ProxySelector.select',
-                        String(uri));
-                    if (MODE === 'probe') {
-                        emitOnce('spoof', 'proxy', 'ProxySelector.select',
-                            PROBE_VALUE);
-                        return originalSelect.call(this, uri);
-                    }
-                    if (MODE === 'bypass') {
-                        emitOnce('mask', 'proxy', 'ProxySelector.select',
-                            'NO_PROXY');
-                        return Collections.singletonList(
-                            Proxy.NO_PROXY.value
-                        );
-                    }
-                    return originalSelect.call(this, uri);
+            var selectHooked = {};
+
+            function hookConcreteSelector(selector) {
+                if (!selector) { return; }
+                var cls;
+                try { cls = selector.getClass(); } catch (e) { return; }
+                if (!cls) { return; }
+                var name = String(cls.getName());
+                if (selectHooked[name]) { return; }
+                selectHooked[name] = true;
+                try {
+                    var concrete = Java.use(name);
+                    var originalSelect = concrete.select.overload(
+                        'java.net.URI'
+                    );
+                    concrete.select.overload('java.net.URI').implementation =
+                        function (uri) {
+                            emitOnce('query', 'proxy',
+                                'ProxySelector.select', String(uri));
+                            if (MODE === 'probe') {
+                                emitOnce('spoof', 'proxy',
+                                    'ProxySelector.select', PROBE_VALUE);
+                                return originalSelect.call(this, uri);
+                            }
+                            var original = originalSelect.call(this, uri);
+                            if (MODE === 'bypass') {
+                                if (!hasRealProxyList(original)) {
+                                    return original;
+                                }
+                                emitOnce('mask', 'proxy',
+                                    'ProxySelector.select', 'NO_PROXY');
+                                return Collections.singletonList(
+                                    Proxy.NO_PROXY.value
+                                );
+                            }
+                            return original;
+                        };
+                } catch (error) {
+                    note('ProxySelector.select(' + name + '): ' + error);
+                }
+            }
+
+            try {
+                var initialSelector = ProxySelector.getDefault.overload()
+                    .call(ProxySelector);
+                hookConcreteSelector(initialSelector);
+            } catch (error) { /* sem default */ }
+            try {
+                var getDefault = ProxySelector.getDefault.overload();
+                var originalGetDefault = getDefault;
+                getDefault.implementation = function () {
+                    var result = originalGetDefault.call(this);
+                    hookConcreteSelector(result);
+                    return result;
                 };
+            } catch (error) { /* sem getDefault */ }
+            try {
+                var setDefault = ProxySelector.setDefault.overload(
+                    'java.net.ProxySelector'
+                );
+                var originalSetDefault = setDefault;
+                setDefault.implementation = function (selector) {
+                    hookConcreteSelector(selector);
+                    return originalSetDefault.call(this, selector);
+                };
+            } catch (error) { /* sem setDefault */ }
         } catch (error) {
             note('ProxySelector.select: ' + error);
         }
@@ -373,6 +453,8 @@
                         return PROBE_HOST;
                     }
                     if (MODE === 'bypass') {
+                        var original = originalHost.call(this);
+                        if (!hasRealValue(original)) { return original; }
                         emitOnce('mask', 'proxy',
                             'Proxy.getDefaultHost', 'null');
                         return null;
@@ -389,6 +471,8 @@
                         return PROBE_PORT;
                     }
                     if (MODE === 'bypass') {
+                        var original = originalPort.call(this);
+                        if (!(Number(original) > 0)) { return original; }
                         emitOnce('mask', 'proxy',
                             'Proxy.getDefaultPort', '-1');
                         return -1;
@@ -407,6 +491,8 @@
                     emitOnce('query', 'proxy',
                         'LinkProperties.getHttpProxy', '');
                     if (MODE === 'bypass') {
+                        var original = originalProxy.call(this);
+                        if (!original) { return original; }
                         emitOnce('mask', 'proxy',
                             'LinkProperties.getHttpProxy', 'null');
                         return null;
@@ -426,6 +512,8 @@
                         return PROBE_PORT;
                     }
                     if (MODE === 'bypass') {
+                        var original = originalProxyPort.call(this);
+                        if (!(Number(original) > 0)) { return original; }
                         emitOnce('mask', 'proxy',
                             'LinkProperties.getHttpProxyPort', '-1');
                         return -1;
@@ -453,6 +541,10 @@
                         return true;
                     }
                     if (MODE === 'bypass') {
+                        var original = originalTransport.call(
+                            this, transport
+                        );
+                        if (!original) { return original; }
                         emitOnce('mask', 'vpn',
                             'NetworkCapabilities.hasTransport',
                             'TRANSPORT_VPN=false');
@@ -484,6 +576,10 @@
                         return PROBE_VALUE;
                     }
                     if (MODE === 'bypass') {
+                        var originalValue = original.call(this, resolver, key);
+                        if (!hasRealValue(originalValue)) {
+                            return originalValue;
+                        }
                         emitOnce('mask', 'proxy',
                             className + '.getString', key);
                         return null;
@@ -550,6 +646,8 @@
             ).implementation = function (context) {
                 emitOnce('query', 'vpn', 'VpnService.prepare', '');
                 if (MODE === 'bypass') {
+                    var original = originalPrepare.call(this, context);
+                    if (!original) { return original; }
                     emitOnce('mask', 'vpn', 'VpnService.prepare', 'null');
                     return null;
                 }

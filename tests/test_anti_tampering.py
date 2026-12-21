@@ -111,41 +111,41 @@ class TestStaticDetection:
         assert result["static_detected"] is True
         assert result["probe_capability"] == "unsupported"
 
-    def test_corrupt_apk_reports_error(self, monkeypatch, tmp_path):
-        broken = tmp_path / "broken.apk"
-        broken.write_bytes(b"not a zip")
-        monkeypatch.setattr(
-            "checks.anti_tampering.pull_apk", lambda *a, **k: [str(broken)]
-        )
+    def test_without_profile_does_not_fall_back_to_raw_scan(self):
         result = AntiTamperingCheck(FakeDevice()).detect_static("com.example.app")
         assert result["tamper_detected"] is False
-        assert "falha ao ler APK" in (result.get("error") or "")
+        assert result["static_detected"] is False
+        assert result["static_present"] is False
+        assert "ASC" in result["details"]
 
-    def test_empty_profile_falls_back_to_apk(self, monkeypatch):
-        check = AntiTamperingCheck(FakeDevice())
-        monkeypatch.setattr(
-            "checks.anti_tampering.pull_apk", lambda *a, **k: ["/tmp/app.apk"]
-        )
-        monkeypatch.setattr(
-            "checks.anti_tampering.scan_apk",
-            lambda *a, **k: {"tamper": ["GET_SIGNATURES"]},
-        )
+    def test_empty_profile_does_not_fall_back_to_apk(self):
         profile = _profile(present=False)
         profile["vectors"] = {}
-        result = check.detect_static(
+        result = AntiTamperingCheck(FakeDevice()).detect_static(
             "com.example.app", static_profile=profile
         )
-        assert result["tamper_detected"] is True
-        assert result["evidence"] == ["GET_SIGNATURES"]
-
-    def test_apk_unavailable(self, monkeypatch):
-        check = AntiTamperingCheck(FakeDevice())
-        monkeypatch.setattr(
-            "checks.anti_tampering.pull_apk", lambda *a, **k: []
-        )
-        result = check.detect_static("com.example.app")
         assert result["tamper_detected"] is False
-        assert result["error"]
+        assert result["static_present"] is False
+        assert not result.get("error")
+
+    def test_profile_weak_hash_is_not_effective(self):
+        profile = _profile(present=True, confidence="low")
+        profile["vectors"]["tamper"]["findings"] = [
+            {
+                "kind": "type_ref",
+                "evidence": "java.security.MessageDigest",
+                "label": "hash de conteúdo (contexto)",
+                "confidence": "low",
+                "owner": "library",
+            }
+        ]
+        profile["vectors"]["tamper"]["app_evidence"] = False
+        result = AntiTamperingCheck(FakeDevice()).detect_static(
+            "com.example.app", static_profile=profile
+        )
+        assert result["static_present"] is True
+        assert result["static_detected"] is False
+        assert result["tamper_detected"] is False
 
 
 class TestMemoryProbe:

@@ -208,6 +208,22 @@ public final class ProxyShield {
      *                 ainda, e a instalação fica por conta das consultas
      *                 getDefault()/setDefault() do app.
      */
+    private static boolean hasRealProxy(Object result) {
+        if (!(result instanceof List)) {
+            return false;
+        }
+        for (Object item : (List<?>) result) {
+            if (!(item instanceof Proxy)) {
+                continue;
+            }
+            Proxy proxy = (Proxy) item;
+            if (proxy.type() != Proxy.Type.DIRECT) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void hookSelectorSelect(Object selector,
                                            final boolean observe,
                                            final boolean probe,
@@ -231,6 +247,10 @@ public final class ProxyShield {
                             Object uri = param.args == null ? null : param.args[0];
                             Evidence.emit("observe", "proxy:proxy",
                                     "ProxySelector.select", String.valueOf(uri));
+                        }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
                             if (probe) {
                                 param.setResult(Collections.singletonList(
                                         new Proxy(
@@ -240,6 +260,10 @@ public final class ProxyShield {
                                 Evidence.emit("spoof", "proxy:proxy",
                                         "ProxySelector.select", PROBE_VALUE);
                             } else if (bypass) {
+                                Object original = param.getResult();
+                                if (!hasRealProxy(original)) {
+                                    return;
+                                }
                                 param.setResult(Collections.singletonList(
                                         Proxy.NO_PROXY));
                                 Evidence.emit("mask", "proxy:proxy",
