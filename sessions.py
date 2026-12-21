@@ -936,6 +936,21 @@ class SessionStore:
             state.pending_action = None
             return confirmed
 
+    def clear_cancel(self, state: SessionState) -> None:
+        """Consome/limpa um pedido de cancelamento que não pôde ser honrado.
+
+        Chamado quando uma execução já terminou com sucesso: o pedido
+        tardio não pode envenenar a sessão nem bloquear retomadas.
+        """
+        state.cancel_requested = False
+        state.progress = dict(state.progress or {})
+        state.progress.pop("cancel_requested_at", None)
+        with self._session_lock(state.session_id):
+            fresh = self.load(state.session_id, reconcile=False)
+            fresh.cancel_requested = False
+            with contextlib.suppress(OSError):
+                self._sidecar_in(Path(fresh.directory), CANCEL_FILE).unlink()
+
     def request_cancel(self, state: SessionState) -> bool:
         """Solicita cancelamento apenas para sessões ainda ativas.
 
@@ -1174,24 +1189,31 @@ def wait_for_status(
 
     A leitura é feita do disco, então funciona entre processos (CLI,
     servidor MCP e executor). Não segura lock e não interfere na
-    execução; serve para o timeout por ferramenta.
+    execução; serve para o timeout por ferramenta. No primeiro tick o
+    estado completo é reconciliado para detectar sessões órfãs sem
+    esperar o timeout inteiro.
 
     Raises:
         SessionTimeout: quando o prazo termina com a sessão ainda ativa.
     """
     deadline = time.monotonic() + max(0.0, float(timeout))
+    first = True
     while True:
-        # O tick normal lê apenas o sidecar pequeno. O estado completo só
-        # é carregado quando a sessão termina (ou se o sidecar faltar).
-        hint = store.read_progress(session_id)
-        if hint is not None:
-            status = str(hint.get("status") or "")
-            if status and status not in ("pending", "running"):
-                return store.load(session_id)
-        else:
+        if first:
+            first = False
             state = store.load(session_id)
             if not state.is_active():
                 return state
+        else:
+            hint = store.read_progress(session_id)
+            if hint is not None:
+                status = str(hint.get("status") or "")
+                if status and status not in ("pending", "running"):
+                    return store.load(session_id)
+            else:
+                state = store.load(session_id)
+                if not state.is_active():
+                    return state
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             current = store.read_progress(session_id) or {}

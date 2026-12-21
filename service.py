@@ -95,6 +95,12 @@ class RunTimeout(SessionTimeout):
     code = "timeout"
 
 
+class RunInterrupted(Exception):
+    """Processo interrompido por sinal externo (ex: SIGTERM)."""
+
+    code = "interrupted"
+
+
 class SessionStateError(SessionError):
     """Estado de sessão incompatível com a etapa pedida."""
 
@@ -162,7 +168,8 @@ class RunConfig:
     session_id: Optional[str] = None
 
     def __post_init__(self) -> None:
-        self.package = validate_package_name(self.package)
+        if self.package is not None:
+            self.package = validate_package_name(self.package)
 
     @classmethod
     def from_args(cls, args: Any) -> "RunConfig":
@@ -491,11 +498,18 @@ class RaspilotService:
         local, para que o runner o veja mesmo se salvar o estado inteiro
         depois. Cancelar uma sessão já encerrada é um no-op.
         """
-        if self.state is None or self.store is None:
-            return
-        if self.state.status not in ("pending", "running"):
+        if self.state is None:
             return
         self._cancel.set()
+        if self.store is None:
+            return
+        if self.state.status not in ("pending", "running"):
+            # Sessão já concluída (ex: run_check avulso): o evento local
+            # cancela o worker cooperativamente sem poluir o sidecar.
+            future = self._future
+            if future is not None:
+                future.cancel()
+            return
         self.store.request_cancel(self.state)
         future = self._future
         if future is not None and future.cancel():
@@ -581,8 +595,14 @@ class RaspilotService:
         cancelled = isinstance(exc, RunCancelled) or getattr(
             exc, "code", None
         ) == "cancelled"
-        status = "cancelled" if cancelled else "failed"
-        if exc is not None and not cancelled:
+        interrupted = isinstance(exc, RunInterrupted) or getattr(
+            exc, "code", None
+        ) == "interrupted"
+        status = (
+            "cancelled" if cancelled
+            else ("interrupted" if interrupted else "failed")
+        )
+        if exc is not None and not (cancelled or interrupted):
             code = getattr(exc, "code", None) or "pipeline_error"
             self.errors.append({
                 "check": "pipeline",
@@ -923,6 +943,9 @@ class RaspilotService:
             )
         except RunCancelled:
             raise
+        except RunInterrupted:
+            self._mark_finished("interrupted")
+            raise
         except Exception as exc:
             if self.state is not None and self.store is not None:
                 run_id = (self.state.progress or {}).get("run_id")
@@ -962,6 +985,8 @@ class RaspilotService:
             state.advance("static")
             state.status = "succeeded"
             state.last_action = "static"
+            self._cancel.clear()
+            self.store.clear_cancel(state)
             static_run_id = (state.progress or {}).get("run_id")
             state.progress = {
                 "stage": "static",
@@ -1411,6 +1436,9 @@ class RaspilotService:
         except RunCancelled:
             self._mark_finished("cancelled")
             raise
+        except RunInterrupted:
+            self._mark_finished("interrupted")
+            raise
         except Exception as exc:
             self.errors.append({
                 "check": "anti_tampering",
@@ -1552,6 +1580,9 @@ class RaspilotService:
                 return result
             except RunCancelled:
                 self._mark_finished("cancelled")
+                raise
+            except RunInterrupted:
+                self._mark_finished("interrupted")
                 raise
             except Exception as exc:
                 self.errors.append({
@@ -1735,12 +1766,15 @@ class RaspilotService:
         self.state.progress["finished_at"] = now
         self.state.progress["heartbeat_at"] = now
         self.state.progress["current_check"] = None
-        if status == "cancelled":
-            self.state.progress["code"] = "cancelled"
+        if status in ("cancelled", "interrupted"):
+            self.state.progress["code"] = status
+        if status in ("succeeded", "succeeded_with_errors"):
+            self._cancel.clear()
+            self.store.clear_cancel(self.state)
         self.state.updated_at = now
         self._sync_state_config()
         self.store.save(self.state)
-        if status == "succeeded":
+        if status in ("succeeded", "succeeded_with_errors"):
             self.store.prune()
 
     def _persist_session(
