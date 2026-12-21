@@ -529,7 +529,7 @@ function hookThreadNames() {
             if (name !== null) {
                 var lower = ('' + name).toLowerCase();
                 for (var i = 0; i < FRIDA_THREADS.length; i++) {
-                    if (lower.indexOf(FRIDA_THREADS[i]) !== -1) {
+                    if (containsToken(lower, FRIDA_THREADS[i])) {
                         return 'Thread-' + this.getId();
                     }
                 }
@@ -758,27 +758,25 @@ function installJavaLayer() {
     // agendamento. Caso contrário, o agendamento normal (defer) assume —
     // é o fallback seguro e não deixa a instalação pendente.
     var bootInstalled = false;
+    var installFull = function () {
+        if (installFull.__installed) { return; }
+        installFull.__installed = true;
+        hookClassLookups();
+        hookFileExists();
+        hookRuntimeExec();
+        hookThreadNames();
+    };
     try {
         if (typeof Java !== 'undefined' && Java.available &&
                 typeof Java.performNow === 'function') {
-            Java.performNow(function () {
-                hookClassLookups();
-                hookFileExists();
-                hookRuntimeExec();
-            });
+            Java.performNow(installFull);
             bootInstalled = true;
             report('anti_frida_bypass.js instalou hooks Java boot');
         }
     } catch (e) {
         report('fase Java boot indisponível, usando pós-resume: ' + e);
     }
-
-    var installFull = function () {
-        hookClassLookups();
-        hookFileExists();
-        hookRuntimeExec();
-        hookThreadNames();
-    };
+    if (bootInstalled) { return true; }
     if (typeof raspilotDeferJava === 'function') {
         raspilotDeferJava(installFull, 'anti-frida-bypass');
     } else if (typeof raspilotPerformJava === 'function') {

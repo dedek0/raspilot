@@ -1096,9 +1096,10 @@ class AntiEmulatorCheck:
                     return
                 if ptype == "app-kill":
                     msg = payload.get("message", "")
-                    # "kill-trace carregado" é o carregamento do
-                    # observador de kill, não um kill.
-                    if not msg or "carregado" in msg:
+                    # Estrutural: só um kill com pilha/backtrace conta.
+                    if not msg or not (
+                        "<-" in msg or "backtrace" in msg.lower()
+                    ):
                         return
                     add_signal("app_kill", msg, True)
                     return
@@ -1421,9 +1422,10 @@ class AntiEmulatorCheck:
                     return
                 if ptype == "app-kill":
                     msg = payload.get("message", "")
-                    # "kill-trace carregado" é o carregamento do
-                    # observador de kill, não um kill.
-                    if not msg or "carregado" in msg:
+                    # Estrutural: só um kill com pilha/backtrace conta.
+                    if not msg or not (
+                        "<-" in msg or "backtrace" in msg.lower()
+                    ):
                         return
                     entry = "app-kill: " + msg
                     if entry not in logs:

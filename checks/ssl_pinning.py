@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 from rich.console import Console
 
 from checks.static import merge_pinning_detection, vector_view
+from device_manager import frida_port_replacements
 from checks.stealth import PROC_FILTER_SCRIPT, load_stealth, unload_stealth
 from logcat_analyzer import (
     analyze_since,
@@ -100,7 +101,6 @@ EVIDENCE_MARKERS = (
     "-> 0 (ok)",
     "-> true",
     "-> pin-set",
-    "ignorado",
 )
 
 # Caminhos PIN-ESPECÍFICOS: somente estes, quando realmente exercitados,
@@ -354,11 +354,8 @@ class SSLPinningCheck:
     # ------------------------------------------------------------------
     def _script_replacements(self, java_only: bool = False) -> Dict[str, str]:
         """Placeholders de configuração injetados nos scripts Frida."""
-        value = getattr(self.dm, "frida_port", None)
-        port = int(value) if isinstance(value, int) else 27999
         return {
-            "__RASPILOT_FRIDA_PORT__": str(port),
-            "__RASPILOT_FRIDA_PORT_HEX__": f"{port:04X}",
+            **frida_port_replacements(self.dm),
             "__RASPILOT_JAVA_ONLY__": "true" if java_only else "false",
             "__RASPILOT_PACKAGE_NAME__": getattr(self.dm, "last_spawn_package", None) or "",
             "__RASPILOT_STRONG_PIN__": (

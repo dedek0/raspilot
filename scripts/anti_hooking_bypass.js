@@ -788,27 +788,28 @@ function installJavaLayer() {
     // bridge estiver disponível. O agendamento normal continua como
     // fallback e cobre as classes restantes.
     var bootInstalled = false;
+    var fullInstall = function () {
+        if (fullInstall.__installed) { return; }
+        fullInstall.__installed = true;
+        installFullJavaHooks();
+    };
     try {
         if (typeof Java !== 'undefined' && Java.available &&
                 typeof Java.performNow === 'function') {
-            Java.performNow(function () {
-                hookClassLookups();
-                hookFileChecks();
-                hookRuntimeExec();
-            });
+            Java.performNow(fullInstall);
             bootInstalled = true;
             report('anti_hooking_bypass.js instalou hooks Java boot');
         }
     } catch (e) {
         report('fase Java boot indisponível, usando pós-resume: ' + e);
     }
-
+    if (bootInstalled) { return true; }
     if (typeof raspilotDeferJava === 'function') {
-        raspilotDeferJava(installFullJavaHooks, 'anti-hooking-bypass');
+        raspilotDeferJava(fullInstall, 'anti-hooking-bypass');
     } else if (typeof raspilotPerformJava === 'function') {
-        raspilotPerformJava(installFullJavaHooks);
+        raspilotPerformJava(fullInstall);
     } else if (typeof Java !== 'undefined' && Java.available) {
-        Java.perform(function () { installFullJavaHooks(); });
+        Java.perform(function () { fullInstall(); });
     }
     return bootInstalled;
 }
