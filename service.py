@@ -381,6 +381,8 @@ class RaspilotService:
         self._suppress_skip_collect = False
         self.repack_prompt = None
         self.repack_confirmation: Optional[str] = None
+        self._avd_lock_cm = None
+        self._avd_locked_serial: Optional[str] = None
         if state is not None:
             self.static_profile = state.static
 
@@ -691,14 +693,14 @@ class RaspilotService:
         self.store.save(self.state)
 
     def _cancel_requested_on_disk(self) -> bool:
-        """Lê ``cancel_requested`` do disco (cancelamento entre processos)."""
+        """Lê ``cancel_requested`` do sidecar (sem ``load`` completo)."""
         if self.state is None or self.store is None:
             return False
         try:
-            state = self.store.load(self.state.session_id)
-        except SessionError:
+            requested = self.store.read_cancel(self.state.session_id)
+        except (OSError, ValueError, SessionError):
             return False
-        if state.cancel_requested:
+        if requested:
             self.state.cancel_requested = True
             return True
         return False
@@ -789,7 +791,7 @@ class RaspilotService:
     def _persist_progress(
         self, check_name: str, done: bool, count: bool = True
     ) -> None:
-        """Atualiza ``session.json`` e o heartbeat após/antes de cada check."""
+        """Atualiza progresso/heartbeat em sidecar sem regravar o estado."""
         if self.state is None or self.store is None:
             return
         now = self._now()
@@ -800,7 +802,7 @@ class RaspilotService:
         progress["pid"] = os.getpid()
         if done and count:
             progress["completed"] = int(progress.get("completed") or 0) + 1
-        self.store.save(self.state)
+        self.store.save_progress(self.state)
 
     def _activate_avd(self) -> Optional[AvdManager]:
         """Sobe o AVD configurado, se ``config.avd`` estiver ligado."""
@@ -810,12 +812,38 @@ class RaspilotService:
         if self.config.avd_name:
             config.avd_name = self.config.avd_name
         manager = AvdManager(config)
-        with self.progress.status(f"Iniciando AVD {config.avd_name}"):
-            serial = manager.start()
+        expected_serial = str(
+            self.config.device_id or f"emulator-{config.port}"
+        )
+        # Adquire o lock do device/AVD ANTES do boot: uma segunda sessão
+        # no mesmo emulador falha rápido sem pagar o boot inteiro.
+        lock_cm = self._device_lock(expected_serial)
+        lock_cm.__enter__()
+        self._avd_lock_cm = lock_cm
+        self._avd_locked_serial = expected_serial
+        try:
+            with self.progress.status(f"Iniciando AVD {config.avd_name}"):
+                serial = manager.start()
+        except BaseException:
+            self._release_avd_lock()
+            raise
         self._avd = manager
         self.progress.success(f"AVD online: {serial}")
         self.config.device_id = serial
+        if str(serial) != expected_serial:
+            self._avd_locked_serial = expected_serial
         return manager
+
+    def _release_avd_lock(self) -> None:
+        """Libera o pre-lock do AVD, se adquirido."""
+        lock_cm = getattr(self, "_avd_lock_cm", None)
+        self._avd_lock_cm = None
+        self._avd_locked_serial = None
+        if lock_cm is not None:
+            try:
+                lock_cm.__exit__(None, None, None)
+            except Exception:
+                logger.debug("Falha ao liberar lock do AVD", exc_info=True)
 
     def _connect(self) -> DeviceManager:
         """Cria/conecta o ``DeviceManager`` uma única vez."""
@@ -833,6 +861,7 @@ class RaspilotService:
             if self._avd is not None:
                 self._avd.stop()
                 self._avd = None
+            self._release_avd_lock()
             raise
         self.dm = dm
         return dm
@@ -1673,6 +1702,13 @@ class RaspilotService:
         if self.store is None:
             yield
             return
+        if (
+            getattr(self, "_avd_lock_cm", None) is not None
+            and str(serial) == str(getattr(self, "_avd_locked_serial", ""))
+        ):
+            # Lock já adquirido antes do boot do AVD.
+            yield
+            return
         try:
             with self.store.lock(f"device:{serial}"):
                 yield
@@ -2306,6 +2342,7 @@ class RaspilotService:
             except Exception:
                 logger.warning("Falha ao encerrar o AVD", exc_info=True)
             self._avd = None
+        self._release_avd_lock()
 
 
 # ----------------------------------------------------------------------

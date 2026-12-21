@@ -439,6 +439,22 @@ class SessionStore:
             mode=0o600,
         )
 
+    def read_cancel(self, session_id: str) -> Optional[bool]:
+        """Lê o sidecar ``cancel.json`` sem reler o estado completo."""
+        return self._read_cancel(session_id)
+
+    def save_progress(self, state: SessionState) -> None:
+        """Persiste apenas progresso/meta durante a execução de checks.
+
+        O ``session.json`` completo (com perfil estático e resultados
+        acumulados) só é regravado no início e no fim da execução; cada
+        check atualiza os sidecars pequenos, evitando O(checks) reescritas
+        de megabytes.
+        """
+        state.touch()
+        self._write_meta(state)
+        self._write_progress(state)
+
     def _write_secrets(self, state: SessionState, payload: dict) -> None:
         path = self._state_sidecar(state, SECRETS_FILE)
         existing: dict = {}
@@ -635,6 +651,9 @@ class SessionStore:
         pending_path = self._sidecar_in(directory, PENDING_FILE)
         if pending_path.is_file():
             state.pending_action = self._read_pending_at(directory)
+        progress_sidecar = self._read_progress_at(directory)
+        if progress_sidecar and isinstance(progress_sidecar.get("progress"), dict):
+            state.progress = dict(progress_sidecar["progress"])
         if reconcile:
             self.reconcile(state)
         return state
