@@ -41,13 +41,10 @@ import json
 import logging
 import os
 import re
-import tempfile
 import time
-import zipfile
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
-from checks.apk_utils import pull_apk, scan_apk
 from checks.static import merge_signature_detection, vector_view
 from checks.stealth import load_stealth, unload_stealth
 from device_manager import frida_port_replacements
@@ -970,70 +967,19 @@ class AntiEmulatorCheck:
     # Fase 2 — detecção estática
     # ------------------------------------------------------------------
     def detect_static(self, package_name: str, apk_path: Optional[str] = None) -> dict:
-        """Detecta assinaturas anti-emulador no APK do app.
-
-        Procura classes/métodos de detecção de emulador e strings de
-        fingerprint de emulador.
-
-        Args:
-            package_name: Package name do app alvo.
-            apk_path: Caminho opcional de um APK local (pula o ``adb pull``).
-
-        Returns:
-            Dict com ``static_detected``, ``types``, ``primary``,
-            ``evidence``, ``confidence`` e, em falha de pull, ``error``.
-        """
-        with tempfile.TemporaryDirectory(prefix="raspilot_emu_") as tmp:
-            if apk_path:
-                apks = [apk_path]
-            else:
-                apks = pull_apk(self.dm, package_name, tmp)
-                if not apks:
-                    return {
-                        "static_detected": False,
-                        "types": [],
-                        "primary": None,
-                        "evidence": [],
-                        "error": f"Não foi possível obter o APK de {package_name}",
-                    }
-
-            all_found: Dict[str, List[str]] = {}
-            for apk in apks:
-                try:
-                    found = scan_apk(apk, STATIC_SIGNATURES)
-                except zipfile.BadZipFile as exc:
-                    logger.warning("APK inválido: %s", exc)
-                    continue
-                for sig_type, evidences in found.items():
-                    all_found.setdefault(sig_type, []).extend(evidences)
-
-        if not all_found:
-            return {
-                "static_detected": False,
-                "types": [],
-                "primary": None,
-                "evidence": [],
-                "confidence": "none",
-                "details": "Nenhuma assinatura anti-emulador no APK",
-            }
-
-        chosen = sorted(
-            all_found.keys(),
-            key=lambda t: STATIC_PRIORITY.index(t) if t in STATIC_PRIORITY else 99,
-        )[0]
-        evidence = [f"[{t}] {e}" for t, items in all_found.items() for e in items]
-        confidence = "high" if "emulator_sdk" in all_found else "medium"
-
-        result = {
-            "static_detected": True,
-            "types": sorted(all_found.keys()),
-            "primary": chosen,
-            "evidence": evidence,
-            "confidence": confidence,
-            "details": f"Assinaturas anti-emulador no APK (principal: {chosen})",
+        """Sem perfil ASC não há veredito estático (sem varredura crua)."""
+        return {
+            "static_detected": False,
+            "available": False,
+            "types": [],
+            "primary": None,
+            "evidence": [],
+            "confidence": "none",
+            "details": (
+                "perfil estático ASC obrigatório; varredura crua de bytes "
+                "removida"
+            ),
         }
-        logger.info("Assinaturas anti-emulador detectadas: type=%s", chosen)
-        return result
 
     # ------------------------------------------------------------------
     # Fase 3 — observação dinâmica (probe)

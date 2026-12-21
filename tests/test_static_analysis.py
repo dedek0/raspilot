@@ -404,7 +404,7 @@ class TestProfileBuilding:
         assert "checkSignatures" not in values
         assert "networkSecurityConfig" not in values
 
-    def test_message_digest_is_medium_confidence(self, tmp_path, monkeypatch):
+    def test_message_digest_is_context_not_protection(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RASPILOT_STATIC_CACHE", "0")
         apk = _make_apk(tmp_path / "app.apk", {"classes.dex": b"dex"})
         FakeAsc = _asc_stub(hits={
@@ -423,7 +423,7 @@ class TestProfileBuilding:
         )
         view = vector_view(profile, "tamper")
         assert view["present"] is True
-        assert view["confidence"] == "medium"
+        assert view["confidence"] == "low"
 
     def test_network_security_config_alone_is_not_pinning(
         self, tmp_path, monkeypatch

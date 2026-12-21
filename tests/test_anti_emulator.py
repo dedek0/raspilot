@@ -337,37 +337,54 @@ class TestDeviceClassification:
         assert a == b
 
 
+def _emu_profile(present: bool = True, confidence: str = "high") -> dict:
+    return {
+        "available": True,
+        "engine": "asc",
+        "version": "0.1.2.post3",
+        "package": "com.example.app",
+        "vectors": {
+            "emulator": {
+                "present": present,
+                "confidence": confidence if present else "none",
+                "findings": [{
+                    "vector": "emulator", "source": "asc", "kind": "class_ref",
+                    "value": "DexGuardEmulatorDetected",
+                    "evidence": "classe DexGuardEmulatorDetected",
+                    "confidence": confidence,
+                    "label": "DexGuard: detecção de emulador",
+                }] if present else [],
+                "total": 1 if present else 0,
+                "sources": ["asc"],
+                "owners": {"app": 1} if present else {},
+                "app_evidence": present,
+            }
+        },
+        "coverage": {"emulator": {"possible_gaps": []}},
+    }
+
+
 class TestStaticDetection:
-    """Detecção estática de assinaturas anti-emulador no APK."""
+    """Detecção estática de assinaturas anti-emulador (ASC obrigatório)."""
 
-    def test_no_signature(self, clean_dm, tmp_path):
-        """APK sem assinatura: static_detected=False."""
-        apk = _make_apk(tmp_path / "clean.apk", {"classes.dex": b"payload sem nada"})
-        res = AntiEmulatorCheck(clean_dm).detect_static("com.example.app", apk_path=apk)
-        assert res["static_detected"] is False
-        assert res["primary"] is None
-
-    def test_sdk_signature_is_high_confidence(self, clean_dm, tmp_path):
-        """Método de detecção de SDK: confiança alta."""
+    def test_raw_scan_removed_without_profile(self, clean_dm, tmp_path):
         apk = _make_apk(
             tmp_path / "sdk.apk",
             {"classes.dex": b"xxDexGuardEmulatorDetectedyy"},
         )
-        res = AntiEmulatorCheck(clean_dm).detect_static("com.example.app", apk_path=apk)
-        assert res["static_detected"] is True
-        assert res["primary"] == "emulator_sdk"
-        assert res["confidence"] == "high"
-
-    def test_generic_strings_are_medium_confidence(self, clean_dm, tmp_path):
-        """Apenas strings de fingerprint: confiança média."""
-        apk = _make_apk(
-            tmp_path / "strings.apk",
-            {"classes.dex": b"prefix goldfish suffix"},
+        res = AntiEmulatorCheck(clean_dm).detect_static(
+            "com.example.app", apk_path=apk
         )
-        res = AntiEmulatorCheck(clean_dm).detect_static("com.example.app", apk_path=apk)
-        assert res["static_detected"] is True
-        assert res["primary"] == "emulator_strings"
-        assert res["confidence"] == "medium"
+        assert res["static_detected"] is False
+        assert res["available"] is False
+        assert "ASC" in res["details"]
+
+    def test_profile_with_sdk_detection_is_effective(self):
+        check = AntiEmulatorCheck(object())
+        from checks.static import vector_view
+        view = vector_view(_emu_profile(), "emulator")
+        assert view["present"] is True
+        assert view["effective"] is True
 
 
 class TestEvidenceHelpers:
@@ -468,7 +485,7 @@ class TestRunAll:
         )
         res = AntiEmulatorCheck(clean_dm).run_all(
             "com.example.app",
-            apk_path=apk,
+            static_profile=_emu_profile(),
             precomputed_detection={"detected": False, "error": None},
             precomputed_bypass={"success": False, "blocked": True, "error": None},
         )
@@ -482,7 +499,7 @@ class TestRunAll:
         )
         res = AntiEmulatorCheck(clean_dm).run_all(
             "com.example.app",
-            apk_path=apk,
+            static_profile=_emu_profile(),
             precomputed_detection={"detected": True, "error": None},
             precomputed_bypass={"success": True, "blocked": False, "error": None},
         )
@@ -496,7 +513,7 @@ class TestRunAll:
         )
         res = AntiEmulatorCheck(clean_dm, mode="detect").run_all(
             "com.example.app",
-            apk_path=apk,
+            static_profile=_emu_profile(),
             precomputed_detection={"detected": True, "error": None},
         )
         assert res["protection_detected"] is True
@@ -510,7 +527,7 @@ class TestRunAll:
         )
         res = AntiEmulatorCheck(clean_dm, no_java=True).run_all(
             "com.example.app",
-            apk_path=apk,
+            static_profile=_emu_profile(),
             precomputed_detection={"detected": True, "error": None},
         )
         assert res["bypass_successful"] is None

@@ -43,7 +43,7 @@ class FakeXposed:
         }
 
 
-def test_static_detects_proxy_and_vpn_signatures(tmp_path):
+def test_raw_static_scan_removed(tmp_path):
     apk = _make_apk(tmp_path / "app.apk", {
         "classes.dex": b"...http.proxyHost...android.net.VpnService...",
         "AndroidManifest.xml": b"manifest",
@@ -51,10 +51,9 @@ def test_static_detects_proxy_and_vpn_signatures(tmp_path):
     result = AntiProxyCheck(object()).detect_static(
         "com.example.app", apk_path=apk
     )
-    assert result["static_detected"] is True
-    assert result["confidence"] == "high"
-    assert "proxy_strings" in result["types"]
-    assert any("http.proxyHost" in item for item in result["evidence"])
+    assert result["static_detected"] is False
+    assert result["available"] is False
+    assert "ASC" in result["details"]
 
 
 def test_static_clean_apk_is_not_detected(tmp_path):

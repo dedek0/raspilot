@@ -189,9 +189,6 @@ def test_pipeline_end_to_end(tmp_path, fast_windows, runtime_mocks, capsys):
          mock.patch.object(DeviceManager, "_detect_abi", return_value="arm64-v8a"), \
          mock.patch.object(
              ssl_pinning_mod.SSLPinningCheck, "detect_pinning", return_value=detection
-         ), \
-         mock.patch.object(
-             ssl_pinning_mod.SSLPinningCheck, "_pull_apk", return_value=[]
          ):
         rc = mainmod.main([
             "--package", "com.example.app",

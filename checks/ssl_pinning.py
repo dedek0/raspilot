@@ -11,16 +11,13 @@ from __future__ import annotations
 
 import logging
 import os
-import tempfile
 import threading
 import time
-import zipfile
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from rich.console import Console
 
-from checks.apk_utils import pull_apk, scan_apk
 from checks.static import merge_pinning_detection, vector_view
 from checks.stealth import PROC_FILTER_SCRIPT, load_stealth, unload_stealth
 from logcat_analyzer import (
@@ -359,99 +356,20 @@ class SSLPinningCheck:
     # ------------------------------------------------------------------
     # Detecção estática
     # ------------------------------------------------------------------
-    def _pull_apk(self, package_name: str, dest_dir: str) -> List[str]:
-        """Baixa o(s) APK(s) do app para o host.
-
-        Delega a :func:`checks.apk_utils.pull_apk` (compartilhado com o
-        Anti-Hooking) — mantido como método para permitir mock nos testes.
-
-        Args:
-            package_name: Package name do app alvo.
-            dest_dir: Diretório local de destino.
-
-        Returns:
-            Lista de caminhos locais dos APKs baixados (vazia se falhar).
-        """
-        return pull_apk(self.dm, package_name, dest_dir)
-
-    def _scan_apk(self, apk_path: str) -> Dict[str, List[str]]:
-        """Inspeciona o APK por assinaturas de SSL pinning.
-
-        Delega a :func:`checks.apk_utils.scan_apk` com
-        :data:`STATIC_SIGNATURES`.
-
-        Args:
-            apk_path: Caminho local do APK.
-
-        Returns:
-            Dict ``{tipo: [evidências]}`` apenas com tipos encontrados.
-
-        Raises:
-            zipfile.BadZipFile: se o arquivo não for um APK válido.
-        """
-        return scan_apk(apk_path, STATIC_SIGNATURES)
-
     def detect_pinning(
         self, package_name: str, apk_path: Optional[str] = None
     ) -> dict:
-        """Detecta SSL pinning analisando o APK do app.
-
-        Args:
-            package_name: Package name do app alvo.
-            apk_path: Caminho opcional de um APK local (pula o ``adb pull``).
-
-        Returns:
-            Dict com ``pinning_detected`` (bool), ``type``
-            ('okhttp'|'trustkit'|'network_security_config'|'flutter'|
-            'native'|'none'), ``evidence`` (lista legível) e, em erro,
-            ``error``. Quando há vários tipos, o principal segue a
-            prioridade okhttp > trustkit > flutter > nsc > native.
-        """
-        with tempfile.TemporaryDirectory(prefix="raspilot_apk_") as tmp:
-            if apk_path:
-                apks = [apk_path]
-            else:
-                apks = self._pull_apk(package_name, tmp)
-                if not apks:
-                    return {
-                        "pinning_detected": False,
-                        "type": "none",
-                        "evidence": [],
-                        "error": f"Não foi possível obter o APK de {package_name}",
-                    }
-
-            all_found: Dict[str, List[str]] = {}
-            for apk in apks:
-                try:
-                    found = self._scan_apk(apk)
-                except zipfile.BadZipFile as exc:
-                    logger.warning("APK inválido: %s", exc)
-                    continue
-                for sig_type, evidences in found.items():
-                    all_found.setdefault(sig_type, []).extend(evidences)
-
-        if not all_found:
-            return {
-                "pinning_detected": False,
-                "type": "none",
-                "evidence": [],
-                "details": "Nenhuma assinatura de SSL pinning encontrada no APK",
-            }
-
-        # Prioridade: flutter > okhttp > trustkit > nsc > native.
-        priority = ["okhttp", "trustkit", "flutter", "network_security_config", "native"]
-        chosen = sorted(all_found.keys(), key=lambda t: priority.index(t) if t in priority else 99)[0]
-        evidence = [f"[{t}] {e}" for t, items in all_found.items() for e in items]
-
-        result = {
-            "pinning_detected": True,
-            "type": chosen,
-            "evidence": evidence,
-            "all_types": sorted(all_found.keys()),
-            "details": f"SSL pinning detectado (tipo principal: {chosen})",
+        """Sem perfil ASC não há veredito estático (sem varredura crua)."""
+        return {
+            "pinning_detected": False,
+            "available": False,
+            "type": "none",
+            "evidence": [],
+            "details": (
+                "perfil estático ASC obrigatório; varredura crua de bytes "
+                "removida"
+            ),
         }
-        logger.info("SSL pinning detectado: type=%s evidências=%s", chosen, evidence)
-        return result
 
     # ------------------------------------------------------------------
     # Bypass dinâmico

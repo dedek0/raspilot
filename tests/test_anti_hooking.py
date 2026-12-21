@@ -273,55 +273,54 @@ class TestDeviceVectors:
         assert "error" not in res
 
 
-class TestDetectStatic:
-    """Detecção estática de assinaturas anti-hook no APK."""
+def _hooking_profile(present: bool = True, confidence: str = "high") -> dict:
+    return {
+        "available": True,
+        "engine": "asc",
+        "version": "0.1.2.post3",
+        "package": "com.example.app",
+        "vectors": {
+            "hooking": {
+                "present": present,
+                "confidence": confidence if present else "none",
+                "findings": [{
+                    "vector": "hooking", "source": "asc", "kind": "type_ref",
+                    "value": "de.robv.android.xposed.XposedBridge",
+                    "evidence": "referência ao XposedBridge",
+                    "confidence": confidence,
+                    "label": "referência ao XposedBridge",
+                }] if present else [],
+                "total": 1 if present else 0,
+                "sources": ["asc"],
+                "owners": {"app": 1} if present else {},
+                "app_evidence": present,
+            }
+        },
+        "coverage": {"hooking": {"possible_gaps": []}},
+    }
 
-    def test_xposed_signature(self, tmp_path):
-        """Classe Xposed no dex => static_detected, primary=xposed."""
+
+class TestDetectStatic:
+    """Detecção estática de assinaturas anti-hook no APK (ASC obrigatório)."""
+
+    def test_raw_scan_removed_without_profile(self, tmp_path):
         apk = _make_apk(str(tmp_path / "x.apk"), {
             "classes.dex": b"dex\n035\x00de.robv.android.xposed.XposedBridge\x00",
         })
         res = AntiHookingCheck(mock.MagicMock()).detect_static("pkg", apk_path=apk)
-        assert res["static_detected"] is True
-        assert res["primary"] == "xposed"
-
-    def test_frida_signature(self, tmp_path):
-        """gum-js-loop no dex => primary=frida (anti-Frida embutido)."""
-        apk = _make_apk(str(tmp_path / "f.apk"), {
-            "classes.dex": b"dex\n035\x00gum-js-loop\x00",
-        })
-        res = AntiHookingCheck(mock.MagicMock()).detect_static("pkg", apk_path=apk)
-        assert res["static_detected"] is True
-        assert res["primary"] == "frida"
-
-    def test_lsposed_priority_over_frida(self, tmp_path):
-        """LSPosed + frida => principal LSPosed (prioridade do check)."""
-        apk = _make_apk(str(tmp_path / "p.apk"), {
-            "classes.dex": b"org.lsposed.lspd\x00frida",
-        })
-        res = AntiHookingCheck(mock.MagicMock()).detect_static("pkg", apk_path=apk)
-        assert res["primary"] == "lsposed"
-        assert set(res["types"]) == {"lsposed", "frida"}
-
-    def test_clean_apk(self, tmp_path):
-        """APK sem assinaturas => static_detected=False."""
-        apk = _make_apk(str(tmp_path / "clean.apk"), {
-            "classes.dex": b"dex\n035\x00com.example.plain\x00",
-        })
-        res = AntiHookingCheck(mock.MagicMock()).detect_static("pkg", apk_path=apk)
         assert res["static_detected"] is False
-        assert res["primary"] is None
+        assert res["available"] is False
+        assert "ASC" in res["details"]
 
-    def test_pull_failure_returns_error(self):
-        """Sem APK e sem pm path: erro estruturado, sem exceção."""
+    def test_pull_failure_returns_unavailable(self):
         dm = mock.MagicMock()
         dm.run_shell.return_value = {"ok": False, "rc": 1, "stdout": "", "stderr": "err"}
         res = AntiHookingCheck(dm).detect_static("com.missing")
         assert res["static_detected"] is False
-        assert "error" in res
+        assert res["available"] is False
+        assert not res.get("error")
 
     def test_signatures_cover_main_frameworks(self):
-        """As assinaturas cobrem os frameworks principais."""
         types = {sig_type for sig_type, _ in STATIC_SIGNATURES}
         assert {"xposed", "lsposed", "edxposed", "substrate",
                 "inline_hook", "frida"} <= types
@@ -1006,7 +1005,7 @@ class TestAttemptModuleBypass:
         dm.is_app_alive.return_value = True
         check = AntiHookingCheck(dm, xposed=self._manager(observe=[], neutralize=[]))
         with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = check.run_all("com.app", apk_path=apk, window=3)
+            res = check.run_all("com.app", static_profile=_hooking_profile(), window=3)
         assert res["protection_detected"] is True
         assert res["bypass_successful"] is None
         assert "não exercitado" in res["bypass_skipped_reason"]
@@ -1048,7 +1047,9 @@ class TestRunAll:
             _bypass("neutralizado: Class.forName('de.robv.android.xposed.XposedBridge') -> null"),
         ]))
         with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = AntiHookingCheck(dm).run_all("com.app", apk_path=apk)
+            res = AntiHookingCheck(dm).run_all(
+                "com.app", static_profile=_hooking_profile()
+            )
         assert res["protection_detected"] is True
         assert res["bypass_successful"] is True
         assert res["static_detection"]["static_detected"] is True
@@ -1121,7 +1122,9 @@ class TestRunAll:
         dm = self._mock_dm()
         dm.spawn_app.side_effect = [FakeSession(), RuntimeError("spawn falhou")]
         with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = AntiHookingCheck(dm).run_all("com.app", apk_path=apk)
+            res = AntiHookingCheck(dm).run_all(
+                "com.app", static_profile=_hooking_profile()
+            )
         assert res["protection_detected"] is True
         assert res["bypass_successful"] is None
         assert "spawn falhou" in res["bypass_skipped_reason"]
@@ -1147,7 +1150,9 @@ class TestRunAll:
         ]
         dm.baseline = {"available": True, "alive_at_end": True}
         with mock.patch("checks.anti_hooking.OBSERVATION_POLL_INTERVAL", 0.0):
-            res = AntiHookingCheck(dm).run_all("com.app", apk_path=apk)
+            res = AntiHookingCheck(dm).run_all(
+                "com.app", static_profile=_hooking_profile()
+            )
         assert res["protection_detected"] is True
         assert res["bypass_successful"] is False
         assert res["bypass_details"]["blocked"] is True
