@@ -454,6 +454,12 @@ class Reporter:
                 summary["skip_reason"] = result.get("bypass_skipped_reason")
             hint = str(result.get("status_hint") or "").upper()
             if hint in ("OK", "FALHOU", "SKIP", "N/A"):
+                if hint == "N/A":
+                    summary["skip_reason"] = (
+                        summary.get("skip_reason")
+                        or result.get("verdict_reason")
+                        or "sem proteção a ser contornada"
+                    )
                 return hint, summary
             return ("FALHOU" if is_rooted else "OK"), summary
 
@@ -480,6 +486,12 @@ class Reporter:
                 summary["skip_reason"] = result.get("bypass_skipped_reason")
             hint = str(result.get("status_hint") or "").upper()
             if hint in ("OK", "FALHOU", "SKIP", "N/A", "ERROR"):
+                if hint == "N/A":
+                    summary["skip_reason"] = (
+                        summary.get("skip_reason")
+                        or result.get("verdict_reason")
+                        or "sem proteção a ser contornada"
+                    )
                 return hint, summary
             if bypass is True:
                 return "FALHOU", summary
@@ -533,6 +545,10 @@ class Reporter:
             # runtime, então não existe "bypass vencedor" a reportar.
             if str(result.get("status_hint") or "").upper() == "N/A":
                 summary["reason"] = result.get("verdict_reason") or "sem proteção"
+                summary["skip_reason"] = (
+                    result.get("bypass_skipped_reason")
+                    or summary["reason"]
+                )
                 return "N/A", summary
             if raw_vulnerable is None:
                 # Observação inconclusiva (crash da instrumentação, morte no
@@ -716,6 +732,10 @@ class Reporter:
                 )
             elif bypass is None:
                 status = "N/A"  # sem pinning — bypass não aplicável
+                summary["skip_reason"] = (
+                    result.get("bypass_skipped_reason")
+                    or "sem pinning a ser contornado"
+                )
             else:
                 status = "OK"
             return status, summary

@@ -1171,6 +1171,10 @@ class AntiProxyCheck:
                 bypass_skipped_reason = (
                     f"bypass: {bypass_details['error']}"
                 )
+        else:
+            bypass_skipped_reason = (
+                "nenhuma proteção de proxy/VPN identificada"
+            )
 
         status_hint: Optional[str] = None
         verdict_reason: Optional[str] = None

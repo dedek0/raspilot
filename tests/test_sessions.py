@@ -1502,3 +1502,103 @@ def test_full_stage_denied_confirmation_aborts_before_repack(
     doc = json.loads(Path(result.json_path).read_text(encoding="utf-8"))
     assert doc["metadata"]["repack"]["executed"] is False
     assert "denied" in doc["metadata"]["repack"]["reason"]
+
+
+def test_spawn_failure_is_collected_and_pipeline_continues(tmp_path, monkeypatch):
+    """Falha de spawn vira erro estruturado e não derruba os checks restantes."""
+    from checks.anti_emulator import AntiEmulatorCheck
+    from checks.anti_frida import AntiFridaCheck
+    from checks.anti_hooking import AntiHookingCheck
+    from checks.anti_proxy import AntiProxyCheck
+    from checks.anti_root import AntiRootCheck
+    from checks.anti_tampering import AntiTamperingCheck
+    from checks.ssl_pinning import SSLPinningCheck
+
+    monkeypatch.setattr(RaspilotService, "_run_stage_repack", lambda self, serial: {
+        "executed": False, "reason": "repack not executed: use --stage full",
+    })
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="basic"), store=store, device=FakeDevice()
+    )
+    svc.device_info = svc.dm.get_device_info()
+    svc.static_profile = {
+        "available": True, "engine": "asc", "apk": {"sha256": "same"},
+        "summary": {"vectors": {}}, "vectors": {}, "coverage": {},
+    }
+    svc._prepare_reporter()
+    svc.reporter.static_profile = svc.static_profile
+    def boom_spawn(*a, **k):
+        raise RuntimeError("spawn boom")
+    monkeypatch.setattr(svc.dm, "spawn_app", boom_spawn)
+    monkeypatch.setattr(
+        service_mod, "run_combined_bypass", lambda *a, **k: (None, None)
+    )
+    for cls in (
+        AntiRootCheck, AntiFridaCheck, AntiHookingCheck, AntiProxyCheck,
+        AntiTamperingCheck, SSLPinningCheck, AntiEmulatorCheck,
+    ):
+        monkeypatch.setattr(
+            cls, "run_all",
+            lambda self, *a, **k: {
+                "protection_detected": False,
+                "bypass_successful": None,
+                "bypass_skipped_reason": "sem proteção",
+            },
+        )
+    svc._run_checks()
+    assert any(item["check"] == "spawn" for item in svc.errors)
+    assert svc.reporter.results["anti_frida"]["error"]
+
+
+def test_combined_bypass_runs_with_default_auto_hook_method(
+    tmp_path, monkeypatch
+):
+    """O default hook_method=auto participa do bypass combinado."""
+    from checks.anti_emulator import AntiEmulatorCheck
+    from checks.anti_frida import AntiFridaCheck
+    from checks.anti_hooking import AntiHookingCheck
+    from checks.anti_proxy import AntiProxyCheck
+    from checks.anti_root import AntiRootCheck
+    from checks.anti_tampering import AntiTamperingCheck
+    from checks.ssl_pinning import SSLPinningCheck
+
+    calls = []
+
+    def fake_combined(*args, **kwargs):
+        calls.append(True)
+        return (None, None)
+
+    monkeypatch.setattr(service_mod, "run_combined_bypass", fake_combined)
+    monkeypatch.setattr(RaspilotService, "_run_stage_repack", lambda self, serial: {
+        "executed": False, "reason": "repack not executed: use --stage full",
+    })
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="basic", hook_method="auto"),
+        store=store,
+        device=FakeDevice(),
+    )
+    svc.device_info = svc.dm.get_device_info()
+    svc.static_profile = {
+        "available": True, "engine": "asc", "apk": {"sha256": "same"},
+        "summary": {"vectors": {}}, "vectors": {}, "coverage": {},
+    }
+    svc._prepare_reporter()
+    svc.reporter.static_profile = svc.static_profile
+    monkeypatch.setattr(svc.dm, "spawn_app", lambda *a, **k: object())
+    monkeypatch.setattr(svc.dm, "get_app_pid", lambda *a, **k: None)
+    for cls in (
+        AntiRootCheck, AntiFridaCheck, AntiHookingCheck, AntiProxyCheck,
+        AntiTamperingCheck, SSLPinningCheck, AntiEmulatorCheck,
+    ):
+        monkeypatch.setattr(
+            cls, "run_all",
+            lambda self, *a, **k: {
+                "protection_detected": False,
+                "bypass_successful": None,
+                "bypass_skipped_reason": "sem proteção",
+            },
+        )
+    svc._run_checks()
+    assert calls == [True]

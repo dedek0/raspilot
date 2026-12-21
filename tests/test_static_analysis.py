@@ -645,6 +645,7 @@ class TestAntiFridaStaticVerdict:
         assert result["vulnerable"] is None
         assert result["status_hint"] == "N/A"
         assert result["protection_detected"] is False
+        assert result["bypass_skipped_reason"]
         status, summary = Reporter._status_for("anti_frida", result)
         assert status == "N/A"
         assert summary["static_present"] is False

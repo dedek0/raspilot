@@ -2018,11 +2018,28 @@ class RaspilotService:
             check not in skip for check in ("anti_frida", "anti_hooking")
         )
         if need_combined:
-            with self.progress.status(f"Spawning {config.package}"):
-                self.session = dm.spawn_app(config.package, resume=False)
-            self.pid = dm.get_app_pid(config.package)
-            self.progress.success(f"App spawnado suspenso (pid={self.pid})")
-            reporter.run_context["target_pid"] = self.pid
+            try:
+                with self.progress.status(f"Spawning {config.package}"):
+                    self.session = dm.spawn_app(config.package, resume=False)
+                self.pid = dm.get_app_pid(config.package)
+            except Exception as exc:
+                # Falha de spawn não derruba o pipeline inteiro: fica
+                # registrada e os checks restantes ainda executam.
+                logger.warning("Falha ao spawnar o app", exc_info=True)
+                self.errors.append({
+                    "check": "spawn",
+                    "error": str(exc),
+                    "code": "check_error",
+                    "timestamp": self._now(),
+                })
+                self.session = None
+                self.pid = None
+                self.progress.warning(f"Falha ao spawnar o app: {exc}")
+            else:
+                self.progress.success(
+                    f"App spawnado suspenso (pid={self.pid})"
+                )
+                reporter.run_context["target_pid"] = self.pid
             if self.pid is not None:
                 with self.progress.status(
                     "Observando camadas em sessão única"
@@ -2068,7 +2085,7 @@ class RaspilotService:
             and "ssl_pinning" not in skip
             and config.mode != "detect"
             and not config.no_java
-            and config.hook_method == "frida"
+            and config.hook_method in ("frida", "auto")
         ):
             with self.progress.status("Executando bypass combinado"):
                 hooking_bypass, ssl_bypass = run_combined_bypass(
