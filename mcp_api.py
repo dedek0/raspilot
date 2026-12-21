@@ -46,6 +46,8 @@ from sessions import (
 
 DEFAULT_TIMEOUT = 30.0
 MAX_TIMEOUT = 6 * 3600.0
+MIN_POLL = 0.05
+MAX_POLL = 5.0
 VALID_STAGES = ("static", "basic", "full")
 VALID_MODES = ("detect", "bypass", "stealth")
 VALID_REPORT_FORMATS = ("json", "summary", "html", "paths")
@@ -153,6 +155,18 @@ def _clamp_timeout(value: Optional[float], default: float) -> float:
     if number < 0:
         raise ToolError("timeout não pode ser negativo", code="invalid_argument")
     return min(number, MAX_TIMEOUT)
+
+
+def _clamp_poll(value: Optional[float], default: float = 0.5) -> float:
+    """Limita o intervalo de polling para evitar leituras excessivas."""
+    if value is None:
+        number = default
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("poll inválido", code="invalid_argument") from exc
+    return max(MIN_POLL, min(number, MAX_POLL))
 
 
 def _require_session_id(session_id: Optional[str]) -> str:
@@ -362,6 +376,7 @@ class RaspilotTools:
     ) -> dict:
         """Aguarda a sessão terminar e devolve o status final."""
         session_id = _require_session_id(session_id)
+        poll = _clamp_poll(poll)
         limit = _clamp_timeout(
             timeout,
             self.run_timeout,
@@ -472,8 +487,8 @@ class RaspilotTools:
     ) -> dict:
         """Devolve o relatório salvo (JSON, summary, HTML ou caminhos).
 
-        Não executa o pipeline: se o relatório não existe, o cliente
-        precisa rodar ``--stage report``/``generate_report`` antes.
+        Não executa o pipeline: se o relatório não existe, use
+        ``raspilot_generate_report`` (ou ``--stage report`` na CLI) antes.
         """
         limit = _clamp_timeout(timeout, DEFAULT_TIMEOUT)
         session_id = _require_session_id(session_id)
@@ -530,6 +545,36 @@ class RaspilotTools:
             payload["html"] = content
         else:
             payload["document"] = content
+        return payload
+
+    def gerar_relatorio(
+        self,
+        session_id: str,
+        write_html: bool = True,
+        timeout: Optional[float] = None,
+    ) -> dict:
+        """Regenera JSON/HTML a partir do estado salvo, sem device."""
+        session_id = _require_session_id(session_id)
+        state = self._state(session_id)
+        config = self._config_from_state(state)
+        service = self._service(config, resume=True)
+        limit = _clamp_timeout(timeout, self.run_timeout)
+        future = self._executor.submit(
+            service.generate_report, write_html=bool(write_html)
+        )
+        try:
+            future.result(timeout=limit)
+        except FutureTimeout as exc:
+            with contextlib.suppress(Exception):
+                service.request_cancel()
+            raise ToolTimeout(
+                f"geração de relatório da sessão {session_id} excedeu "
+                f"{limit:g}s"
+            ) from exc
+        except BaseException as exc:  # noqa: BLE001 - fronteira
+            raise _to_tool_error(exc) from exc
+        payload = self.store.status_payload(service.state)
+        payload["generated"] = True
         return payload
 
     def obter_resumo(self, session_id: str) -> dict:

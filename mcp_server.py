@@ -210,7 +210,7 @@ def create_server(tools: Optional[RaspilotTools] = None) -> MCPServer:
         name="raspilot_get_report",
         description=(
             "Return a saved report: format=json|summary|html|paths. "
-            "Never runs the pipeline; use report stage/service first."
+            "Never runs the pipeline; use raspilot_generate_report first."
         ),
     )
     def get_report(
@@ -222,6 +222,25 @@ def create_server(tools: Optional[RaspilotTools] = None) -> MCPServer:
             toolset.obter_relatorio,
             session_id,
             format=format,
+            timeout=timeout,
+        )
+
+    @server.tool(
+        name="raspilot_generate_report",
+        description=(
+            "Regenerate JSON/HTML reports from saved session state without "
+            "a device. Equivalent to the CLI report stage."
+        ),
+    )
+    def generate_report(
+        session_id: str,
+        write_html: bool = True,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        return _call(
+            toolset.gerar_relatorio,
+            session_id,
+            write_html=write_html,
             timeout=timeout,
         )
 
