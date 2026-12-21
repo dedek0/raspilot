@@ -498,15 +498,21 @@ class AntiEmulatorCheck:
         found: List[str] = []
         errors: List[str] = []
         succeeded = 0
-        for path in EMULATOR_FILES:
-            res = self.dm.run_shell(f"ls {path} 2>/dev/null")
-            error = _probe_error(res)
-            if not error:
-                succeeded += 1
-                if path in res["stdout"]:
+        # Uma única invocação adb cobre todos os caminhos (evita 8
+        # round-trips seriais em adb lento).
+        command = "; ".join(
+            f"ls {path} 2>/dev/null" for path in EMULATOR_FILES
+        ) + "; true"
+        res = self.dm.run_shell(command, timeout=15)
+        error = _probe_error(res)
+        if not error:
+            succeeded += 1
+            output = res["stdout"] or ""
+            for path in EMULATOR_FILES:
+                if path in output and path not in found:
                     found.append(path)
-            else:
-                errors.append(f"{path}: {error}")
+        else:
+            errors.append(f"files: {error}")
 
         # Nomes de dispositivos de entrada de emulador. Uma sonda em
         # lote cobre todos os /sys/class/input/*/name.

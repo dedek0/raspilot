@@ -144,3 +144,17 @@ def test_partial_profile_errors_reach_vector_view_and_result():
     )
     assert res["static_errors"] == profile["errors"]
     assert res["static_analysis"]["errors"] == profile["errors"]
+
+
+def test_emulator_file_probes_are_batched():
+    dm = mock.MagicMock()
+    dm.run_shell.return_value = {
+        "ok": True, "rc": 0,
+        "stdout": "/dev/qemu_pipe\n", "stderr": "",
+    }
+    check = AntiEmulatorCheck(dm)
+    res = check.check_emulator_files()
+    assert "/dev/qemu_pipe" in res["evidence"]
+    commands = [call.args[0] for call in dm.run_shell.call_args_list]
+    assert len(commands) == 2  # arquivos em lote + input names
+    assert commands[0].count("ls ") >= 5

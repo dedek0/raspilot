@@ -1733,3 +1733,61 @@ def test_run_async_refuses_session_already_running_on_disk(tmp_path, monkeypatch
         svc.run_async()
     saved = store.load(state.session_id)
     assert saved.progress["run_id"] == "outro-run"
+
+
+def test_checks_do_not_rewrite_full_session_json_per_step(tmp_path, monkeypatch):
+    calls = {"save": 0, "progress": 0}
+    store = SessionStore(str(tmp_path / "sessions"))
+    original_save = store.save
+    original_progress = store.save_progress
+
+    def counting_save(state):
+        calls["save"] += 1
+        return original_save(state)
+
+    def counting_progress(state):
+        calls["progress"] += 1
+        return original_progress(state)
+
+    monkeypatch.setattr(store, "save", counting_save)
+    monkeypatch.setattr(store, "save_progress", counting_progress)
+
+    def checks(svc):
+        for _ in range(4):
+            svc._persist_progress("anti_root", done=False)
+            svc._persist_progress("anti_root", done=True)
+        _fake_results(svc)
+
+    monkeypatch.setattr(RaspilotService, "_run_checks", checks)
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="basic"), store=store, device=FakeDevice()
+    )
+    svc.run_dynamic()
+    # 8 updates de progresso não regravam session.json inteiro.
+    assert calls["progress"] >= 8
+    assert calls["save"] <= 4
+
+
+def test_avd_lock_is_acquired_before_boot(tmp_path, monkeypatch):
+    from avd_manager import AvdConfig
+
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="basic", avd=True),
+        store=store,
+        device=FakeDevice(),
+    )
+    cfg = AvdConfig(avd_name="test_avd", port=5554)
+    monkeypatch.setattr(AvdConfig, "load", classmethod(lambda cls, path=None: cfg))
+    started = []
+    class FakeAvd:
+        def __init__(self, config):
+            pass
+        def start(self):
+            started.append(True)
+            return "emulator-5554"
+    monkeypatch.setattr(service_mod, "AvdManager", FakeAvd)
+    with store.lock("device:emulator-5554"):
+        with pytest.raises(SessionBusy):
+            svc._activate_avd()
+    assert started == []
