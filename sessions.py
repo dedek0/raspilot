@@ -111,14 +111,19 @@ ERROR_CODES = (
 )
 
 # Ordem das etapas analíticas. Relatório não é etapa: é uma ação sobre
-# o estado já existente.
+# o estado já existente. As fases internas de detecção/bypass pertencem
+# à etapa ``basic``; ``full`` = ``basic`` + repack destrutivo.
 STAGE_ORDER = {
     "created": 0,
     "static": 1,
-    "detect": 2,
-    "bypass": 3,
-    "full": 4,
+    "basic": 2,
+    "full": 3,
 }
+LEGACY_STAGES = ("detect", "bypass")
+LEGACY_STAGE_ERROR = (
+    "sessão criada antes do redesenho de etapas (detect/bypass); "
+    "crie uma nova sessão com --stage static, basic ou full"
+)
 
 # Tradução do status do relatório para o ``outcome`` estável do status
 # MCP/CLI. Sem isso, um check reportado como SKIP apareceria como "ok"

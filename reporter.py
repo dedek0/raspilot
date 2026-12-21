@@ -767,6 +767,8 @@ class Reporter:
             metadata["session_id"] = session_id
         if self.run_context:
             metadata["run"] = self.run_context
+        if isinstance(self.run_context.get("repack"), dict):
+            metadata["repack"] = self.run_context["repack"]
 
         # Trilha de execução: o que foi tentado, o que foi encontrado e o
         # que foi reportado. A ordem acompanha o resumo, para que a
