@@ -2945,6 +2945,8 @@ class AntiHookingCheck:
                     or bypass_details.get("error")
                     or ""
                 ) or None
+        else:
+            bypass_skipped_reason = "sem proteção anti-hooking identificada"
 
         # A observação usada pelo bypass de módulo também é útil no
         # topo do resultado (antes ela só existia quando não havia

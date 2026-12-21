@@ -207,11 +207,11 @@ def test_pipeline_end_to_end(tmp_path, fast_windows, runtime_mocks, capsys):
     assert doc["summary"]["anti_root"]["status"] == "FALHOU"
     assert doc["summary"]["anti_frida"]["status"] == "FALHOU"
     assert doc["summary"]["ssl_pinning"]["status"] == "FALHOU"
-    # Cenário mockado: sem APK e sem reação do app ao ambiente emulado,
-    # o check não encontra proteção anti-emulador.
-    assert doc["summary"]["anti_emulator"]["status"] == "FALHOU"
-    assert doc["summary"]["anti_hooking"]["status"] == "FALHOU"
-    assert doc["summary"]["anti_proxy"]["status"] == "FALHOU"
+    # Sem proteção identificada nos três vetores: N/A com motivo, não
+    # "proteção resistiu" nem "bypass venceu".
+    assert doc["summary"]["anti_emulator"]["status"] == "N/A"
+    assert doc["summary"]["anti_hooking"]["status"] == "N/A"
+    assert doc["summary"]["anti_proxy"]["status"] == "N/A"
 
     html = htmls[0].read_text(encoding="utf-8")
     assert "RASPilot" in html

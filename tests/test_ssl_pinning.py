@@ -388,6 +388,8 @@ class TestRunAll:
             "evidence": [], "signal": "SIGKILL", "summary": "SIGKILL",
         }
         dm.logcat_since.return_value = [
+            "10-16 10:00:00.000 42 42 E com.app: "
+            "CertificatePinner: pinning failed (certificate pinning violation)",
             "10-16 10:00:00.000 42 42 I ActivityManager: "
             "Process com.app (pid 42) has died",
         ]
@@ -397,6 +399,31 @@ class TestRunAll:
         assert res["pinning_detected"] is True
         assert res["bypass_successful"] is False
         assert res["bypass_details"]["blocked"] is True
+
+    def test_death_by_other_vector_is_not_credited_to_pinning(
+        self, tmp_path
+    ):
+        """Morte com log de root/tamper não vira 'pinning resistiu'."""
+        apk = _make_apk(str(tmp_path / "ok.apk"), {
+            "classes.dex": b"okhttp3/CertificatePinner\x00",
+        })
+        dm = mock.MagicMock()
+        dm.spawn_app.return_value = TestAttemptBypass._FakeSession([])
+        dm.last_spawn_pid = 42
+        dm.is_app_alive.return_value = False
+        dm.capture_death_cause.return_value = {
+            "evidence": [], "signal": "SIGKILL", "summary": "SIGKILL",
+        }
+        dm.logcat_since.return_value = [
+            "10-16 10:00:00.000 42 42 E com.app: root detected, tamper detected",
+            "10-16 10:00:00.000 42 42 I ActivityManager: "
+            "Process com.app (pid 42) has died",
+        ]
+        dm.baseline = {"available": True, "alive_at_end": True}
+        with mock.patch("checks.ssl_pinning.OBSERVATION_POLL_INTERVAL", 0.0):
+            res = SSLPinningCheck(dm).run_all("com.app", apk_path=apk)
+        assert res["bypass_details"]["blocked"] is False
+        assert res["bypass_successful"] is None
 
 
 class TestReliability:

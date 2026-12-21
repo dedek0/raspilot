@@ -821,8 +821,8 @@ class TestBypassPhase:
         assert result["success"] is None
         assert "não exercitado" in result["skipped_reason"]
 
-    def test_installed_hook_echo_is_evidence(self):
-        """Eco de hook instalado é evidência suficiente (sem stealth list)."""
+    def test_installed_hook_echo_is_not_evidence(self):
+        """Self-report de hook instalado sozinho não vence o bypass."""
         dm = mock.MagicMock()
         dm.logcat_mark = None
         dm.last_spawn_package = "com.example.app"
@@ -843,7 +843,8 @@ class TestBypassPhase:
         ), mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0), \
              mock.patch("checks.anti_frida.POST_WINDOW_RECHECK_SECONDS", 0.0):
             result = check.attempt_bypass("com.example.app", window=1)
-        assert result["success"] is True
+        assert result["success"] is None
+        assert "não exercitado" in result["skipped_reason"]
 
     def test_script_errors_downgrade_bypass(self):
         """Erros de script impedem afirmar que a evasão venceu."""
@@ -973,9 +974,13 @@ class TestBypassPhase:
         assert 3.0 <= POST_WINDOW_RECHECK_SECONDS <= 5.0
         assert 0.0 < PRE_RESUME_JAVA_TIMEOUT <= 5.0
 
-    def test_death_during_bypass_is_resistance(self):
+    def test_death_during_bypass_is_resistance_when_attributed(self):
         dm = mock.MagicMock()
-        dm.logcat_mark = None
+        dm.logcat_mark.return_value = 0
+        dm.logcat_since.return_value = [
+            "10-16 10:00:00.000 321 321 E com.example.app: "
+            "module libfrida-agent.so loaded",
+        ]
         dm.last_spawn_package = "com.example.app"
         dm.last_spawn_pid = 321
         dm.is_app_alive.return_value = False
@@ -985,3 +990,17 @@ class TestBypassPhase:
             result = check.attempt_bypass("com.example.app", window=1)
         assert result["success"] is False
         assert "resistiu" in result["details"]
+
+    def test_death_without_rasp_attribution_is_inconclusive(self):
+        """Morte sem categoria/atribuição RASP não vira 'proteção resistiu'."""
+        dm = mock.MagicMock()
+        dm.logcat_mark = None
+        dm.last_spawn_package = "com.example.app"
+        dm.last_spawn_pid = 321
+        dm.is_app_alive.return_value = False
+        check = AntiFridaCheck(dm, mode="bypass", no_java=True)
+        with mock.patch("checks.anti_frida.load_stealth", return_value=[]), \
+             mock.patch("checks.anti_frida.OBSERVATION_POLL_INTERVAL", 0.0):
+            result = check.attempt_bypass("com.example.app", window=1)
+        assert result["success"] is None
+        assert "inconclusivo" in result["details"]

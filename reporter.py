@@ -594,7 +594,11 @@ class Reporter:
                     "o app bloqueou a auditoria durante o bypass"
                 )
             if not protected:
-                status = "FALHOU"  # app sem proteção
+                status = "N/A"  # app sem proteção não tem bypass a avaliar
+                summary["skip_reason"] = (
+                    result.get("bypass_skipped_reason")
+                    or "sem proteção a ser contornada"
+                )
             elif bypass is True:
                 status = "FALHOU"  # proteção existe, mas o bypass venceu
             elif bypass is False:
@@ -646,7 +650,11 @@ class Reporter:
                     "o app bloqueou a auditoria durante o bypass"
                 )
             if not protected:
-                status = "FALHOU"
+                status = "N/A"
+                summary["skip_reason"] = (
+                    result.get("bypass_skipped_reason")
+                    or "sem proteção a ser contornada"
+                )
             elif bypass is True:
                 status = "FALHOU"  # proteção existe, mas o bypass venceu
             elif bypass is False:

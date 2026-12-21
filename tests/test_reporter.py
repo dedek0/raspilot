@@ -202,10 +202,12 @@ class TestGenerateJson:
         assert summary["anti_frida"]["status"] == "OK"
 
     def test_status_anti_emulator(self):
-        """Sem proteção => FALHOU; proteção que resiste => OK."""
+        """Sem proteção => N/A com motivo; proteção que resiste => OK."""
         rep = Reporter(device_info=DEVICE, package_name="pkg")
         rep.collect("anti_emulator", {"protection_detected": False})
-        assert rep.generate_json()["summary"]["anti_emulator"]["status"] == "FALHOU"
+        summary = rep.generate_json()["summary"]["anti_emulator"]
+        assert summary["status"] == "N/A"
+        assert summary["skip_reason"]
 
         rep2 = Reporter(device_info=DEVICE, package_name="pkg")
         rep2.collect("anti_emulator", {
@@ -257,12 +259,14 @@ class TestGenerateJson:
         assert rep.generate_json()["summary"]["ssl_pinning"]["status"] == "N/A"
 
     def test_status_anti_hooking(self):
-        """Regras do anti_hooking: sem proteção/bypassou => FALHOU; resistiu => OK."""
+        """Sem proteção => N/A; bypassou => FALHOU; resistiu => OK."""
         rep = Reporter(device_info=DEVICE, package_name="pkg")
         rep.collect("anti_hooking", {
             "protection_detected": False, "bypass_successful": None,
         })
-        assert rep.generate_json()["summary"]["anti_hooking"]["status"] == "FALHOU"
+        summary = rep.generate_json()["summary"]["anti_hooking"]
+        assert summary["status"] == "N/A"
+        assert summary["skip_reason"]
 
         rep2 = Reporter(device_info=DEVICE, package_name="pkg")
         rep2.collect("anti_hooking", {

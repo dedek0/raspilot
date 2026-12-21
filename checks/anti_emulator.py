@@ -236,6 +236,22 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _emulator_channel_key(method: str, detail: str) -> tuple:
+    """Chave normalizada para deduplicar canais expostos/mascarados."""
+    method_l = str(method or "").lower()
+    aliases = {
+        "os.stat": "stat",
+        "os.lstat": "lstat",
+        "os.open": "open",
+        "os.access": "access",
+    }
+    base = aliases.get(method_l, method_l)
+    if base.startswith("native."):
+        base = base[len("native."):]
+    path = str(detail or "").split(" -> ", 1)[0].strip()
+    return (base, path)
+
+
 class AntiEmulatorCheck:
     """Detecta proteção anti-emulador do app e testa o bypass."""
 
@@ -1400,6 +1416,9 @@ class AntiEmulatorCheck:
         logs: List[str] = []
         masked_channels: List[str] = []
         exposed_channels: List[str] = []
+        secondary_channels: List[str] = []
+        masked_keys: set = set()
+        exposed_keys: List[tuple] = []
         spoofed_channels: List[str] = []
         session = None
         script = None
@@ -1425,12 +1444,19 @@ class AntiEmulatorCheck:
                         if entry not in spoofed_channels:
                             spoofed_channels.append(entry)
                         return
+                    channel = str(payload.get("channel") or "decisive")
+                    key = _emulator_channel_key(method, detail)
                     if payload.get("masked"):
                         if entry not in masked_channels:
                             masked_channels.append(entry)
+                        masked_keys.add(key)
                     else:
-                        if entry not in exposed_channels:
+                        if channel == "secondary":
+                            if entry not in secondary_channels:
+                                secondary_channels.append(entry)
+                        elif entry not in exposed_channels:
                             exposed_channels.append(entry)
+                            exposed_keys.append((entry, key))
                         if method.startswith("verdict:"):
                             if entry not in signals:
                                 signals.append(entry)
@@ -1581,6 +1607,14 @@ class AntiEmulatorCheck:
         # bypass foi exercitado e ao menos um evento ``mask`` real
         # comprovou a ocultação. Consulta observada (``observe``) não é
         # máscara; o self-report do spoof ("valor trocado") também não.
+        # Acesso que acabou mascarado por outro hook (ex: Java Os.stat
+        # reporta masked=false e o hook nativo de stat mascara o mesmo
+        # path) não é canal exposto; canais secundários não derrotam o
+        # bypass.
+        exposed_channels = [
+            entry for entry, key in exposed_keys
+            if key not in masked_keys
+        ]
         exercised = bool(masked_channels) or bool(exposed_channels)
         success: Optional[bool] = None
         inconclusive = False
@@ -1656,6 +1690,7 @@ class AntiEmulatorCheck:
             "bypass_logs": logs,
             "masked_channels": masked_channels,
             "exposed_channels": exposed_channels,
+            "secondary_channels": secondary_channels,
             "spoofed_values": spoofed_channels,
             "detection_signals": signals,
             "app_alive_at_end": alive,
@@ -2392,6 +2427,10 @@ class AntiEmulatorCheck:
                     )
                 else:
                     bypass_successful = success
+        else:
+            bypass_skipped_reason = (
+                "nenhuma proteção anti-emulador identificada"
+            )
 
         result: dict = {
             "protection_detected": protection_detected,

@@ -649,7 +649,11 @@ class SSLPinningCheck:
             logger.warning("Bypass SSL falhou", exc_info=True)
             pid = locals().get("pid") or self.dm.last_spawn_pid
             logcat = analyze_since(self.dm, logcat_mark, package_name, pid)
-            failure = classify_failure(logcat, getattr(self.dm, "baseline", None))
+            failure = classify_failure(
+                logcat,
+                getattr(self.dm, "baseline", None),
+                allowed_categories=("tls",),
+            )
             app_alive: Optional[bool] = None
             death_cause = None
             if pid is not None:
@@ -827,7 +831,9 @@ class SSLPinningCheck:
             evidence_strength = "none"
 
         failure = classify_failure(
-            logcat, getattr(self.dm, "baseline", None)
+            logcat,
+            getattr(self.dm, "baseline", None),
+            allowed_categories=("tls",),
         )
         death_kind = str(failure.get("kind", "unknown"))
         instrumentation_death = _is_instrumentation_death(logcat, failure)

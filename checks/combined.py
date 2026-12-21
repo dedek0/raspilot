@@ -855,6 +855,7 @@ def run_combined_bypass(
     neutralized_actions: List[str] = []
     ssl_logs: List[str] = []
     hosts: List[str] = []
+    pin_hosts: List[str] = []
     java_ready = threading.Event()
     hook_java_error: Optional[str] = None
     boot_java_error: Optional[str] = None
@@ -911,6 +912,13 @@ def run_combined_bypass(
                 return
             if ptype == "ssl-bypass-host":
                 host = payload.get("host", "")
+                if host and host not in hosts:
+                    hosts.append(host)
+                return
+            if ptype == "ssl-bypass-pin":
+                host = payload.get("host", "")
+                if host and host not in pin_hosts:
+                    pin_hosts.append(host)
                 if host and host not in hosts:
                     hosts.append(host)
                 return
@@ -1173,7 +1181,7 @@ def run_combined_bypass(
     if hook_error is None and combined_error and not (not alive and is_rasp):
         hook_error = combined_error
 
-    ssl_success = bool(hosts) and alive
+    ssl_success = bool(pin_hosts) and alive
     ssl_error: Optional[str] = None
     if alive and ssl_java_error and not hosts:
         ssl_success = False
@@ -1216,9 +1224,14 @@ def run_combined_bypass(
         "success": ssl_success,
         "blocked": bool(not alive and is_rasp),
         "intercepted_hosts": hosts,
+        "tls_host_seen": list(hosts),
+        "pin_bypassed": list(pin_hosts),
         "bypass_logs": ssl_logs,
         "effective_logs": ssl_effective,
-        "evidence_strength": "host" if hosts else ("config_only" if ssl_effective else "none"),
+        "evidence_strength": (
+            "pin" if pin_hosts
+            else ("tls_only" if hosts else ("config_only" if ssl_effective else "none"))
+        ),
         "app_alive_at_end": alive,
         "death_cause": death_cause,
         "logcat": logcat,

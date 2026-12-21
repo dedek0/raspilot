@@ -892,7 +892,7 @@ function hookOsFileApis() {
                         // há retorno booleano seguro para falsear. A
                         // consulta é registrada e os hooks nativos de
                         // stat/lstat/__statx fazem a ocultação real.
-                        report('decisive', 'Os.stat', text, false);
+                        report('decisive', 'Os.stat', text, IS_MASK);
                     }
                 } catch (e) { /* best-effort */ }
                 return origStat.call(this, path, stat);
@@ -907,7 +907,7 @@ function hookOsFileApis() {
                 try {
                     var text = '' + path;
                     if (isEmulatorFile(text)) {
-                        report('decisive', 'Os.lstat', text, false);
+                        report('decisive', 'Os.lstat', text, IS_MASK);
                     }
                 } catch (e) { /* best-effort */ }
                 return origLstat.call(this, path, stat);
@@ -924,7 +924,7 @@ function hookOsFileApis() {
                     if (isEmulatorFile(text)) {
                         // Os.open devolve FileDescriptor; a ocultação
                         // real fica com os hooks nativos de open/openat.
-                        report('decisive', 'Os.open', text, false);
+                        report('decisive', 'Os.open', text, IS_MASK);
                     }
                 } catch (e) { /* best-effort */ }
                 var args = Array.prototype.slice.call(arguments);

@@ -1514,8 +1514,20 @@ class AntiRootCheck:
                 verdict_reason = (
                     bypass_skipped_reason or "bypass de root não avaliado"
                 )
+            elif static_view is not None and protection_detected is False:
+                status_hint = "N/A"
+                verdict_reason = (
+                    bypass_skipped_reason
+                    or "nenhuma detecção de root identificada no app"
+                )
         elif static_view is not None:
             protection_detected = static_present
+            if not protection_detected:
+                bypass_skipped_reason = (
+                    "nenhuma detecção de root identificada no app"
+                )
+                status_hint = "N/A"
+                verdict_reason = bypass_skipped_reason
 
         result = {
             "is_rooted": is_rooted,
