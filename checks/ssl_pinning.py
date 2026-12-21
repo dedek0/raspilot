@@ -351,6 +351,9 @@ class SSLPinningCheck:
             "__RASPILOT_FRIDA_PORT_HEX__": f"{port:04X}",
             "__RASPILOT_JAVA_ONLY__": "true" if java_only else "false",
             "__RASPILOT_PACKAGE_NAME__": getattr(self.dm, "last_spawn_package", None) or "",
+            "__RASPILOT_STRONG_PIN__": (
+                "true" if getattr(self, "_strong_pin_static", False) else "false"
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -898,6 +901,7 @@ class SSLPinningCheck:
         static_eval = _interpret_static_pinning(static_view, detection)
         detected = bool(static_eval.get("detected"))
         weak_static = bool(static_eval.get("weak"))
+        self._strong_pin_static = bool(static_eval.get("strong"))
 
         # Falha ao obter/analisar o APK é inconclusiva, não "sem pinning".
         if detection.get("error"):

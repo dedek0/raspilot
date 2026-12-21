@@ -97,10 +97,22 @@ def _iife(source: str) -> str:
     return "(function(){\n" + source + "\n})();\n"
 
 
+def _strong_pin_from_profile(static_profile: Optional[dict]) -> bool:
+    try:
+        from checks.ssl_pinning import _interpret_static_pinning
+        view = vector_view(static_profile, "pinning")
+        if not isinstance(view, dict):
+            return False
+        return bool(_interpret_static_pinning(view, {}).get("strong"))
+    except Exception:
+        return False
+
+
 def _replacements(
     dm: "DeviceManager",
     java_only: bool,
     package_name: str = "",
+    static_profile: Optional[dict] = None,
 ) -> Dict[str, str]:
     """Placeholders comuns aos dois scripts."""
     value = getattr(dm, "frida_port", None)
@@ -110,6 +122,9 @@ def _replacements(
         "__RASPILOT_FRIDA_PORT_HEX__": f"{port:04X}",
         "__RASPILOT_JAVA_ONLY__": "true" if java_only else "false",
         "__RASPILOT_PACKAGE_NAME__": package_name or "",
+        "__RASPILOT_STRONG_PIN__": (
+            "true" if _strong_pin_from_profile(static_profile) else "false"
+        ),
     }
 
 
@@ -974,7 +989,8 @@ def run_combined_bypass(
                 session,
                 on_message=on_message,
                 replacements=_replacements(
-                    dm, java_only=False, package_name=package_name
+                    dm, java_only=False, package_name=package_name,
+                    static_profile=static_profile,
                 ),
                 include_proc_filter=True,
             )
@@ -986,21 +1002,24 @@ def run_combined_bypass(
                 session,
                 on_message=on_message,
                 replacements=_replacements(
-                    dm, java_only=False, package_name=package_name
+                    dm, java_only=False, package_name=package_name,
+                    static_profile=static_profile,
                 ),
                 include_proc_filter=True,
             )
         native_hook = load_script_file(
             session, HOOK_BYPASS_SCRIPT, on_message=on_message,
             replacements=_replacements(
-                    dm, java_only=False, package_name=package_name
+                    dm, java_only=False, package_name=package_name,
+                    static_profile=static_profile,
                 ),
             with_java_bridge=False, load_timeout=5.0,
         )
         native_ssl = load_script_file(
             session, SSL_BYPASS_SCRIPT, on_message=on_message,
             replacements=_replacements(
-                    dm, java_only=False, package_name=package_name
+                    dm, java_only=False, package_name=package_name,
+                    static_profile=static_profile,
                 ),
             with_java_bridge=False, load_timeout=5.0,
         )
@@ -1009,7 +1028,8 @@ def run_combined_bypass(
             proc_script = load_script_file(
                 session, PROC_FILTER_SCRIPT, on_message=on_message,
                 replacements=_replacements(
-                    dm, java_only=False, package_name=package_name
+                    dm, java_only=False, package_name=package_name,
+                    static_profile=static_profile,
                 ),
                 with_java_bridge=False, load_timeout=3.0,
             )
@@ -1022,7 +1042,8 @@ def run_combined_bypass(
                 boot_java = load_script_file(
                     session, HOOK_BYPASS_SCRIPT, on_message=on_message,
                     replacements=_replacements(
-                        dm, java_only=True, package_name=package_name
+                        dm, java_only=True, package_name=package_name,
+                        static_profile=static_profile,
                     ),
                     with_java_bridge=True,
                     name="raspilot-combined-bypass-boot",
@@ -1066,7 +1087,8 @@ def run_combined_bypass(
                     name="raspilot-combined-bypass-java",
                     replacements={
                         **_replacements(
-                    dm, java_only=True, package_name=package_name
+                    dm, java_only=True, package_name=package_name,
+                    static_profile=static_profile,
                 ),
                         **_verdict_replacements(static_profile),
                     },

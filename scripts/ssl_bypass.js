@@ -30,6 +30,9 @@
 
 'use strict';
 
+var RASPILOT_STRONG_PIN = (typeof __RASPILOT_STRONG_PIN__ !== 'undefined')
+    ? !!__RASPILOT_STRONG_PIN__ : false;
+
 // true = apenas hooks Java (após resume); false = apenas nativos
 // (antes do resume, sem bridge Java).
 var RASPILOT_JAVA_ONLY = (typeof __RASPILOT_JAVA_ONLY__ !== 'undefined')
@@ -226,15 +229,16 @@ function hookAllOverloads(cls, methodName, impl) {
                 var isVoid = ov.returnType === 'V' || ov.returnType === 'void';
                 ov.implementation = function () {
                     var args = Array.prototype.slice.call(arguments);
+                    var receiver = this;
                     if (isVoid) {
                         // Método sem retorno: o valor devolvido é
                         // descartado pela ponte, e devolver a cadeia
                         // seria um descompasso entre o que o método
                         // promete e o que entrega.
-                        impl(args);
+                        impl(args, receiver);
                         return undefined;
                     }
-                    var out = impl(args);
+                    var out = impl(args, receiver);
                     if (wantsList) {
                         var list = (out !== null && out !== undefined &&
                             typeof out.add === 'function') ? out : chainToList(args[0]);
@@ -612,6 +616,45 @@ function hookPlatformHostnameVerifiers() {
     });
 }
 
+function javaListSize(value) {
+    if (value === null || value === undefined) { return 0; }
+    try {
+        if (typeof value.size === 'function') { return Number(value.size()); }
+    } catch (e) { /* não é List */ }
+    try {
+        if (typeof value.length === 'number') { return value.length; }
+    } catch (e) { /* sem length */ }
+    try {
+        if (typeof value.isEmpty === 'function') {
+            return value.isEmpty() ? 0 : 1;
+        }
+    } catch (e) { /* sem isEmpty */ }
+    return 0;
+}
+
+function certificatePinnerHasPins(pinner, host) {
+    if (!pinner) { return false; }
+    try {
+        if (typeof pinner.findMatchingPins === 'function') {
+            if (javaListSize(pinner.findMatchingPins(host)) > 0) {
+                return true;
+            }
+        }
+    } catch (e) { /* método interno indisponível */ }
+    var candidates = [];
+    try { candidates.push(pinner.pins); } catch (e) { /* sem campo */ }
+    try { candidates.push(pinner.getPins()); } catch (e) { /* sem getter */ }
+    try {
+        if (pinner.pins && pinner.pins.value !== undefined) {
+            candidates.push(pinner.pins.value);
+        }
+    } catch (e) { /* sem Field */ }
+    for (var i = 0; i < candidates.length; i++) {
+        if (javaListSize(candidates[i]) > 0) { return true; }
+    }
+    return false;
+}
+
 function hookOkHttpOnce(attempt) {
     if (!okhttpState.check) {
         var CertificatePinner = useClassAnywhere('okhttp3.CertificatePinner');
@@ -620,11 +663,16 @@ function hookOkHttpOnce(attempt) {
             // (List, array ou varargs) e hookar só uma delas deixa o
             // caminho real de pé.
             var n = hookAllOverloads(
-                CertificatePinner, 'check', function (args) {
+                CertificatePinner, 'check', function (args, self) {
                     var host = '';
                     try { host = '' + args[0]; } catch (e) { }
-                    markPinHost(host, 'okhttp-certificate-pinner');
-                    log('OkHttp CertificatePinner.check bypass (' + host + ')');
+                    if (certificatePinnerHasPins(self, host)) {
+                        markPinHost(host, 'okhttp-certificate-pinner');
+                        log('OkHttp CertificatePinner.check bypass (' + host + ')');
+                    } else {
+                        logOnce('okhttp.check.nopins',
+                            'OkHttp CertificatePinner.check sem pinos configurados');
+                    }
                 }
             );
             if (n > 0) {
@@ -643,8 +691,13 @@ function hookOkHttpOnce(attempt) {
             try {
                 // OkHttp 4 (Kotlin): check$okhttp com Function0.
                 Pinner4['check$okhttp'].implementation = function (host, cleanedChain, closure) {
-                    markPinHost(host, 'okhttp-certificate-pinner');
-                    log('OkHttp CertificatePinner.check$okhttp bypass (' + host + ')');
+                    if (certificatePinnerHasPins(this, host)) {
+                        markPinHost(host, 'okhttp-certificate-pinner');
+                        log('OkHttp CertificatePinner.check$okhttp bypass (' + host + ')');
+                    } else {
+                        logOnce('okhttp.check.nopins',
+                            'OkHttp CertificatePinner.check$okhttp sem pinos configurados');
+                    }
                     return;
                 };
                 okhttpState.checkVar = true;
@@ -744,19 +797,73 @@ function scheduleOkHttpRetries() {
 // ----------------------------------------------------------------------
 // 5) NetworkSecurityConfig (Android 7+)
 // ----------------------------------------------------------------------
+function pinSetHasPins(pinSet) {
+    if (pinSet === null || pinSet === undefined) { return false; }
+    try {
+        if (typeof pinSet.getPinCount === 'function') {
+            return Number(pinSet.getPinCount()) > 0;
+        }
+    } catch (e) { /* sem getPinCount */ }
+    try {
+        if (typeof pinSet.size === 'function') {
+            return Number(pinSet.size()) > 0;
+        }
+    } catch (e) { /* sem size */ }
+    try {
+        if (typeof pinSet.isEmpty === 'function') {
+            return !pinSet.isEmpty();
+        }
+    } catch (e) { /* sem isEmpty */ }
+    return false;
+}
+
+function nscManagerHasPins(manager) {
+    if (!manager) { return false; }
+    var configs = [];
+    var fieldNames = ['mConfig', 'config', 'mDefaultManifestConfig'];
+    for (var i = 0; i < fieldNames.length; i++) {
+        try {
+            var field = manager[fieldNames[i]];
+            if (field !== undefined && field !== null) {
+                configs.push(field.value !== undefined ? field.value : field);
+            }
+        } catch (e) { /* campo ausente */ }
+    }
+    for (var j = 0; j < configs.length; j++) {
+        var cfg = configs[j];
+        if (!cfg) { continue; }
+        try {
+            if (pinSetHasPins(cfg.getPins())) { return true; }
+        } catch (e) { /* método ausente */ }
+        try {
+            if (cfg.mPins && pinSetHasPins(cfg.mPins.value)) { return true; }
+        } catch (e) { /* campo ausente */ }
+        try {
+            if (pinSetHasPins(cfg.pins)) { return true; }
+        } catch (e) { /* campo ausente */ }
+    }
+    return false;
+}
+
 function hookNetworkSecurityConfig() {
     // Todos os overloads: a mesma assinatura aparece em variantes que
     // devolvem a cadeia e variantes void, e a variante com o host
     // explícito só existe em versões mais novas do Android.
     try {
         var NSTM = Java.use('android.security.net.config.NetworkSecurityTrustManager');
-        var n = hookAllOverloads(NSTM, 'checkServerTrusted', function (args) {
+        var n = hookAllOverloads(NSTM, 'checkServerTrusted', function (args, self) {
             var authType = '';
             try { authType = '' + args[1]; } catch (e) { }
             var host = hostFromChainArgs(args);
-            markTlsHost(host);
-            log('NetworkSecurityTrustManager.checkServerTrusted bypass (' +
-                (host || 'authType=' + authType) + ')');
+            if (nscManagerHasPins(self)) {
+                markPinHost(host || 'nsc-pin-set', 'nsc-pin-set');
+                log('NetworkSecurityTrustManager.checkServerTrusted pin-set bypass (' +
+                    (host || '?') + ')');
+            } else {
+                markTlsHost(host);
+                log('NetworkSecurityTrustManager.checkServerTrusted bypass (' +
+                    (host || 'authType=' + authType) + ')');
+            }
             return chainToList(args[0]);
         });
         log('NetworkSecurityTrustManager hookado (' + n + ' overloads)');
@@ -781,70 +888,15 @@ function hookNetworkSecurityConfig() {
     }
 }
 
-// Caminho <pin-set> do Network Security Config. O hook do TrustManager
-// acima é genérico (roda em qualquer app com NSC); só o uso efetivo de
-// um PinSet é evidência pin-específica.
+// Caminho <pin-set> do Network Security Config. A classificação real é
+// feita em NetworkSecurityTrustManager.checkServerTrusted usando
+// NetworkSecurityConfig.getPins(); os métodos hipotéticos antigos
+// métodos hipotéticos antigos não existem no AOSP e foram removidos.
 var nscPinSetState = { done: false };
 
 function hookNscPinSet() {
-    if (nscPinSetState.done) { return; }
-    var hooked = false;
-    try {
-        var NSC = useClassAnywhere('android.security.net.config.NetworkSecurityConfig');
-        if (NSC !== null && NSC.getPinSetForHostname !== undefined) {
-            var method = NSC.getPinSetForHostname;
-            var overloads = method.overloads || [method];
-            for (var i = 0; i < overloads.length; i++) {
-                (function (ov) {
-                    ov.implementation = function (hostname) {
-                        var out = this.getPinSetForHostname(hostname);
-                        try {
-                            if (out !== null && out !== undefined) {
-                                markPinHost(hostname, 'nsc-pin-set');
-                                log('NetworkSecurityConfig.getPinSetForHostname -> pin-set (' +
-                                    (hostname || '?') + ')');
-                            }
-                        } catch (e) { /* best-effort */ }
-                        return out;
-                    };
-                })(overloads[i]);
-            }
-            hooked = true;
-            log('NetworkSecurityConfig.getPinSetForHostname hookado');
-        }
-    } catch (e) {
-        log('NetworkSecurityConfig pin-set indisponível: ' + e);
-    }
-
-    try {
-        var PinSet = useClassAnywhere('android.security.net.config.PinSet');
-        if (PinSet !== null) {
-            var boolMethods = ['check', 'contains', 'matches', 'isPinSetForHostname'];
-            boolMethods.forEach(function (name) {
-                if (typeof PinSet[name] === 'undefined') { return; }
-                try {
-                    var n = hookAllOverloads(PinSet, name, function (args) {
-                        var host = '';
-                        try { host = '' + args[0]; } catch (e) { }
-                        markPinHost(host, 'nsc-pin-set');
-                        log('NSC PinSet.' + name + ' bypass (' +
-                            (host || '?') + ')');
-                        return true;
-                    });
-                    if (n > 0) {
-                        hooked = true;
-                        log('NSC PinSet.' + name + ' hookado (' + n +
-                            ' overloads)');
-                    }
-                } catch (e) { /* método ausente */ }
-            });
-        }
-    } catch (e) { /* classe ausente */ }
-
-    nscPinSetState.done = hooked;
-    if (!hooked) {
-        log('NSC pin-set: classe não detectável (cobertura parcial via NetworkSecurityTrustManager)');
-    }
+    nscPinSetState.done = true;
+    log('NSC pin-set classificado via NetworkSecurityTrustManager + getPins()');
 }
 
 // ----------------------------------------------------------------------
@@ -1188,10 +1240,17 @@ function hookNativeSsl() {
                             var callback = new NativeCallback(function (ssl, outAlert) {
                                 try {
                                     var host = hostFromSsl(lib, ssl);
-                                    markPinHost(host, 'native-custom-verify');
-                                    logOnce(lib + '.custom_verify',
-                                        lib + ': SSL_CTX_set_custom_verify interceptado' +
-                                        (host ? ' (' + host + ')' : ''));
+                                    if (RASPILOT_STRONG_PIN) {
+                                        markPinHost(host, 'native-custom-verify');
+                                        logOnce(lib + '.custom_verify',
+                                            lib + ': SSL_CTX_set_custom_verify interceptado' +
+                                            (host ? ' (' + host + ')' : ''));
+                                    } else {
+                                        markTlsHost(host);
+                                        logOnce(lib + '.custom_verify.generic',
+                                            lib + ': verificação TLS nativa neutralizada' +
+                                            (host ? ' (' + host + ')' : ''));
+                                    }
                                 } catch (e) { /* best-effort */ }
                                 return 0; // ssl_verify_ok
                             }, 'int', ['pointer', 'pointer']);
@@ -1211,6 +1270,44 @@ function hookNativeSsl() {
                 log(lib + ': SSL_CTX_set_custom_verify hookado');
             }
         } catch (e) { /* lib sem o export */ }
+
+        // SSL_set_custom_verify (BoringSSL): variante por SSL usada por
+        // Chromium/Cronet. Substitui o callback pelo retorno X509_V_OK.
+        try {
+            var setCustomVerify = raspilotFindExport(lib, 'SSL_set_custom_verify');
+            if (setCustomVerify !== null && !hookedAddresses[setCustomVerify]) {
+                hookedAddresses[setCustomVerify] = true;
+                Interceptor.attach(setCustomVerify, {
+                    onEnter: function (args) {
+                        try {
+                            args[1] = ptr(0); // SSL_VERIFY_NONE
+                            var callback = new NativeCallback(function (ssl, outAlert) {
+                                try {
+                                    var host = hostFromSsl(lib, ssl);
+                                    if (RASPILOT_STRONG_PIN) {
+                                        markPinHost(host, 'native-custom-verify');
+                                        logOnce(lib + '.ssl_set_custom_verify',
+                                            lib + ': SSL_set_custom_verify interceptado' +
+                                            (host ? ' (' + host + ')' : ''));
+                                    } else {
+                                        markTlsHost(host);
+                                        logOnce(lib + '.ssl_set_custom_verify.generic',
+                                            lib + ': verificação TLS nativa neutralizada' +
+                                            (host ? ' (' + host + ')' : ''));
+                                    }
+                                } catch (e) { /* best-effort */ }
+                                return 0; // ssl_verify_ok
+                            }, 'int', ['pointer', 'pointer']);
+                            args[2] = callback;
+                            nativeCallbacks.push(callback);
+                        } catch (e) {
+                            log(lib + ': SSL_set_custom_verify hook falhou: ' + e);
+                        }
+                    }
+                });
+                log(lib + ': SSL_set_custom_verify hookado');
+            }
+        } catch (e) { /* sem export */ }
 
         // SSL_set_tlsext_host_name: registra o SNI por conexão para que
         // os hooks de verificação consigam atribuir o host mesmo quando
