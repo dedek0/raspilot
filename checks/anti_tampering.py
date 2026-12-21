@@ -191,6 +191,11 @@ class AntiTamperingCheck:
                 "probe_capability": capability,
                 "coverage_gaps": list(coverage.get("possible_gaps") or []),
                 "asc": view,
+                "limitations": [
+                    "apps que leem a própria assinatura por motivo legítimo "
+                    "(ex: Facebook SDK/AppAuth) podem aparecer como "
+                    "anti-tampering; a sonda diferencial mantém o veredito honesto"
+                ],
                 "details": (
                     "referências de integridade/tampering no APK"
                     if effective

@@ -73,6 +73,10 @@ FRIDA_THREAD_WEAK_NAMES = ("gmain",)
 FRIDA_WEAK_METHODS = (
     "native_fd_symlink_scan",
     "native_dl_iterate_phdr",
+    "native_dir_scan",
+    # TracerPid é sinal anti-debug (outro vetor), não anti-Frida.
+    "native_read_tracerpid",
+    "native_pread_tracerpid",
 )
 
 # Strings que um app anti-frida costuma procurar.
@@ -411,13 +415,20 @@ function recordMapsSample(channel, buffer, size) {
     var marker = bufferHasFridaSample(buffer, size);
     state.seen = true;
     state.marker = state.marker || marker;
+    state.ranges = state.ranges || {};
+    var text = '';
+    try { text = buffer.readUtf8String(Math.min(size, 8192)) || ''; }
+    catch (e) { text = ''; }
+    try {
+        var ranges = text.match(/[0-9a-f]+-[0-9a-f]+/g) || [];
+        for (var ri = 0; ri < ranges.length; ri++) {
+            state.ranges[ranges[ri]] = true;
+        }
+    } catch (e) { /* best-effort */ }
     MAPS_READ_SEEN = true;
 
     if (marker && !MAPS_CONTENT_REPORTED) {
         MAPS_CONTENT_REPORTED = true;
-        var text = '';
-        try { text = buffer.readUtf8String(Math.min(size, 8192)) || ''; }
-        catch (e) { text = ''; }
         reportDetection('native_maps_content',
             'conteúdo de /proc/self/maps contém artefato de instrumentação');
         if (hasRwxAnonymousRegion(text)) {
@@ -426,7 +437,16 @@ function recordMapsSample(channel, buffer, size) {
         }
     }
 
-    if (!DUAL_READ_REPORTED && MAPS_STREAM.seen && MAPS_POSITIONAL.seen &&
+    var commonRange = false;
+    if (MAPS_STREAM.seen && MAPS_POSITIONAL.seen) {
+        for (var key in MAPS_STREAM.ranges) {
+            if (MAPS_POSITIONAL.ranges[key]) {
+                commonRange = true;
+                break;
+            }
+        }
+    }
+    if (!DUAL_READ_REPORTED && commonRange &&
             MAPS_STREAM.marker !== MAPS_POSITIONAL.marker) {
         DUAL_READ_REPORTED = true;
         reportDetection('native_dual_read_maps',
@@ -434,7 +454,7 @@ function recordMapsSample(channel, buffer, size) {
             (MAPS_STREAM.marker ? 'com artefato' : 'sem artefato') +
             ' e pread/FileChannel=' +
             (MAPS_POSITIONAL.marker ? 'com artefato' : 'sem artefato') +
-            ' divergem (filtro em apenas um caminho)');
+            ' divergem na mesma faixa (filtro em apenas um caminho)');
     }
 }
 
@@ -1430,10 +1450,7 @@ class AntiFridaCheck:
                     method = payload.get("method", "?")
                     detail = payload.get("detail", "")
                     entry = f"{method}: {detail}"
-                    if method in FRIDA_WEAK_METHODS or (
-                        method == "native_dir_scan"
-                        and "/data/local/tmp" in str(detail)
-                    ):
+                    if method in FRIDA_WEAK_METHODS:
                         logger.debug("Sinal fraco de Frida ignorado: %s", entry)
                         return
                     if entry not in found:

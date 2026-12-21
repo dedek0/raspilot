@@ -1005,9 +1005,9 @@ function webViewHost(view, error) {
 function handleWebViewSslError(view, handler, error, label) {
     try {
         var host = webViewHost(view, error);
-        // Erro de SSL tratado com proceed() é o caminho de pinning
-        // compatível do WebView: registra como pin-específico.
-        markPinHost(host, 'webview-ssl-error');
+        // Qualquer erro de SSL (certificado expirado/self-signed) cai
+        // aqui; não é prova de pinning. Registra como TLS genérico.
+        markTlsHost(host);
         log(label + ' -> proceed()' + (host ? ' (' + host + ')' : ''));
         handler.proceed();
     } catch (e) {
@@ -1449,7 +1449,11 @@ function hookFlutter() {
                     },
                     onLeave: function (retval) {
                         retval.replace(ptr(0)); // X509_V_OK
-                        markPinHost(this._host, 'flutter');
+                        if (RASPILOT_STRONG_PIN) {
+                            markPinHost(this._host, 'flutter');
+                        } else {
+                            markTlsHost(this._host);
+                        }
                         logOnce('flutter.SSL_get_verify_result',
                             'Flutter SSL_get_verify_result -> X509_V_OK' +
                             (this._host ? ' (' + this._host + ')' : ''));
@@ -1471,7 +1475,11 @@ function hookFlutter() {
                         },
                         onLeave: function (retval) {
                             retval.replace(ptr(0));
-                            markPinHost(this._host, 'flutter');
+                            if (RASPILOT_STRONG_PIN) {
+                                markPinHost(this._host, 'flutter');
+                            } else {
+                                markTlsHost(this._host);
+                            }
                             logOnce('flutter.' + exp.name,
                                 'Flutter ' + exp.name + ' -> 0 (ok)' +
                                 (this._host ? ' (' + this._host + ')' : ''));
@@ -1492,7 +1500,11 @@ function hookFlutter() {
                         },
                         onLeave: function (retval) {
                             retval.replace(ptr(1)); // true
-                            markPinHost(this._host, 'flutter');
+                            if (RASPILOT_STRONG_PIN) {
+                                markPinHost(this._host, 'flutter');
+                            } else {
+                                markTlsHost(this._host);
+                            }
                             logOnce('flutter.' + exp.name,
                                 'Flutter ' + exp.name + ' -> true' +
                                 (this._host ? ' (' + this._host + ')' : ''));

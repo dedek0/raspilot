@@ -121,7 +121,7 @@ EMULATOR_MODELS = (
 # de dispositivos de entrada (/sys/class/input/*/name).
 EMULATOR_HARDWARE_MARKERS = ("goldfish", "ranchu", "qemu", "vbox86")
 EMULATOR_INPUT_MARKERS = (
-    "goldfish", "ranchu", "qemu", "emulator", "virtual", "aosp on",
+    "goldfish", "ranchu", "qemu", "emulator", "aosp on",
 )
 
 # ----------------------------------------------------------------------
@@ -186,6 +186,12 @@ EMULATOR_THREAT_PATTERNS = (
         re.I,
     ),
     re.compile(r"\b(virtual environment|virtualenv)\b", re.I),
+)
+
+# Termos de fingerprint de emulador: contexto/baixa confiança, nunca
+# reação forte por si sós (o próprio analyzer classifica esses termos
+# assim; um app apenas ecoando info de build não vira "detecção").
+EMULATOR_CONTEXT_PATTERNS = (
     re.compile(r"\b(ro\.kernel\.qemu|goldfish|ranchu|vbox86|sdk_gphone)\b", re.I),
 )
 
@@ -1222,6 +1228,8 @@ class AntiEmulatorCheck:
         # Reação do app no logcat: o app dizendo que detectou emulador.
         for line in self._emulator_threat_lines(logcat):
             add_signal("logcat_emulator", line, True)
+        for line in self._emulator_context_lines(logcat):
+            add_signal("logcat_emulator_context", line, False)
 
         death_cause = None
         death_classification = None
@@ -1696,6 +1704,20 @@ class AntiEmulatorCheck:
                     lines.append(line)
         return lines[:10]
 
+    @staticmethod
+    def _emulator_context_lines(logcat: dict) -> List[str]:
+        """Linhas de fingerprint de emulador: contexto fraco, não veredito."""
+        lines: List[str] = []
+        candidates: List[str] = []
+        for key in ("target_lines", "vendor_signals"):
+            for item in logcat.get(key, []) or []:
+                candidates.append(str(item))
+        for line in candidates:
+            if any(p.search(line) for p in EMULATOR_CONTEXT_PATTERNS):
+                if line not in lines:
+                    lines.append(line)
+        return lines[:10]
+
     def _classify_death(
         self, logcat: dict, baseline: Optional[dict], app_alive: Optional[bool]
     ) -> Optional[str]:
@@ -1878,6 +1900,8 @@ class AntiEmulatorCheck:
 
         for line in self._emulator_threat_lines(logcat):
             add_signal("logcat_emulator", line, True)
+        for line in self._emulator_context_lines(logcat):
+            add_signal("logcat_emulator_context", line, False)
 
         death_cause = None
         death_classification = None
