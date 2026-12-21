@@ -313,3 +313,23 @@ class TestRepackFlags:
             "--stage", "detect",
         ])
         assert args.stage == "detect"
+
+
+def test_cli_fails_fast_without_droid_asc(tmp_path, monkeypatch, capsys):
+    """Sem Droid ASC nenhuma etapa roda e a mensagem é única, sem traceback."""
+    from checks.static import engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "asc_available", lambda: False)
+    rc = mainmod.main([
+        "--package", "com.example.app",
+        "--stage", "static",
+        "--apk", str(tmp_path / "app.apk"),
+        "--output-dir", str(tmp_path),
+        "--state-dir", str(tmp_path / "state"),
+    ])
+    assert rc == 1
+    out = capsys.readouterr()
+    assert "droidasc" in (out.out + out.err)
+    assert "requirements.txt" in (out.out + out.err)
+    assert "Traceback" not in (out.out + out.err)
+    assert not list(tmp_path.glob("*_static.json"))

@@ -7,9 +7,8 @@ direta dos módulos internos do ASC por dois motivos:
 - o ASC ainda está na série 0.1.x e a API interna pode mudar;
 - uma falha do decompilador não derruba o processo do RASPilot.
 
-A única dependência obrigatória é o próprio ``droidasc`` (extra
-opcional). Quando ele não está instalado, o perfil estático usa
-:func:`checks.apk_utils.scan_apk` como fallback.
+O ``droidasc`` é dependência obrigatória: sem ele nenhuma etapa roda
+(fail-fast no início da CLI e do servidor MCP).
 """
 
 from __future__ import annotations
@@ -32,6 +31,22 @@ logger = logging.getLogger("raspilot.static.engine")
 # chave do cache e no relatório.
 ASC_MIN_PYTHON = (3, 10)
 CACHE_SCHEMA = "asc-cache-v1"
+ASC_UNAVAILABLE_MESSAGE = (
+    "Droid ASC (droidasc) não instalado ou Python < 3.10. "
+    "Instale com: pip install -r requirements.txt"
+)
+
+
+class AscUnavailableError(RuntimeError):
+    """Droid ASC ausente: barreira de startup (CLI e MCP)."""
+
+    code = "asc_unavailable"
+
+
+def require_asc() -> None:
+    """Falha rápido quando o Droid ASC não está disponível."""
+    if not asc_available():
+        raise AscUnavailableError(ASC_UNAVAILABLE_MESSAGE)
 
 
 def asc_available() -> bool:
@@ -375,9 +390,12 @@ class AscEngine:
 
 __all__ = [
     "ASC_MIN_PYTHON",
+    "ASC_UNAVAILABLE_MESSAGE",
     "AscEngine",
+    "AscUnavailableError",
     "apk_digest",
     "asc_available",
     "asc_version",
     "parse_findrefs",
+    "require_asc",
 ]

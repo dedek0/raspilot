@@ -37,6 +37,7 @@ from device_manager import (
 )
 from reporter import Reporter
 from script_loader import set_js_runtime
+from checks.static.engine import AscUnavailableError, require_asc
 from service import KNOWN_CHECKS, ProgressSink, RaspilotService, RunConfig
 from sessions import SessionError, SessionState, SessionStore
 
@@ -353,16 +354,6 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "APK pré-construído do módulo de instrumentação (dispensa o "
             "build, que exige o SDK do Android)"
-        ),
-    )
-    parser.add_argument(
-        "--static-engine",
-        choices=("auto", "asc", "builtin", "off"),
-        default="auto",
-        help=(
-            "Motor da análise estática do APK: auto=ASC se instalado "
-            "(fallback para varredura de bytes); asc=exige Droid ASC; "
-            "builtin=só varredura de bytes; off=não analisa"
         ),
     )
     parser.add_argument(
@@ -925,6 +916,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     logger = logging.getLogger("raspilot")
     logger.debug("Args: %s", args)
     set_js_runtime(args.js_runtime)
+
+    if not (args.list_sessions or args.show_session or args.avd_check):
+        try:
+            require_asc()
+        except AscUnavailableError as exc:
+            console.print(f"[bold red]✗ Erro:[/] {exc}")
+            return 1
 
     # Garante cleanup (force-stop/remoção do frida-server) também quando
     # o processo recebe SIGTERM (ex: timeout do shell/CI).

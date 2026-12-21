@@ -37,6 +37,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
 from mcp_api import RaspilotTools, ToolError
+from checks.static.engine import ASC_UNAVAILABLE_MESSAGE, asc_available
 from device_manager import TOOL_VERSION
 from service import KNOWN_CHECKS
 from sessions import SessionStore
@@ -476,6 +477,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.version:
         print(TOOL_VERSION)
         return 0
+    if not asc_available():
+        print(ASC_UNAVAILABLE_MESSAGE, file=sys.stderr)
+        return 1
     logging.basicConfig(
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         stream=sys.stderr,

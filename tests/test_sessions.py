@@ -24,6 +24,21 @@ from sessions import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _default_static_profile(monkeypatch):
+    """Perfil ASC mínimo para testes de serviço sem device real."""
+    profile = {
+        "available": True,
+        "engine": "asc",
+        "apk": {"sha256": "same"},
+        "summary": {"vectors": {}},
+    }
+    monkeypatch.setattr(
+        service_mod, "build_static_profile", lambda *a, **k: profile
+    )
+    return profile
+
+
 class FakeDevice:
     """DeviceManager mínimo para o serviço, sem adb/Frida reais."""
 
@@ -90,7 +105,6 @@ def _config(tmp_path, **kwargs):
     defaults = dict(
         package="com.example.app",
         output_dir=str(tmp_path / "out"),
-        static_engine="off",
         hook_method="frida",
         emulator_method="frida",
         window=1,
@@ -298,7 +312,7 @@ def test_resume_uses_saved_static_profile(tmp_path, monkeypatch):
     monkeypatch.setattr(service_mod, "apk_digest", lambda paths: "same")
     config = _config(
         tmp_path, stage="detect", apk="/tmp/app.apk",
-        static_engine="builtin", session_id=state.session_id,
+        session_id=state.session_id,
     )
     svc = RaspilotService.resume(config, store=store, device=FakeDevice())
     svc._ensure_static_current()
@@ -328,7 +342,7 @@ def test_apk_change_invalidates_dynamic_results(tmp_path, monkeypatch):
     )
     config = _config(
         tmp_path, stage="detect", apk="/tmp/app.apk",
-        static_engine="builtin", session_id=state.session_id,
+        session_id=state.session_id,
     )
     svc = RaspilotService.resume(config, store=store, device=FakeDevice())
     svc._ensure_static_current()
@@ -370,7 +384,6 @@ def test_detect_then_bypass_resumes_without_static(tmp_path, monkeypatch):
 
     config = _config(
         tmp_path, stage="detect", session_id=state.session_id,
-        static_engine="builtin",
     )
     svc = RaspilotService.resume(config, store=store, device=FakeDevice())
     svc.run_detection()
@@ -408,7 +421,7 @@ def test_cli_detect_then_bypass_reuses_saved_static(tmp_path, monkeypatch):
     rc = mainmod.main([
         "--package", "com.example.app",
         "--stage", "static", "--apk", str(apk),
-        "--output-dir", str(out), "--static-engine", "builtin",
+        "--output-dir", str(out),
     ])
     assert rc == 0
     state = SessionStore().list()[0]
@@ -417,7 +430,6 @@ def test_cli_detect_then_bypass_reuses_saved_static(tmp_path, monkeypatch):
         "--session", state.session_id,
         "--output-dir", str(out),
         "--hook-method", "frida", "--emulator-method", "frida",
-        "--static-engine", "builtin",
     ]
     assert mainmod.main(["--stage", "detect", *common]) == 0
     assert store_stage(state.session_id) == "detect"
@@ -999,7 +1011,6 @@ def test_run_check_preserves_previous_results_and_stage(tmp_path, monkeypatch):
         tmp_path,
         stage="detect",
         session_id=state.session_id,
-        static_engine="builtin",
     )
     svc = RaspilotService.resume(config, store=store, device=FakeDevice())
     payload = svc.run_check("anti_frida")

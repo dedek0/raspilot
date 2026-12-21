@@ -44,7 +44,7 @@ from checks.apk_utils import pull_apk
 from checks.combined import run_combined_bypass, run_combined_observation
 from checks.ssl_pinning import SSLPinningCheck
 from checks.static import build_static_profile
-from checks.static.engine import apk_digest
+from checks.static.engine import apk_digest, require_asc
 from device_manager import TOOL_VERSION, DeviceManager
 from instrumentation import XposedManager
 from reporter import Reporter
@@ -128,7 +128,6 @@ class RunConfig:
     emulator_method: str = "auto"
     proxy_method: str = "auto"
     module_apk: Optional[str] = None
-    static_engine: str = "auto"
     static_timeout: float = 60.0
     java_timeout: float = 30.0
     js_runtime: str = "qjs"
@@ -188,7 +187,6 @@ class RunConfig:
             emulator_method=getattr(args, "emulator_method", "auto"),
             proxy_method=getattr(args, "proxy_method", "auto"),
             module_apk=getattr(args, "module_apk", None),
-            static_engine=getattr(args, "static_engine", "auto"),
             static_timeout=getattr(args, "static_timeout", 60.0),
             java_timeout=getattr(args, "java_timeout", 30.0),
             js_runtime=getattr(args, "js_runtime", "qjs"),
@@ -246,7 +244,6 @@ class RunConfig:
             "emulator_method": self.emulator_method,
             "proxy_method": self.proxy_method,
             "module_apk": self.module_apk,
-            "static_engine": self.static_engine,
             "static_timeout": self.static_timeout,
             "tamper_method": self.tamper_method,
             "tamper_variants": list(self.tamper_variants or []),
@@ -817,21 +814,22 @@ class RaspilotService:
         """Constrói o perfil estático uma vez, sem derrubar o pipeline."""
         if self.static_profile is not None:
             return self.static_profile
-        if self.config.static_engine == "off":
-            return None
+        require_asc()
         with self.progress.status("Analisando o APK (estático)"):
-            try:
-                profile = build_static_profile(
-                    self.dm,
-                    self.config.package,
-                    apk_path=self.config.apk,
-                    engine=self.config.static_engine,
-                    timeout=self.config.static_timeout,
-                )
-            except Exception as exc:  # o ASC não pode derrubar o pipeline
-                logger.warning("Análise estática falhou", exc_info=True)
-                self.progress.warning(f"Estático indisponível: {exc}")
-                return None
+            profile = build_static_profile(
+                self.dm,
+                self.config.package,
+                apk_path=self.config.apk,
+                engine="asc",
+                timeout=self.config.static_timeout,
+            )
+        if not isinstance(profile, dict) or not profile.get("available"):
+            reason = (
+                ((profile or {}).get("summary") or {}).get("error")
+                if isinstance(profile, dict)
+                else None
+            ) or "perfil estático indisponível (Droid ASC obrigatório)"
+            raise SessionStateError(reason)
         self.static_profile = profile
         if profile and profile.get("available"):
             summary = profile.get("summary") or {}
@@ -899,6 +897,7 @@ class RaspilotService:
         puxar o APK. Retorna o perfil sem gravar arquivo — a persistência
         é responsabilidade do CLI/sessão.
         """
+        require_asc()
         # A operação é de uma única etapa: um cancelamento já pedido
         # (por este processo ou por outro) não pode ser apagado no start.
         if self._cancelled():
@@ -914,7 +913,7 @@ class RaspilotService:
                 self.dm,
                 self.config.package,
                 apk_path=self.config.apk,
-                engine=self.config.static_engine,
+                engine="asc",
                 timeout=self.config.static_timeout,
             )
         except RunCancelled:
@@ -1290,6 +1289,7 @@ class RaspilotService:
         Returns:
             Resultado com relatório salvo e métricas por check.
         """
+        require_asc()
         config = self.config
         if mode is not None:
             config.mode = mode
@@ -1509,8 +1509,6 @@ class RaspilotService:
 
     def _ensure_static_current(self) -> None:
         """Reutiliza o perfil salvo; refaz se o APK mudou."""
-        if self.config.static_engine == "off":
-            return
         if self.static_profile is None:
             self._ensure_static_profile()
             return
