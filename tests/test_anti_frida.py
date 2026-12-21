@@ -216,11 +216,12 @@ class TestDeviceVectors:
             "native_dl_iterate_phdr_maps_crosscheck",
             "native_rwx_anonymous_map",
             "native_netlink_sock_diag",
-            "native_pread_tracerpid",
         )
         weak_methods = (
             "native_fd_symlink_scan",
             "native_dl_iterate_phdr",
+            "native_pread_tracerpid",
+            "native_read_tracerpid",
         )
         session = FakeSession(messages=[
             {"type": "send", "payload": {"method": method, "detail": "x"}}

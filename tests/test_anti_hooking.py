@@ -606,8 +606,8 @@ class TestAppDetection:
         strong = " ".join(res["strong_signals"])
         weak = " ".join(res["weak_signals"])
         assert "native_dual_read_maps" in strong
-        assert "module_dir_scan" in strong
-        assert "fd_scan" in strong
+        assert "module_dir_scan" in weak
+        assert "fd_scan" in weak
         assert "native_dl_iterate_phdr:" in weak
         assert "tmp_dir_scan" in weak
 

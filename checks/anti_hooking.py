@@ -198,6 +198,8 @@ WEAK_DETECTION_METHODS = (
     "native_dl_iterate_phdr",
     "tmp_dir_scan",
     "dir_scan",
+    "module_dir_scan",
+    "fd_scan",
 )
 
 # Categorias de logcat que são evidência DESTE vetor. TLS (pinning),
@@ -486,13 +488,20 @@ function recordMapsSample(channel, buffer, size) {
     var marker = bufferHasHookSample(buffer, size);
     state.seen = true;
     state.marker = state.marker || marker;
+    state.ranges = state.ranges || {};
+    var text = '';
+    try { text = buffer.readUtf8String(Math.min(size, 8192)) || ''; }
+    catch (e) { text = ''; }
+    try {
+        var ranges = text.match(/[0-9a-f]+-[0-9a-f]+/g) || [];
+        for (var ri = 0; ri < ranges.length; ri++) {
+            state.ranges[ranges[ri]] = true;
+        }
+    } catch (e) { /* best-effort */ }
     HOOK_MAPS_READ_SEEN = true;
 
     if (marker && !HOOK_MAPS_CONTENT_REPORTED) {
         HOOK_MAPS_CONTENT_REPORTED = true;
-        var text = '';
-        try { text = buffer.readUtf8String(Math.min(size, 8192)) || ''; }
-        catch (e) { text = ''; }
         report('native_maps_content', 'conteúdo de /proc/self/maps cita framework de hook');
         if (hasRwxAnonymousRegion(text)) {
             report('native_rwx_anonymous_map',
@@ -500,14 +509,23 @@ function recordMapsSample(channel, buffer, size) {
         }
     }
 
-    if (!HOOK_DUAL_REPORTED && HOOK_MAPS_STREAM.seen && HOOK_MAPS_POSITIONAL.seen &&
+    var commonRange = false;
+    if (HOOK_MAPS_STREAM.seen && HOOK_MAPS_POSITIONAL.seen) {
+        for (var key in HOOK_MAPS_STREAM.ranges) {
+            if (HOOK_MAPS_POSITIONAL.ranges[key]) {
+                commonRange = true;
+                break;
+            }
+        }
+    }
+    if (!HOOK_DUAL_REPORTED && commonRange &&
             HOOK_MAPS_STREAM.marker !== HOOK_MAPS_POSITIONAL.marker) {
         HOOK_DUAL_REPORTED = true;
         report('native_dual_read_maps',
             'read/fgets=' + (HOOK_MAPS_STREAM.marker ? 'com framework' : 'sem framework') +
             ' e pread/FileChannel=' +
             (HOOK_MAPS_POSITIONAL.marker ? 'com framework' : 'sem framework') +
-            ' divergem (filtro em apenas um caminho)');
+            ' divergem na mesma faixa (filtro em apenas um caminho)');
     }
 }
 

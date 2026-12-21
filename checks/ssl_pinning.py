@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -115,8 +116,6 @@ PIN_SPECIFIC_MARKERS = (
     "pinset",
     "custom_verify",
     "ssl_ctx_set_custom_verify",
-    "onreceivedsslerror",
-    "flutter",
     "publickeypinner",
 )
 
@@ -288,6 +287,17 @@ def _is_instrumentation_death(
     if analysis.get("agent_terminated"):
         return True
     return str(analysis.get("crash_origin") or "") == "instrumentation"
+
+
+def _host_in_log(host: str, log: str) -> bool:
+    """Casa o host como token completo, não por substring."""
+    clean = str(host or "").strip().lower()
+    if not clean:
+        return False
+    return re.search(
+        r"(?<![a-z0-9.-])" + re.escape(clean) + r"(?![a-z0-9.-])",
+        str(log or "").lower(),
+    ) is not None
 
 
 def _now_iso() -> str:
@@ -728,7 +738,9 @@ class SSLPinningCheck:
         # log de hook pin-específico citar esse mesmo host.
         pin_logs = [log for log in bypass_logs if _is_pin_evidence_log(log)]
         for host in tls_hosts:
-            if host not in pin_hosts and any(host in log for log in pin_logs):
+            if host not in pin_hosts and any(
+                _host_in_log(host, log) for log in pin_logs
+            ):
                 pin_hosts.append(host)
 
         logcat = analyze_since(
@@ -893,10 +905,12 @@ class SSLPinningCheck:
                 "owners": static_view.get("owners") or {},
                 "app_evidence": bool(static_view.get("app_evidence")),
                 "coverage": static_view.get("coverage"),
+                "errors": list(static_view.get("errors") or []),
             }
             if static_view is not None
             else None
         )
+        static_errors = list((static_view or {}).get("errors") or [])
         static_eval = _interpret_static_pinning(static_view, detection)
         detected = bool(static_eval.get("detected"))
         weak_static = bool(static_eval.get("weak"))
@@ -910,6 +924,7 @@ class SSLPinningCheck:
                 "bypass_successful": None,
                 "evidence": [],
                 "bypass_details": None,
+                "static_errors": static_errors,
                 "detection": detection,
                 "static_analysis": static_analysis,
                 "error": str(detection["error"]),
@@ -980,6 +995,38 @@ class SSLPinningCheck:
                         "o app bloqueou a auditoria durante o probe de SSL; "
                         "o pinning não foi confirmado"
                     )
+                elif pin_bypassed and probe.get("success") is True:
+                    return {
+                        "pinning_detected": True,
+                        "pinning_suspected": False,
+                        "pinning_type": probe.get("pin_bypassed") and (
+                            (probe.get("pin_details") or {}).get("kind")
+                            or detection.get("type", "none")
+                        ) or detection.get("type", "none"),
+                        "tls_observed": tls_observed,
+                        "tls_host_seen": tls_host_seen,
+                        "pin_bypassed": pin_bypassed,
+                        "intercepted_hosts": intercepted,
+                        "bypass_successful": True,
+                        "app_signals": list(probe.get("app_signals") or []),
+                        "app_signal_observed": bool(probe.get("app_signal_observed")),
+                        "coverage_gaps": list(
+                            probe.get("coverage_gaps")
+                            or _coverage_gaps(probe.get("app_signals") or [])
+                        ),
+                        "evidence": [],
+                        "bypass_details": probe,
+                        "bypass_skipped_reason": None,
+                        "status_hint": "FALHOU",
+                        "verdict_reason": (
+                            "pinning confirmado dinamicamente e contornado "
+                            "na sonda"
+                        ),
+                        "static_errors": static_errors,
+                        "detection": detection,
+                        "static_analysis": static_analysis,
+                        "timestamp": _now_iso(),
+                    }
                 elif tls_observed:
                     bypass_successful = None
                     status_hint = "SKIP"
@@ -1021,6 +1068,7 @@ class SSLPinningCheck:
                     "bypass_details": probe,
                     "bypass_skipped_reason": reason,
                     "status_hint": status_hint,
+                    "static_errors": static_errors,
                     "detection": detection,
                     "static_analysis": static_analysis,
                     "timestamp": _now_iso(),
@@ -1031,6 +1079,7 @@ class SSLPinningCheck:
                 "bypass_successful": None,
                 "evidence": [],
                 "bypass_details": None,
+                "static_errors": static_errors,
                 "detection": detection,
                 "static_analysis": static_analysis,
                 "timestamp": _now_iso(),
@@ -1050,6 +1099,7 @@ class SSLPinningCheck:
                 "evidence": detection.get("evidence", []),
                 "bypass_details": None,
                 "bypass_skipped_reason": bypass_skipped_reason,
+                "static_errors": static_errors,
                 "detection": detection,
                 "static_analysis": static_analysis,
                 "timestamp": _now_iso(),
@@ -1078,7 +1128,7 @@ class SSLPinningCheck:
                 ]
                 legacy_pin_hosts = [
                     host for host in legacy_hosts
-                    if any(host in item for item in legacy_pin_logs)
+                    if any(_host_in_log(host, item) for item in legacy_pin_logs)
                 ]
                 bypass["pin_bypassed"] = legacy_pin_hosts
                 bypass["tls_host_seen"] = list(legacy_hosts)
@@ -1127,6 +1177,7 @@ class SSLPinningCheck:
             ),
             "evidence": detection.get("evidence", []),
             "bypass_details": bypass,
+            "static_errors": static_errors,
             "detection": detection,
             "static_analysis": static_analysis,
             "timestamp": _now_iso(),

@@ -927,6 +927,7 @@ def vector_view(profile: Optional[dict], name: str) -> Optional[dict]:
     view["owners"] = dict(vector.get("owners") or {})
     view["app_evidence"] = bool(vector.get("app_evidence"))
     view["findings"] = list(vector.get("findings") or [])[:20]
+    view["errors"] = list(profile.get("errors") or [])
     return view
 
 
@@ -1005,6 +1006,8 @@ def merge_signature_detection(detection: Optional[dict], view: Optional[dict]) -
 
     merged["asc"] = view
     merged["asc_available"] = True
+    if view.get("errors"):
+        merged["static_errors"] = list(view["errors"])
     if view.get("effective"):
         merged["static_detected"] = True
         merged["confidence"] = view.get("confidence")
@@ -1074,6 +1077,8 @@ def merge_pinning_detection(detection: Optional[dict], view: Optional[dict]) -> 
 
     merged["asc"] = view
     merged["asc_available"] = True
+    if view.get("errors"):
+        merged["static_errors"] = list(view["errors"])
     if view.get("effective"):
         merged["pinning_detected"] = True
         merged.pop("error", None)
