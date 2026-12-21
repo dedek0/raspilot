@@ -146,7 +146,9 @@ def create_server(tools: Optional[RaspilotTools] = None) -> MCPServer:
         description=(
             "Create a session and start an assessment asynchronously. "
             "Returns {session_id, status:'running'} immediately. Requires an "
-            "explicit device_id or RASPILOT_DEVICE. stage: static|detect|full."
+            "explicit device_id or RASPILOT_DEVICE. "
+            "stage: static|basic|full (full includes destructive repack "
+            "only with explicit confirmation)."
         ),
     )
     def start_assessment(

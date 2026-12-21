@@ -284,13 +284,16 @@ def test_static_stage_persists_profile_and_apk_identity(tmp_path, monkeypatch):
     assert json.loads((session_dir / "static.json").read_text()) == profile
 
 
-def test_bypass_requires_detect_in_same_session(tmp_path):
+def test_legacy_session_is_refused_on_resume(tmp_path):
     store = SessionStore(str(tmp_path / "sessions"))
     state = store.create("com.example.app")
-    config = _config(tmp_path, stage="bypass", session_id=state.session_id)
-    svc = RaspilotService.resume(config, store=store, device=FakeDevice())
-    with pytest.raises(SessionStateError, match="detect"):
-        svc.run_dynamic()
+    for legacy in ("detect", "bypass"):
+        state.stage = legacy
+        state.status = "succeeded"
+        store.save(state)
+        config = _config(tmp_path, stage="basic", session_id=state.session_id)
+        with pytest.raises(SessionStateError, match="redesenho"):
+            RaspilotService.resume(config, store=store, device=FakeDevice())
 
 
 def test_resume_uses_saved_static_profile(tmp_path, monkeypatch):
@@ -311,7 +314,7 @@ def test_resume_uses_saved_static_profile(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(service_mod, "apk_digest", lambda paths: "same")
     config = _config(
-        tmp_path, stage="detect", apk="/tmp/app.apk",
+        tmp_path, stage="basic", apk="/tmp/app.apk",
         session_id=state.session_id,
     )
     svc = RaspilotService.resume(config, store=store, device=FakeDevice())
@@ -322,7 +325,7 @@ def test_resume_uses_saved_static_profile(tmp_path, monkeypatch):
 def test_apk_change_invalidates_dynamic_results(tmp_path, monkeypatch):
     store = SessionStore(str(tmp_path / "sessions"))
     state = store.create("com.example.app")
-    state.stage = "detect"
+    state.stage = "basic"
     state.static = {
         "available": True,
         "apk": {"sha256": "old"},
@@ -341,7 +344,7 @@ def test_apk_change_invalidates_dynamic_results(tmp_path, monkeypatch):
         service_mod, "build_static_profile", lambda *a, **k: new_profile
     )
     config = _config(
-        tmp_path, stage="detect", apk="/tmp/app.apk",
+        tmp_path, stage="basic", apk="/tmp/app.apk",
         session_id=state.session_id,
     )
     svc = RaspilotService.resume(config, store=store, device=FakeDevice())
@@ -349,7 +352,7 @@ def test_apk_change_invalidates_dynamic_results(tmp_path, monkeypatch):
 
     assert svc.static_profile == new_profile
     assert svc.state.results == {}
-    assert svc.state.stage == "static"
+    assert svc.state.stage == "basic"
     assert svc.state.invalidations
 
 
@@ -383,21 +386,21 @@ def test_detect_then_bypass_resumes_without_static(tmp_path, monkeypatch):
     monkeypatch.setattr(RaspilotService, "_run_checks", fake_checks)
 
     config = _config(
-        tmp_path, stage="detect", session_id=state.session_id,
+        tmp_path, stage="basic", session_id=state.session_id,
     )
     svc = RaspilotService.resume(config, store=store, device=FakeDevice())
     svc.run_detection()
-    assert svc.state.stage == "detect"
+    assert svc.state.stage == "basic"
     assert svc.state.results["anti_root"]["mode"] == "detect"
 
     svc.run_bypass()
-    assert svc.state.stage == "bypass"
+    assert svc.state.stage == "basic"
     assert svc.state.results["anti_root"]["mode"] == "bypass"
     assert not svc.state.invalidations
 
 
-def test_cli_detect_then_bypass_reuses_saved_static(tmp_path, monkeypatch):
-    """Fluxo CLI real: static → detect → bypass sem refazer o estático."""
+def test_cli_static_then_basic_reuses_saved_static(tmp_path, monkeypatch):
+    """Fluxo CLI real: static → basic sem refazer o estático."""
     apk = tmp_path / "app.apk"
     apk.write_bytes(b"apk")
     profile = {
@@ -431,18 +434,10 @@ def test_cli_detect_then_bypass_reuses_saved_static(tmp_path, monkeypatch):
         "--output-dir", str(out),
         "--hook-method", "frida", "--emulator-method", "frida",
     ]
-    assert mainmod.main(["--stage", "detect", *common]) == 0
-    assert store_stage(state.session_id) == "detect"
-
-    # A partir daqui, refazer o estático seria um bug.
-    monkeypatch.setattr(
-        service_mod, "build_static_profile",
-        lambda *a, **k: pytest.fail("estático refeito no bypass"),
-    )
-    monkeypatch.setattr(service_mod, "apk_digest", lambda paths: "same")
-    assert mainmod.main(["--stage", "bypass", *common]) == 0
+    assert mainmod.main(["--stage", "basic", *common]) == 0
+    assert store_stage(state.session_id) == "basic"
     final = SessionStore().load(state.session_id)
-    assert final.stage == "bypass"
+    assert final.stage == "basic"
     assert set(final.results) == {"anti_root", "anti_frida"}
     assert not final.invalidations
 
@@ -608,14 +603,14 @@ def test_status_payload_filters_errors_from_previous_run(tmp_path):
 def test_resume_refreshes_state_config_for_mcp_reuse(tmp_path):
     store = SessionStore(str(tmp_path / "sessions"))
     svc = RaspilotService.create(
-        _config(tmp_path, stage="detect", window=1), store=store
+        _config(tmp_path, stage="basic", window=1), store=store
     )
     sid = svc.state.session_id
 
     resumed = RaspilotService.resume(
         _config(
             tmp_path,
-            stage="detect",
+            stage="basic",
             session_id=sid,
             window=9,
             js_runtime="v8",
@@ -634,7 +629,7 @@ def test_resume_refreshes_state_config_for_mcp_reuse(tmp_path):
 def test_cancel_request_is_not_cleared_by_one_shot_run(tmp_path):
     store = SessionStore(str(tmp_path / "sessions"))
     state = store.create("com.example.app")
-    state.stage = "detect"
+    state.stage = "basic"
     state.status = "pending"
     state.results = {"anti_root": {"is_rooted": False}}
     store.save(state)
@@ -643,7 +638,7 @@ def test_cancel_request_is_not_cleared_by_one_shot_run(tmp_path):
     store.save(state)
 
     svc = RaspilotService.resume(
-        _config(tmp_path, stage="detect", session_id=state.session_id),
+        _config(tmp_path, stage="basic", session_id=state.session_id),
         store=store,
         device=FakeDevice(),
     )
@@ -675,7 +670,7 @@ def test_run_repack_refuses_cancelled_session_without_consuming_token(
         lambda *a, **k: pytest.fail("repack não deveria executar"),
     )
     svc = RaspilotService.resume(
-        _config(tmp_path, stage="detect", session_id=state.session_id),
+        _config(tmp_path, stage="basic", session_id=state.session_id),
         store=store,
         device=FakeDevice(),
     )
@@ -800,7 +795,7 @@ def test_cancel_session_before_start(tmp_path):
     payload = RaspilotService.cancel_session(state.session_id, store=store)
     assert payload["cancel_requested"] is True
 
-    config = _config(tmp_path, stage="detect", session_id=state.session_id)
+    config = _config(tmp_path, stage="basic", session_id=state.session_id)
     svc = RaspilotService.resume(config, store=store, device=FakeDevice())
     with pytest.raises(SessionStateError, match="cancel"):
         svc._validate_stage()
@@ -987,7 +982,7 @@ def test_status_payload_outcome_follows_report_status(tmp_path):
 def test_run_check_preserves_previous_results_and_stage(tmp_path, monkeypatch):
     store = SessionStore(str(tmp_path / "sessions"))
     state = store.create("com.example.app")
-    state.stage = "detect"
+    state.stage = "basic"
     state.status = "succeeded"
     state.static = {
         "available": True,
@@ -1009,14 +1004,14 @@ def test_run_check_preserves_previous_results_and_stage(tmp_path, monkeypatch):
     )
     config = _config(
         tmp_path,
-        stage="detect",
+        stage="basic",
         session_id=state.session_id,
     )
     svc = RaspilotService.resume(config, store=store, device=FakeDevice())
     payload = svc.run_check("anti_frida")
 
     saved = store.load(state.session_id)
-    assert saved.stage == "detect"
+    assert saved.stage == "basic"
     assert saved.results["anti_root"] == {"is_rooted": False}
     assert saved.results["anti_frida"]["vulnerable"] is True
     assert payload["check"] == "anti_frida"
@@ -1029,7 +1024,7 @@ def test_run_check_preserves_previous_results_and_stage(tmp_path, monkeypatch):
 def test_repack_token_binds_variants_and_gadget(tmp_path, monkeypatch):
     store = SessionStore(str(tmp_path / "sessions"))
     svc = RaspilotService.create(
-        _config(tmp_path, stage="detect"), store=store, device=FakeDevice()
+        _config(tmp_path, stage="basic"), store=store, device=FakeDevice()
     )
     svc.state.device = {"serial": "SER1"}
     svc.state.status = "succeeded"
@@ -1088,7 +1083,7 @@ def test_confirm_action_is_atomic_across_loaded_copies(tmp_path):
 
 def test_secrets_and_token_never_reach_session_json_or_cli(tmp_path, capsys):
     store = SessionStore(str(tmp_path / "sessions"))
-    config = _config(tmp_path, stage="detect")
+    config = _config(tmp_path, stage="basic")
     config.tamper_key_pass = "chave-secreta"
     config.tamper_store_pass = "store-secreto"
     svc = RaspilotService.create(config, store=store, device=FakeDevice())
@@ -1131,7 +1126,7 @@ def test_secrets_and_token_never_reach_session_json_or_cli(tmp_path, capsys):
 
 def test_resume_loads_secret_sidecar_for_internal_use(tmp_path):
     store = SessionStore(str(tmp_path / "sessions"))
-    config = _config(tmp_path, stage="detect")
+    config = _config(tmp_path, stage="basic")
     config.tamper_key_pass = "chave-interna"
     config.tamper_store_pass = "store-interno"
     svc = RaspilotService.create(config, store=store)
@@ -1153,12 +1148,12 @@ def test_resume_loads_secret_sidecar_for_internal_use(tmp_path):
 def test_run_check_refuses_during_running_assessment(tmp_path):
     store = SessionStore(str(tmp_path / "sessions"))
     state = store.create("com.example.app")
-    state.stage = "detect"
+    state.stage = "basic"
     state.status = "running"
     state.progress = {"pid": os.getpid(), "heartbeat_at": state.updated_at}
     store.save(state)
     svc = RaspilotService.resume(
-        _config(tmp_path, stage="detect", session_id=state.session_id),
+        _config(tmp_path, stage="basic", session_id=state.session_id),
         store=store,
         device=FakeDevice(),
     )
@@ -1172,7 +1167,7 @@ def test_run_check_refuses_when_registered_as_running(tmp_path):
     state.status = "succeeded"
     store.save(state)
     svc = RaspilotService.resume(
-        _config(tmp_path, stage="detect", session_id=state.session_id),
+        _config(tmp_path, stage="basic", session_id=state.session_id),
         store=store,
         device=FakeDevice(),
     )
@@ -1195,7 +1190,7 @@ def test_run_repack_refuses_during_running_assessment_without_consuming(tmp_path
         state, "repack", {"variants": ["dex"]}, device="SER1"
     )
     svc = RaspilotService.resume(
-        _config(tmp_path, stage="detect", session_id=state.session_id),
+        _config(tmp_path, stage="basic", session_id=state.session_id),
         store=store,
         device=FakeDevice(),
     )
@@ -1252,8 +1247,11 @@ def test_run_async_submit_failure_marks_session_failed(tmp_path, monkeypatch):
 def test_run_async_validation_failure_marks_session_failed(tmp_path):
     store = SessionStore(str(tmp_path / "sessions"))
     state = store.create("com.example.app")
+    store.request_cancel(state)
+    state.status = "succeeded"
+    store.save(state)
     svc = RaspilotService.resume(
-        _config(tmp_path, stage="bypass", session_id=state.session_id),
+        _config(tmp_path, stage="basic", session_id=state.session_id),
         store=store,
         device=FakeDevice(),
     )
@@ -1427,3 +1425,80 @@ def test_confirmation_token_is_bound_to_its_action(tmp_path):
             state, pending["token"], action="repack", device="SER1"
         )
     assert excinfo.value.code == "confirmation_mismatch"
+
+
+def test_basic_stage_records_repack_not_executed_reason(tmp_path, monkeypatch):
+    monkeypatch.setattr(RaspilotService, "_run_checks", _fake_results)
+    config = _config(tmp_path, stage="basic")
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(config, store=store, device=FakeDevice())
+    result = svc.run_dynamic()
+
+    state = store.load(svc.state.session_id)
+    assert state.stage == "basic"
+    doc = json.loads(Path(result.json_path).read_text(encoding="utf-8"))
+    reason = doc["metadata"]["repack"]["reason"]
+    assert reason == "repack not executed: use --stage full"
+    assert doc["metadata"]["run"]["repack"]["executed"] is False
+
+
+def test_full_stage_skips_repack_without_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setattr(RaspilotService, "_run_checks", _fake_results)
+    config = _config(tmp_path, stage="full")
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(config, store=store, device=FakeDevice())
+    result = svc.run_dynamic()
+
+    state = store.load(svc.state.session_id)
+    assert state.stage == "full"
+    doc = json.loads(Path(result.json_path).read_text(encoding="utf-8"))
+    repack = doc["metadata"]["repack"]
+    assert repack["executed"] is False
+    assert "confirmation" in repack["reason"]
+    assert "wiping its data" in repack["reason"]
+
+
+def test_full_stage_runs_repack_after_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setattr(RaspilotService, "_run_checks", _fake_results)
+    monkeypatch.setattr(
+        RaspilotService,
+        "_repack_probe",
+        lambda self, variants, gadget: {
+            "tamper_detected": False,
+            "bypass_successful": True,
+            "probe_method": "repack",
+            "bypass_method": "repack",
+            "status_hint": "FALHOU",
+        },
+    )
+    config = _config(tmp_path, stage="full")
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(config, store=store, device=FakeDevice())
+    svc.repack_prompt = lambda info: True
+    result = svc.run_dynamic()
+
+    state = store.load(svc.state.session_id)
+    assert state.pending_action is None
+    doc = json.loads(Path(result.json_path).read_text(encoding="utf-8"))
+    assert doc["metadata"]["repack"]["executed"] is True
+    assert doc["summary"]["anti_tampering"]["probe_method"] == "repack"
+
+
+def test_full_stage_denied_confirmation_aborts_before_repack(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(RaspilotService, "_run_checks", _fake_results)
+    monkeypatch.setattr(
+        RaspilotService,
+        "_repack_probe",
+        lambda *a, **k: pytest.fail("repack não deveria executar"),
+    )
+    config = _config(tmp_path, stage="full")
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(config, store=store, device=FakeDevice())
+    svc.repack_prompt = lambda info: False
+    result = svc.run_dynamic()
+
+    doc = json.loads(Path(result.json_path).read_text(encoding="utf-8"))
+    assert doc["metadata"]["repack"]["executed"] is False
+    assert "denied" in doc["metadata"]["repack"]["reason"]

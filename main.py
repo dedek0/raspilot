@@ -107,12 +107,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage",
-        choices=("full", "static", "detect", "bypass", "report"),
+        choices=("full", "static", "basic", "report"),
         default="full",
         help=(
-            "Etapa da análise: full=completo (default); static=só perfil "
-            "do APK, sem Frida/spawn; detect=só detecção, sem bypass; "
-            "bypass=detecção+bypass (exige detect na mesma sessão); "
+            "Etapa da análise: static=só perfil do APK (ASC, sem device); "
+            "basic=perfil + detecção + bypass de todos os checks, sem "
+            "repack; full=basic + repack destrutivo (default); "
             "report=regenera JSON/HTML do estado salvo, sem device"
         ),
     )
@@ -417,6 +417,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"{TOOL_NAME} {TOOL_VERSION}",
     )
+    essential = {
+        "--package", "--stage", "--device-id", "--session", "--apk",
+        "-h", "--help",
+    }
+    for action in parser._actions:
+        if action.option_strings and not any(
+            option in essential for option in action.option_strings
+        ):
+            action.help = argparse.SUPPRESS
     return parser
 
 
@@ -448,11 +457,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         )
     if args.stage == "report" and not args.session:
         parser.error("--stage report exige --session ID")
-    if args.stage == "bypass" and not args.session:
-        parser.error(
-            "--stage bypass exige --session ID: rode --stage detect "
-            "primeiro (ou use --stage full)"
-        )
 
     unknown = [c for c in args.skip if c not in KNOWN_CHECKS]
     if unknown:
@@ -463,7 +467,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     if (
         args.tamper_method == "repack"
         and not args.tamper_allow_reinstall
-        and args.stage not in ("static", "detect", "report")
+        and args.stage not in ("static", "report")
         and args.mode != "detect"
         and "anti_tampering" not in args.skip
     ):
@@ -862,6 +866,24 @@ def run_static_stage(args: argparse.Namespace) -> int:
     return 0 if profile.get("available") else 1
 
 
+def _cli_repack_confirmation(info: dict) -> bool:
+    """Pergunta na CLI antes do repack destrutivo do estágio full."""
+    console.print(
+        "[bold yellow]![/] Repack destrutivo: o app será desinstalado e "
+        "reinstalado; os dados do app serão apagados."
+    )
+    console.print(
+        f"[dim]Pacote:[/] {escape(str(info.get('package') or ''))} "
+        f"[dim]Device:[/] {escape(str(info.get('device') or ''))} "
+        f"[dim]Variantes:[/] {escape(', '.join(info.get('variants') or []))}"
+    )
+    try:
+        answer = input("Confirmar repack destrutivo? [s/N] ")
+    except (EOFError, OSError):
+        return False
+    return answer.strip().lower() in ("s", "sim", "y", "yes")
+
+
 def run_pipeline(args: argparse.Namespace) -> int:
     """Executa o pipeline completo de auditoria RASP.
 
@@ -884,6 +906,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         args,
         SessionStore(getattr(args, "state_dir", None)),
     )
+    if getattr(args, "stage", "full") == "full":
+        service.repack_prompt = _cli_repack_confirmation
     result = service.run_dynamic()
 
     print_summary_table(result.reporter)

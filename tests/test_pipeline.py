@@ -19,6 +19,7 @@ import checks.anti_tampering as anti_tampering_mod
 import checks.combined as combined_mod
 import checks.ssl_pinning as ssl_pinning_mod
 import main as mainmod
+import service as service_mod
 from device_manager import DeviceManager
 
 SHELL = {
@@ -109,6 +110,23 @@ class FakeSession:
 
     def detach(self):
         pass
+
+
+@pytest.fixture(autouse=True)
+def _static_profile(monkeypatch):
+    """Perfil ASC mínimo: o estático é obrigatório e não há device real."""
+    profile = {
+        "available": True,
+        "engine": "asc",
+        "apk": {"sha256": "same"},
+        "vectors": {},
+        "coverage": {},
+        "summary": {"vectors": {}},
+    }
+    monkeypatch.setattr(
+        service_mod, "build_static_profile", lambda *a, **k: profile
+    )
+    return profile
 
 
 @pytest.fixture

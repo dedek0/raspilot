@@ -325,7 +325,7 @@ def test_repack_em_duas_etapas_e_token_de_uso_unico(tmp_path):
     config = RunConfig(
         package="com.example.app",
         device_id="SER1",
-        stage="detect",
+        stage="basic",
         output_dir=str(tmp_path / "out"),
         state_dir=str(tmp_path / "sessions"),
     )
@@ -380,7 +380,7 @@ def test_repack_executa_apos_confirmacao(tmp_path, monkeypatch):
     config = RunConfig(
         package="com.example.app",
         device_id="SER1",
-        stage="detect",
+        stage="basic",
         output_dir=str(tmp_path / "out"),
         state_dir=str(tmp_path / "sessions"),
     )
@@ -434,7 +434,7 @@ def test_resume_applies_secret_sidecar_without_exposing_it(tmp_path):
     config = RunConfig(
         package="com.example.app",
         device_id="SER1",
-        stage="detect",
+        stage="basic",
         output_dir=str(tmp_path / "out"),
         state_dir=str(tmp_path / "sessions"),
         tamper_key_pass="chave-sidecar",
@@ -471,3 +471,19 @@ def test_iniciar_avaliacao_falha_sem_droid_asc(tmp_path, monkeypatch):
     assert excinfo.value.code == "asc_unavailable"
     assert "droidasc" in str(excinfo.value)
     assert "requirements.txt" in str(excinfo.value)
+
+
+def test_per_check_bypass_requires_detect_phase(tmp_path):
+    """MCP não pode rodar bypass SSL numa sessão sem detecção prévia."""
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.device = {"serial": "SER1"}
+    state.status = "succeeded"
+    store.save(state)
+    tools = RaspilotTools(store=store, device_id="SER1")
+    with pytest.raises(ToolError) as excinfo:
+        tools.executar_check(
+            state.session_id, "ssl_pinning", mode="bypass"
+        )
+    assert excinfo.value.code == "invalid_session_state"
+    assert "basic" in str(excinfo.value) or "full" in str(excinfo.value)

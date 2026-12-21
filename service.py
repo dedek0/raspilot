@@ -50,6 +50,8 @@ from instrumentation import XposedManager
 from reporter import Reporter
 from script_loader import safe_detach, set_js_runtime
 from sessions import (
+    LEGACY_STAGE_ERROR,
+    LEGACY_STAGES,
     SECRET_CONFIG_KEYS,
     STAGE_ORDER,
     SessionBusy,
@@ -366,6 +368,8 @@ class RaspilotService:
         self._cancel = threading.Event()
         self._future: Optional[Future] = None
         self._suppress_skip_collect = False
+        self.repack_prompt = None
+        self.repack_confirmation: Optional[str] = None
         if state is not None:
             self.static_profile = state.static
 
@@ -447,6 +451,8 @@ class RaspilotService:
             raise SessionStateError("--session é obrigatório para retomar")
         store = store or SessionStore(config.state_dir)
         state = store.load(config.session_id)
+        if state.stage in LEGACY_STAGES:
+            raise SessionStateError(LEGACY_STAGE_ERROR)
         # Segredos ficam no sidecar 0600 e só entram na configuração em
         # memória para uma retomada interna; nunca voltam ao session.json.
         for key, value in store.load_secrets(state.session_id).items():
@@ -666,13 +672,8 @@ class RaspilotService:
         return datetime.now(timezone.utc).isoformat()
 
     def _effective_skip(self) -> Set[str]:
-        """Aplica ``--stage`` e ``--only`` como o CLI históricamente faz."""
+        """Aplica ``--only``/``--skip`` da configuração."""
         config = self.config
-        if config.stage == "detect":
-            config.mode = "detect"
-        elif config.stage == "bypass" and config.mode == "detect":
-            # ``bypass`` não pode ser uma detecção disfarçada.
-            config.mode = "bypass"
         only = [item for item in (config.only or []) if item in KNOWN_CHECKS]
         skip = set(config.skip or [])
         if only:
@@ -886,7 +887,7 @@ class RaspilotService:
         # mas a sessão alcançou aquele estágio e não pode "regredir" para
         # static. Sessões created/static/detect voltam ao estágio
         # estático, que é o único dado ainda válido.
-        if STAGE_ORDER.get(state.stage, 0) <= STAGE_ORDER["detect"]:
+        if STAGE_ORDER.get(state.stage, 0) <= STAGE_ORDER["static"]:
             state.stage = "static"
 
     # -- estágio estático ---------------------------------------------
@@ -985,14 +986,16 @@ class RaspilotService:
 
     # -- etapas explícitas (CLI e MCP) ----------------------------------
     def run_detection(self) -> RunResult:
-        """Executa só a detecção (sem bypass) na sessão."""
-        self.config.stage = "detect"
+        """Fase interna de detecção (sem bypass) na sessão."""
+        if self.config.stage not in ("basic", "full"):
+            self.config.stage = "basic"
         self.config.mode = "detect"
         return self.run_dynamic(mode="detect")
 
     def run_bypass(self) -> RunResult:
-        """Executa detecção+bypass; exige detecção prévia na sessão."""
-        self.config.stage = "bypass"
+        """Fase interna de detecção+bypass na etapa basic/full."""
+        if self.config.stage not in ("basic", "full"):
+            self.config.stage = "basic"
         self.config.mode = "bypass"
         return self.run_dynamic(mode="bypass")
 
@@ -1015,11 +1018,18 @@ class RaspilotService:
             )
         if self.state is None or self.store is None:
             raise SessionStateError("run_check exige uma sessão carregada")
+        if mode == "bypass" and self.state.stage not in (
+            "basic", "full",
+        ):
+            raise SessionStateError(
+                "bypass por check exige a fase de detecção concluída na "
+                "mesma sessão; execute --stage basic ou --stage full antes"
+            )
         with self._one_shot("run_check"):
             state = self.state
             target = state.stage if state.stage in (
-                "detect", "bypass", "full",
-            ) else "detect"
+                "basic", "full",
+            ) else "static"
             original_stage = self.config.stage
             original_mode = self.config.mode
             self.config.stage = target
@@ -1174,6 +1184,152 @@ class RaspilotService:
             if gadget_value:
                 self.config.tamper_gadget = str(gadget_value)
             return self._run_repack(chosen, gadget_value)
+
+    def _repack_probe(
+        self, variants: Iterable[str], gadget: Optional[str]
+    ) -> dict:
+        """Executa o RepackTester no device já conectado/lockado."""
+        config = self.config
+        return AntiTamperingCheck(
+            self.dm,
+            mode="bypass",
+            no_java=config.no_java,
+            method="repack",
+            repack_variants=tuple(variants),
+            allow_reinstall=True,
+            installer=config.tamper_installer,
+            restore=not config.tamper_no_restore,
+            keep_artifacts=config.tamper_keep_artifacts,
+            output_dir=self._artifacts_dir(),
+            repack_timeout=config.tamper_timeout,
+            gadget_path=(
+                str(gadget) if gadget else config.tamper_gadget
+            ),
+            gadget_port=config.tamper_gadget_port,
+            gadget_mode=config.tamper_gadget_mode,
+            gadget_script=config.tamper_gadget_script,
+            key_path=config.tamper_key,
+            key_alias=config.tamper_key_alias,
+            key_pass=config.tamper_key_pass,
+            store_pass=config.tamper_store_pass,
+        ).run_all(
+            static_profile=self.static_profile,
+            package_name=config.package,
+            window=config.window,
+            apk_path=config.apk,
+        )
+
+    def _run_stage_repack(self, serial: str) -> dict:
+        """Etapa final de repack para basic/full.
+
+        ``basic`` nunca repacka. ``full`` só repacka com confirmação
+        destrutiva explícita (prompt da CLI ou token MCP de uso único).
+        Sem confirmação, aborta antes do repack e registra o aviso.
+        """
+        stage = self.config.stage
+        if stage == "basic":
+            return {
+                "executed": False,
+                "reason": "repack not executed: use --stage full",
+            }
+        if stage != "full":
+            return {"executed": False, "reason": "etapa sem repack"}
+        if self.state is None or self.store is None:
+            return {
+                "executed": False,
+                "reason": (
+                    "repack not executed: destructive confirmation "
+                    "requires a session"
+                ),
+            }
+        variants = list(
+            self.config.tamper_variants or ["asset", "dex"]
+        )
+        info = {
+            "package": self.state.package,
+            "device": serial,
+            "variants": variants,
+            "destructive": True,
+            "wipes_app_data": True,
+        }
+        token = self.repack_confirmation
+        if not token:
+            if self.repack_prompt is None:
+                return {
+                    "executed": False,
+                    "reason": (
+                        "repack not executed: destructive confirmation "
+                        "required (CLI prompt or MCP confirmation token); "
+                        "the repack uninstalls and reinstalls the app, "
+                        "wiping its data"
+                    ),
+                    **info,
+                }
+            try:
+                granted = bool(self.repack_prompt(info))
+            except Exception:
+                logger.debug("Prompt de repack falhou", exc_info=True)
+                granted = False
+            if not granted:
+                return {
+                    "executed": False,
+                    "reason": (
+                        "repack not executed: destructive confirmation "
+                        "denied; the repack uninstalls and reinstalls the "
+                        "app, wiping its data"
+                    ),
+                    **info,
+                }
+            try:
+                pending = self.store.request_action(
+                    self.state,
+                    "repack",
+                    {
+                        "variants": variants,
+                        "gadget": None,
+                        "destructive": True,
+                        "wipes_app_data": True,
+                    },
+                    device=serial,
+                )
+                token = str(
+                    pending.get("confirmation_token")
+                    or pending.get("token")
+                    or ""
+                )
+            except Exception as exc:
+                logger.warning("Falha ao solicitar repack", exc_info=True)
+                return {
+                    "executed": False,
+                    "reason": f"repack not executed: {exc}",
+                    **info,
+                }
+        try:
+            payload = self.store.confirm_action(
+                self.state, token, action="repack", device=serial
+            )
+        except Exception as exc:
+            return {
+                "executed": False,
+                "reason": f"repack not executed: {exc}",
+                **info,
+            }
+        chosen = list(
+            payload.get("variants")
+            or variants
+            or self.config.tamper_variants
+            or ["asset", "dex"]
+        )
+        gadget = payload.get("gadget")
+        with self.progress.status("Executando repack destrutivo"):
+            probe = self._repack_probe(chosen, gadget)
+        self.reporter.collect("anti_tampering", probe)
+        return {
+            "executed": True,
+            "variants": chosen,
+            "status_hint": probe.get("status_hint"),
+            **info,
+        }
 
     def _run_repack(
         self, variants: Iterable[str], gadget: Optional[str]
@@ -1370,6 +1526,9 @@ class RaspilotService:
                 if self._cancel.is_set() or self._cancel_requested_on_disk():
                     raise RunCancelled("execução cancelada")
                 self._run_checks()
+                if action is None:
+                    repack_info = self._run_stage_repack(serial)
+                    self.reporter.run_context["repack"] = repack_info
 
                 json_path, html_path = self.reporter.save(
                     write_html=not config.json_only
@@ -1472,24 +1631,16 @@ class RaspilotService:
             raise
 
     def _validate_stage(self) -> None:
-        """Aplica a regra bypass ⇐ detect e evita regressão de etapa."""
+        """Valida etapas do novo contrato e recusa sessões legadas."""
         stage = self.config.stage
         state = self.state
-        if state is None:
-            return
-        if stage == "bypass" and state.stage not in (
-            "detect", "bypass", "full",
-        ):
+        if state is not None and state.stage in LEGACY_STAGES:
+            raise SessionStateError(LEGACY_STAGE_ERROR)
+        if stage not in ("static", "basic", "full", "report"):
             raise SessionStateError(
-                "bypass exige uma detecção concluída na mesma sessão. "
-                "Execute primeiro --stage detect (ou use --stage full)."
+                f"etapa inválida: {stage!r}; use static, basic ou full"
             )
-        if stage == "detect" and state.stage in ("bypass", "full"):
-            raise SessionStateError(
-                "a sessão já possui bypass; rode --stage report para "
-                "regenerar o relatório ou crie uma nova sessão"
-            )
-        if state.cancel_requested:
+        if state is not None and state.cancel_requested:
             raise SessionStateError(
                 "a sessão foi cancelada; crie uma nova sessão"
             )
@@ -1614,12 +1765,10 @@ class RaspilotService:
         state.run_context = dict(result.reporter.run_context)
         state.last_action = action or self.config.stage
         if target is None:
-            if self.config.mode == "detect":
-                target = "detect"
-            elif self.config.stage == "full":
-                target = "full"
+            if self.config.stage in ("basic", "full"):
+                target = self.config.stage
             else:
-                target = "bypass"
+                target = state.stage if state.stage in STAGE_ORDER else "static"
         state.advance(target)
         results = dict(state.results or {})
         all_errors = bool(results) and all(

@@ -44,7 +44,7 @@ from sessions import (
 
 DEFAULT_TIMEOUT = 30.0
 MAX_TIMEOUT = 6 * 3600.0
-VALID_STAGES = ("static", "detect", "bypass", "full")
+VALID_STAGES = ("static", "basic", "full")
 VALID_MODES = ("detect", "bypass", "stealth")
 VALID_REPORT_FORMATS = ("json", "summary", "html", "paths")
 # Variantes públicas aceitas pelo repack (as demais são controles
@@ -317,12 +317,6 @@ class RaspilotTools:
                 code="invalid_argument",
                 details={"valid": list(VALID_STAGES)},
             )
-        if stage == "bypass":
-            raise ToolError(
-                "bypass exige detecção prévia na mesma sessão; "
-                "use stage='detect' e depois retome, ou stage='full'",
-                code="invalid_argument",
-            )
         _clamp_timeout(timeout, DEFAULT_TIMEOUT)
         mode = self._validate_mode(mode)
         serial = self._resolve_device(device_id)
@@ -330,7 +324,7 @@ class RaspilotTools:
             package=str(package_name),
             device_id=serial,
             stage=stage,
-            mode=mode or ("detect" if stage == "detect" else "bypass"),
+            mode=mode or "bypass",
             only=self._require_known_checks(only),
             skip=self._require_known_checks(skip) or [],
             output_dir=os.environ.get("RASPILOT_OUTPUT_DIR", "reports/"),

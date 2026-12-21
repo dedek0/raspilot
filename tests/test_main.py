@@ -164,13 +164,13 @@ class TestStagedFlags:
         apk.write_bytes(b"apk")
         args = mainmod.parse_args([
             "--package", "com.example.app",
-            "--stage", "detect",
+            "--stage", "basic",
             "--only", "anti_frida",
             "--only", "anti_root",
             "--apk", str(apk),
             "--json-only",
         ])
-        assert args.stage == "detect"
+        assert args.stage == "basic"
         assert args.only == ["anti_frida", "anti_root"]
         assert args.apk == str(apk)
         assert args.json_only is True
@@ -179,11 +179,11 @@ class TestStagedFlags:
         """--session dispensa --package e habilita retomada."""
         args = mainmod.parse_args([
             "--session", "20260101_000000_com.example_abc",
-            "--stage", "bypass",
+            "--stage", "basic",
             "--state-dir", "/tmp/state",
         ])
         assert args.session == "20260101_000000_com.example_abc"
-        assert args.stage == "bypass"
+        assert args.stage == "basic"
         assert args.state_dir == "/tmp/state"
         assert args.package is None
 
@@ -195,14 +195,15 @@ class TestStagedFlags:
             ])
         assert exc.value.code == 2
 
-    def test_bypass_without_session_exits(self):
-        """Bypass não pode rodar sem um detect prévio na mesma sessão."""
-        with pytest.raises(SystemExit) as exc:
-            mainmod.parse_args([
-                "--package", "com.example.app",
-                "--stage", "bypass",
-            ])
-        assert exc.value.code == 2
+    def test_legacy_stages_are_rejected(self):
+        """As etapas antigas detect/bypass saíram do contrato."""
+        for legacy in ("detect", "bypass"):
+            with pytest.raises(SystemExit) as exc:
+                mainmod.parse_args([
+                    "--package", "com.example.app",
+                    "--stage", legacy,
+                ])
+            assert exc.value.code == 2
 
     def test_list_and_show_sessions_do_not_require_package(self):
         args = mainmod.parse_args(["--list-sessions"])
@@ -306,13 +307,23 @@ class TestRepackFlags:
         assert args.tamper_key_pass == "kp"
         assert args.tamper_store_pass == "sp"
 
-    def test_detect_stage_does_not_require_reinstall(self):
+    def test_static_stage_does_not_require_reinstall(self):
         args = mainmod.parse_args([
             "--package", "com.example.app",
             "--tamper-method", "repack",
-            "--stage", "detect",
+            "--stage", "static",
         ])
-        assert args.stage == "detect"
+        assert args.stage == "static"
+
+    def test_main_help_hides_advanced_flags(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            mainmod.parse_args(["--help"])
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        for flag in ("--package", "--stage", "--device-id", "--session", "--apk"):
+            assert flag in out
+        for flag in ("--only", "--skip", "--mode", "--tamper-method", "--avd"):
+            assert flag not in out
 
 
 def test_cli_fails_fast_without_droid_asc(tmp_path, monkeypatch, capsys):
