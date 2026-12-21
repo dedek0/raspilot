@@ -487,3 +487,44 @@ def test_per_check_bypass_requires_detect_phase(tmp_path):
         )
     assert excinfo.value.code == "invalid_session_state"
     assert "basic" in str(excinfo.value) or "full" in str(excinfo.value)
+
+
+def test_mcp_timeout_requests_cooperative_cancel(tmp_path):
+    import threading
+    import time
+
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.device = {"serial": "SER1"}
+    state.status = "succeeded"
+    store.save(state)
+    release = threading.Event()
+    calls = {"cancel": 0}
+
+    class StubService:
+        def __init__(self, config, loaded):
+            self.config = config
+            self.state = loaded
+
+        def run_check(self, check, mode=None):
+            release.wait(5)
+            return {}
+
+        def request_cancel(self):
+            calls["cancel"] += 1
+
+    def factory(config, session_store, resume):
+        return StubService(config, session_store.load(config.session_id))
+
+    tools = RaspilotTools(
+        store=store,
+        service_factory=factory,
+        device_id="SER1",
+        run_timeout=5,
+    )
+    try:
+        with pytest.raises(ToolTimeout):
+            tools.executar_check(state.session_id, "anti_root", timeout=0.05)
+        assert calls["cancel"] == 1
+    finally:
+        release.set()

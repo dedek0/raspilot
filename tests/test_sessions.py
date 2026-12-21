@@ -1352,8 +1352,9 @@ def test_wait_for_status_polls_progress_sidecar(tmp_path, monkeypatch):
         timer.cancel()
         timer.join()
     assert result.status == "succeeded"
-    # Só a leitura final (estado completo) usa load.
-    assert len(calls) == 1
+    # Primeiro tick reconcilia o estado completo; depois só a leitura
+    # final usa load novamente.
+    assert len(calls) == 2
 
 
 def test_list_prefers_meta_and_skips_malformed(tmp_path, caplog):
@@ -1602,3 +1603,69 @@ def test_combined_bypass_runs_with_default_auto_hook_method(
         )
     svc._run_checks()
     assert calls == [True]
+
+
+def test_late_cancel_does_not_poison_finished_session(tmp_path, monkeypatch):
+    """Cancelamento que chega na última checagem é consumido no sucesso."""
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc_ref = {}
+
+    def checks_late_cancel(svc):
+        _fake_results(svc)
+        svc.request_cancel()
+
+    monkeypatch.setattr(RaspilotService, "_run_checks", checks_late_cancel)
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="basic"),
+        store=store,
+        device=FakeDevice(),
+    )
+    svc_ref["svc"] = svc
+    result = svc.run_dynamic()
+    saved = store.load(svc.state.session_id)
+    assert saved.status == "succeeded"
+    assert saved.cancel_requested is False
+    assert not (Path(saved.directory) / "cancel.json").exists()
+    assert result.json_path
+    # A sessão continua retomável para uma ação avulsa.
+    svc.run_check("anti_root")
+
+
+def test_wait_detects_orphan_on_first_poll(tmp_path, monkeypatch):
+    import time
+    import sessions as sessions_module
+
+    monkeypatch.setattr(sessions_module, "_pid_alive", lambda pid: False)
+    store = SessionStore(str(tmp_path / "sessions"))
+    state = store.create("com.example.app")
+    state.status = "running"
+    state.progress = {"pid": 424242, "heartbeat_at": state.updated_at}
+    store.save(state)
+    started = time.monotonic()
+    result = sessions_module.wait_for_status(
+        store, state.session_id, timeout=5, poll=0.05
+    )
+    assert result.status == "interrupted"
+    assert time.monotonic() - started < 1.0
+
+
+def test_interrupted_signal_marks_interrupted(tmp_path, monkeypatch):
+    from service import RunInterrupted
+
+    monkeypatch.setattr(
+        RaspilotService,
+        "_run_checks",
+        lambda self: (_ for _ in ()).throw(RunInterrupted("SIGTERM")),
+    )
+    store = SessionStore(str(tmp_path / "sessions"))
+    svc = RaspilotService.create(
+        _config(tmp_path, stage="basic"),
+        store=store,
+        device=FakeDevice(),
+    )
+    with pytest.raises(RunInterrupted):
+        svc.run_dynamic()
+    saved = store.load(svc.state.session_id)
+    assert saved.status == "interrupted"
+    payload = store.status_payload(saved)
+    assert payload["error_code"] == "interrupted"

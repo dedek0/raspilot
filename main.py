@@ -38,7 +38,9 @@ from device_manager import (
 from reporter import Reporter
 from script_loader import set_js_runtime
 from checks.static.engine import AscUnavailableError, require_asc
-from service import KNOWN_CHECKS, ProgressSink, RaspilotService, RunConfig
+from service import (
+    KNOWN_CHECKS, ProgressSink, RaspilotService, RunConfig, RunInterrupted,
+)
 from validation import validate_package_name
 from sessions import SessionError, SessionState, SessionStore
 
@@ -957,7 +959,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Garante cleanup (force-stop/remoção do frida-server) também quando
     # o processo recebe SIGTERM (ex: timeout do shell/CI).
     def _raise_interrupt(signum, frame):  # noqa: ANN001
-        raise KeyboardInterrupt
+        raise RunInterrupted("processo interrompido por sinal externo")
 
     try:
         signal.signal(signal.SIGTERM, _raise_interrupt)
@@ -986,6 +988,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         console.print(f"[bold red]✗ Ambiente emulado:[/] {exc}")
         logger.debug("Detalhes do erro:", exc_info=True)
         return 1
+    except RunInterrupted:
+        console.print("[bold yellow]![/] Execução interrompida (interrupted).")
+        return 143
     except KeyboardInterrupt:
         console.print("[bold red]✗ Interrompido pelo usuário.[/]")
         return 130

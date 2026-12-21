@@ -22,6 +22,7 @@ O endpoint HTTP (se um dia existir) deve usar o mesmo contrato.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -408,9 +409,12 @@ class RaspilotTools:
         try:
             future.result(timeout=limit)
         except FutureTimeout as exc:
+            with contextlib.suppress(Exception):
+                service.request_cancel()
+            future.cancel()
             raise ToolTimeout(
                 f"check {check} da sessão {session_id} não terminou em "
-                f"{limit:g}s; acompanhe com status ou cancele"
+                f"{limit:g}s; cancelamento solicitado; acompanhe com status"
             ) from exc
         except BaseException as exc:  # noqa: BLE001 - fronteira da ferramenta
             raise _to_tool_error(exc) from exc
@@ -575,10 +579,12 @@ class RaspilotTools:
         try:
             future.result(timeout=limit)
         except FutureTimeout as exc:
-            # A execução continua; o cliente acompanha por status/cancelar.
+            with contextlib.suppress(Exception):
+                service.request_cancel()
+            future.cancel()
             raise ToolTimeout(
                 f"repack da sessão {session_id} não terminou em {limit:g}s; "
-                "acompanhe com status ou cancele com cancelar"
+                "cancelamento solicitado; acompanhe com status"
             ) from exc
         except BaseException as exc:  # noqa: BLE001 - fronteira da ferramenta
             raise _to_tool_error(exc) from exc
